@@ -264,6 +264,7 @@ pub(super) fn dispatch(
     unsafe {
         list.list.ExecuteIndirect(&signature, 1, &args, 0, None, 0);
     }
+    list.mark_uav_dirty();
     Some(())
 }
 
@@ -339,6 +340,7 @@ pub unsafe fn dispatch_indirect_tlas(
             0,
         );
     }
+    list.mark_uav_dirty();
     true
 }
 

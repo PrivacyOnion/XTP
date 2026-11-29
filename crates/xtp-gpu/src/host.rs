@@ -1347,6 +1347,10 @@ pub(crate) struct HostList {
     ours: std::sync::atomic::AtomicBool,
     /// Upscaling id noted on this list for frame generation (`streamline::submitted`).
     upscale_id: AtomicU64,
+    /// Whether shader draws, dispatches, or indirect work on this list (or
+    /// an earlier list in the submission before any barrier) may have
+    /// un-barriered UAV writes pending (`list::barrier`, `barrier_groups`).
+    uav_dirty: std::sync::atomic::AtomicBool,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads:
     /// shared like `pipelines`.
@@ -2008,6 +2012,7 @@ impl Host {
                 fresh_after: AtomicU64::new(0),
                 ours: std::sync::atomic::AtomicBool::new(false),
                 upscale_id: AtomicU64::new(0),
+                uav_dirty: std::sync::atomic::AtomicBool::new(true),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -3023,6 +3028,19 @@ impl HostList {
             && made().is_some_and(|h| h.timeline.span().is_some_and(|(oldest, _)| oldest <= last))
     }
 
+    /// Notes that a draw, dispatch, or indirect command ran on this list
+    /// whose UAV writes have not yet been flushed by a global barrier.
+    pub(crate) fn mark_uav_dirty(&self) {
+        self.uav_dirty.store(true, Ordering::Release);
+    }
+
+    /// Clears and returns whether an un-barriered UAV write may be pending
+    /// on this list (also true right after creation or reset for cross-list
+    /// ordering within multi-list submissions).
+    pub(crate) fn take_uav_dirty(&self) -> bool {
+        self.uav_dirty.swap(false, Ordering::AcqRel)
+    }
+
     /// Opens the list for recording again. D3D12 lets a list be reset as
     /// soon as it is submitted (titles record the next frame into it while
     /// the GPU runs this one): what its running submission uses (allocator,
@@ -3095,6 +3113,7 @@ impl HostList {
         *self.pipelines.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         self.writer.store(0, Ordering::Relaxed);
         self.upscale_id.store(0, Ordering::Relaxed);
+        self.uav_dirty.store(true, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             *self.notes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
@@ -5560,6 +5579,20 @@ pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
                 pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// An unordered access barrier scoped to `resource` alone.
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
     }

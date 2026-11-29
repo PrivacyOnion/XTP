@@ -509,10 +509,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for shader writes since the previous global
+        // UAV flush (or start of the list).
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        }) && list.take_uav_dirty()
+        {
             host.push(UAV_BARRIER);
         }
         if !host.is_empty() {
@@ -1559,8 +1561,8 @@ fn clear_uav(
                         .list
                         .ClearUnorderedAccessViewFloat(gpu, at, &target, &v, rects),
                 }
-                // Later shader access sees the clear.
-                list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
+                // Later shader access sees the clear; for buffers, batch the
+                // UAV flush and COMMON transition into one barrier call.
                 if buffer {
                     // The clear promoted the buffer's host copy from COMMON
                     // to UNORDERED_ACCESS for the rest of the list: back to
@@ -1571,11 +1573,17 @@ fn clear_uav(
                     use windows::Win32::Graphics::Direct3D12::{
                         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     };
-                    list.list.ResourceBarrier(&[crate::host::transition(
-                        &target,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COMMON,
-                    )]);
+                    list.list.ResourceBarrier(&[
+                        crate::host::uav_barrier_for(&target),
+                        crate::host::transition(
+                            &target,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        ),
+                    ]);
+                } else {
+                    list.list
+                        .ResourceBarrier(&[crate::host::uav_barrier_for(&target)]);
                 }
             }
             drop(slots);
@@ -1932,7 +1940,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         let (Some(pass), Some(heap)) = (pass(), crate::descriptor::own_view_heap()) else {
             return false;
         };
-        let (Some(input), Some(_)) = (
+        let (Some(input), Some(out_resource)) = (
             crate::resource::host_resource(color),
             crate::resource::host_resource(output),
         ) else {
@@ -1982,7 +1990,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             l.SetComputeRootDescriptorTable(2, heap.gpu_handle(first + 1));
             l.Dispatch(u.size[0].div_ceil(8), u.size[1].div_ceil(8), 1);
             // Later work reads what the pass wrote.
-            l.ResourceBarrier(&[crate::host::uav_barrier()]);
+            l.ResourceBarrier(&[crate::host::uav_barrier_for(out_resource)]);
         }
         // The title's pipeline, root signature and heaps go back on the
         // list at its next draw or dispatch.
@@ -2781,6 +2789,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
+        && list.take_uav_dirty()
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
@@ -4388,5 +4397,55 @@ void main(uint3 id : SV_DispatchThreadID) {
                 assert_eq!((w[0], [w[1], w[2], w[3]]), (case.2, case.3), "{case:?}");
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uav_dirty_tracks_flushes_marks_and_resets() {
+        use crate::testgpu::{TitleList, device};
+        let test = "list::tests::uav_dirty_tracks_flushes_marks_and_resets";
+        let Some(_gpu) = device(test) else { return };
+        let list = TitleList::new();
+        let host = list.host();
+        // Fresh lists start dirty so a leading barrier covers an earlier list's writes.
+        assert!(host.take_uav_dirty());
+        // Consecutive barriers before another draw/dispatch elide cleanly.
+        assert!(!host.take_uav_dirty());
+        host.mark_uav_dirty();
+        assert!(host.take_uav_dirty());
+        assert!(!host.take_uav_dirty());
+        host.close();
+        host.reset();
+        assert!(host.take_uav_dirty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn targeted_uav_barrier_and_buffer_barrier_elision_pass_debug_layer() {
+        use crate::testgpu::{TitleBuffer, TitleList, device};
+        let test = "list::tests::targeted_uav_barrier_and_buffer_barrier_elision_pass_debug_layer";
+        let Some(_gpu) = device(test) else { return };
+        let buffer = TitleBuffer::new(256);
+        let list = TitleList::new();
+        let host = list.host();
+        let copy = &buffer.shadow().buffer;
+        // SAFETY: open host command list and a live shadow buffer resource.
+        unsafe {
+            host.list
+                .ResourceBarrier(&[crate::host::uav_barrier_for(copy)]);
+        }
+        let desc = Barrier {
+            kind: 2,
+            flags: 0,
+            first: buffer.resource(),
+            second: 0,
+            last: 0,
+        };
+        assert_eq!(barrier(list.this(), 1, &desc), 0);
+        // Second back-to-back buffer barrier is elided without error.
+        assert!(!host.take_uav_dirty());
+        assert_eq!(barrier(list.this(), 1, &desc), 0);
+        barrier_groups(list.this(), 1, std::ptr::null());
+        list.run();
     }
 }

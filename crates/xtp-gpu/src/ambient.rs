@@ -23,7 +23,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Error, PCSTR, Result, s};
 
-use crate::host::{HostList, host, uav_barrier};
+#[cfg(test)]
+use crate::host::uav_barrier;
+use crate::host::{HostList, host, uav_barrier_for};
 
 /// The root parameter and offset in dwords of a title table entry.
 pub type Binding = (u8, u32);
@@ -524,12 +526,17 @@ impl Passes {
             list.keep(&depth.resource);
         }
         let l = &list.list;
+        let barriers = [
+            uav_barrier_for(&bound.image.resource),
+            uav_barrier_for(&self.cells),
+            uav_barrier_for(&self.points),
+        ];
         // SAFETY: the open list has the validated views' heap bound and the
         // title's dispatch prepared their states. The scratch buffers are
-        // persistent UAVs. A barrier orders the title's writes and each
-        // pass's writes before subsequent accesses on the host queue.
+        // persistent UAVs. Targeted barriers order the title's and each
+        // pass's writes to these resources before subsequent accesses.
         unsafe {
-            l.ResourceBarrier(&[uav_barrier()]);
+            l.ResourceBarrier(&barriers[..1]);
             l.SetComputeRootSignature(&self.root);
             l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             if let Some(depth) = &bound.depth {
@@ -542,7 +549,7 @@ impl Passes {
                 if let Some(pass) = pass {
                     l.SetPipelineState(pass);
                     l.Dispatch(x, y, z);
-                    l.ResourceBarrier(&[uav_barrier()]);
+                    l.ResourceBarrier(&barriers);
                 }
             }
         }

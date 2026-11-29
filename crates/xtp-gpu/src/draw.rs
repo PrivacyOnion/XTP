@@ -2515,10 +2515,12 @@ impl State {
         });
         let _timed = crate::timestamps::command(list, crate::timestamps::What::Dispatch, Some(p));
         if std::mem::take(&mut self.dropped_dispatch) {
+            let _ = list.take_uav_dirty();
             // SAFETY: an open list; the barrier names no resource.
             unsafe { list.list.ResourceBarrier(&[crate::host::uav_barrier()]) };
         }
         if crate::rt::dispatch_descriptors_tlas_in(list, &bindings, &p.root, groups) {
+            list.mark_uav_dirty();
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             self.dispatch_dropped(NO_HOST_TLAS.into());
@@ -2963,12 +2965,14 @@ impl State {
         // resource.
         unsafe {
             if std::mem::take(&mut self.dropped_dispatch) {
+                let _ = list.take_uav_dirty();
                 list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
             }
             crate::indirect::direct(list, [x, y, z], p.group_base(), false, |[x, y, z]| {
                 list.list.Dispatch(x, y, z)
             });
         };
+        list.mark_uav_dirty();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if ![x, y, z].contains(&0)
             && let Some(bound) = self.ambient.take()
@@ -3466,6 +3470,7 @@ impl State {
             crate::indirect::direct(list, groups, p.group_base(), true, |[x, y, z]| unsafe {
                 l6.DispatchMesh(x, y, z)
             });
+            list.mark_uav_dirty();
             DRAWN.fetch_add(1, Ordering::Relaxed);
             Ok(())
         });
@@ -3857,6 +3862,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.mark_uav_dirty();
             DRAWN.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             meshes.ran();
@@ -3958,6 +3964,7 @@ impl State {
                     |s, l| s.prepare(l, false).map(|()| p.pso.clone()),
                 ) {
                     Ok(()) => {
+                        list.mark_uav_dirty();
                         DRAWN.fetch_add(1, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         meshes.ran();
@@ -3987,6 +3994,7 @@ impl State {
                     list.list
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 };
+                list.mark_uav_dirty();
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 meshes.ran();
@@ -4266,6 +4274,7 @@ impl State {
         // SAFETY: la passe a borné les commandes et leur nombre dans la même tranche.
         unsafe {
             if compute && std::mem::take(&mut self.dropped_dispatch) {
+                let _ = list.take_uav_dirty();
                 list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
             }
             if let (Some(sig), Some(offset)) = (&native, out.native_offset) {
@@ -4287,6 +4296,7 @@ impl State {
                 out.offset,
             );
         }
+        list.mark_uav_dirty();
         #[cfg(feature = "diagnostics")]
         if indexed_rect {
             crate::list::cuts::INDIRECT_RECT_RECORDED.fetch_add(1, Ordering::Relaxed);
