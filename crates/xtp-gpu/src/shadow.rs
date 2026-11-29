@@ -89,6 +89,11 @@ pub(crate) struct Shadow {
     /// or its buffer copies): title memory there is older than the copy,
     /// so no refresh copies it over them.
     busy: Mutex<Vec<Busy>>,
+    /// Whether GPU work was ever declared for this copy ([`HostList::
+    /// defer_gpu_write`], [`HostList::defer_gpu_copy`]): a range of it is
+    /// never provably the title memory's own ([`Self::unchanged`]), since
+    /// a declared write may still be waiting in a list to run.
+    gpu_written: AtomicBool,
     /// Per submission not finished yet whose shaders write the copy: the
     /// copy's bytes before it ran, over the ranges they write. What the GPU
     /// wrote differs.
@@ -671,6 +676,7 @@ impl Shadow {
             }),
             watched: AtomicU8::new(0),
             busy: Mutex::default(),
+            gpu_written: AtomicBool::new(false),
             before: RwLock::default(),
             versions: if crate::readmap::enabled() {
                 (0..pages)
@@ -780,6 +786,84 @@ impl Shadow {
             from - start,
             address.saturating_add(len).clamp(from, end) - start,
         )
+    }
+
+    /// Notes GPU work declared for this copy ([`HostList::defer_gpu_write`],
+    /// [`HostList::defer_gpu_copy`], [`HostList::count_gpu_write`]): no
+    /// range of it is ever provably the title memory's own again
+    /// ([`Self::unchanged`]), since a declared write may still be waiting
+    /// in a list to run.
+    pub(crate) fn note_gpu_written(&self) {
+        self.gpu_written.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the copy's bytes in `[address, address + len)` are still the
+    /// title memory's own: what a build of the same address would read
+    /// again ([`crate::rt::refit`]). A range not wholly inside the copy,
+    /// one GPU work has written or will write (declared, in flight or
+    /// awaiting its copy back), or whose title memory cannot be read, is
+    /// not: the caller then builds or refits, never skips.
+    pub(crate) fn unchanged(&self, address: u64, len: u64) -> bool {
+        if address < self.start || len > self.left(address) {
+            return false;
+        }
+        let (from, to) = (address as usize, address as usize + len as usize);
+        if self.gpu_written.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.busy().iter().any(|b| b.from < to && from < b.to) {
+            return false;
+        }
+        let from = from - self.start as usize;
+        // SAFETY: `from..from + len` lies inside the copy's bytes.
+        let copy = unsafe { std::slice::from_raw_parts(self.data.add(from), len as usize) };
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        TITLE.with_borrow_mut(|title| {
+            title.resize(len as usize, 0);
+            // The title's own bytes now: a CPU write of the title's is in
+            // them as it happens, and a GPU write of ours reaches them at
+            // its copy back, which the busy check rules out here.
+            read_whole(address as usize, title) && !crate::compare::differ(copy, title)
+        })
+    }
+
+    /// The u64 the copy holds at `address`: none if its 8 bytes are not
+    /// wholly inside the copy.
+    pub(crate) fn word(&self, address: u64) -> Option<u64> {
+        if address < self.start || self.left(address) < 8 {
+            return None;
+        }
+        let from = (address - self.start) as usize;
+        // SAFETY: `from..from + 8` lies inside the copy's bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(self.data.add(from), 8) };
+        Some(u64::from_le_bytes(bytes.try_into().unwrap()))
+    }
+
+    /// Hashes the copy's bytes in `[address, address + len)`, a word at a
+    /// time: what a build at the same address reads again, it reads again
+    /// unchanged. A range not wholly inside the copy hashes to nothing,
+    /// like one with no copy.
+    pub(crate) fn hash(&self, address: u64, len: u64) -> Option<u64> {
+        if address < self.start || len > self.left(address) {
+            return None;
+        }
+        let from = (address - self.start) as usize;
+        // SAFETY: `from..from + len` lies inside the copy's `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(self.data.add(from), len as usize) };
+        // SAFETY: `align_to` returns slices of the same bytes, just split at
+        // the alignment, and none of them outlives `bytes`.
+        let (head, words, tail) = unsafe { bytes.align_to::<u64>() };
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for word in words {
+            hash = (hash ^ word.to_le()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        for &byte in head.iter().chain(tail) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        Some(hash)
     }
 
     /// Shaders of `list` may write `[address, address + len)` of the copy
