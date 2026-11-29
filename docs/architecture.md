@@ -31,9 +31,11 @@ With `XTP_WIDE=1`, GPU preparation and completion share a scoped worker pool.
 The submission thread groups disjoint refresh intervals by shadow and batches
 independent fills and texture refreshes between deferred steps. After the GPU
 fence passes, the pool compares system-memory shadow ranges against their
-preimages in jobs of up to 1 MiB. The completion thread merges changed pieces
-in submission order, preserving title writes and lazy copy-back for mapped
-views. AVX2 comparisons are selected at runtime where supported.
+preimages in jobs of up to 1 MiB — the copy-back scan does by default
+(`XTP_SHADOW_SCAN=0` compares the ranges as they land instead). The completion
+thread merges changed pieces in submission order, preserving title writes and
+lazy copy-back for mapped views. AVX2 comparisons are selected at runtime
+where supported.
 
 ## Crates
 
