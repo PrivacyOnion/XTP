@@ -3793,6 +3793,14 @@ fn card_limits() -> (u64, u64) {
     })
 }
 
+/// Payload budget for VRAM copies. The buffer pool also uses it to avoid
+/// preallocating idle heaps that these copies cannot consume. This is not a
+/// hard heap limit: placement alignment and resources still held by GPU work
+/// can need more room, and a waiting allocation must remain serviceable.
+pub(crate) fn card_budget() -> u64 {
+    card_limits().1
+}
+
 /// For tests: bytes of pieces the card found changed, at copy-backs of
 /// copies in its memory ([`Shadow::card_back`]).
 #[cfg(test)]

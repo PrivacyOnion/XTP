@@ -16,7 +16,8 @@
 //! the resource holds a [`Lease`] as private data, which D3D12 releases
 //! with it.
 //!
-//! The reserve thread keeps at least [`RESERVE`] bytes free in each pool,
+//! The reserve thread keeps at least [`RESERVE`] bytes free in each pool
+//! (bounded by the remaining payload budget for VRAM copies),
 //! makes a heap when a thread waits for room, and releases empty heaps
 //! past one heap's worth of spare room. A buffer larger than a heap gets a
 //! heap of its own, made on the asking thread. `XTP_BUFFER_POOL=0` brings
@@ -581,8 +582,20 @@ impl Pool {
         }
     }
 
-    /// The reserve thread: makes heaps while the pool has less than
-    /// [`RESERVE`] free or a thread waits for room, and releases empty
+    /// Idle room worth preallocating. For VRAM copies, active placements
+    /// already consume the payload budget; making a speculative heap beyond
+    /// it wastes residency. System/upload pools keep their usual reserve.
+    fn reserve_target(&self, state: &State) -> u64 {
+        if self.kind == Kind::Card {
+            let used = state.reserved() - state.free();
+            RESERVE.min(crate::shadow::card_budget().saturating_sub(used))
+        } else {
+            RESERVE
+        }
+    }
+
+    /// The reserve thread: makes heaps while the pool has less than its
+    /// reserve target free or a thread waits for room, and releases empty
     /// heaps past one heap's worth of spare room.
     fn reserve(&self) {
         let name = format!("xtp-gpu-{:?}-buffers", self.kind).to_lowercase();
@@ -592,12 +605,14 @@ impl Pool {
                 let mut s = self.lock();
                 loop {
                     let spare = s.free();
-                    if (spare < RESERVE || s.waiting > 0) && !s.failed {
+                    let target = self.reserve_target(&s);
+                    if (spare < target || s.waiting > 0) && !s.failed {
                         break None;
                     }
                     // An empty heap the rest of the reserve can spare.
                     if let Some(i) = s.heaps.iter().position(|h| h.free.free == h.size)
-                        && spare - s.heaps[i].size >= RESERVE + HEAP
+                        && spare - s.heaps[i].size
+                            >= target + if self.kind == Kind::Card { 0 } else { HEAP }
                     {
                         let heap = s.heaps.swap_remove(i);
                         break Some(heap.heap);
@@ -635,7 +650,7 @@ impl Pool {
     fn room(&self, len: u64) -> Option<Room> {
         let mut s = self.lock();
         if let Some(found) = s.take(len) {
-            if s.free() < RESERVE {
+            if s.free() < self.reserve_target(&s) {
                 self.changed.notify_all();
             }
             return Some(found);
@@ -1163,6 +1178,56 @@ mod tests {
         );
         assert!(out.status.success(), "the child: {stdout}{stderr}");
         assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// A full card-copy budget cannot consume another speculative heap.
+    /// Inject an empty spare so retirement is checked independently of how
+    /// quickly the background allocator reacts to the first placement.
+    #[test]
+    fn a_card_pool_releases_idle_heaps_beyond_its_copy_budget() {
+        const TEST: &str =
+            "host::buffers::tests::a_card_pool_releases_idle_heaps_beyond_its_copy_budget";
+        with_cards(TEST, |_host| {
+            let big = crate::testgpu::TitleBuffer::new(3 << 20);
+            let shadow = big.shadow();
+            assert!(shadow.carded());
+            let pool = CARDS.get().expect("card pool started");
+            let spare = pool.make_heap(HEAP).expect("diagnostic spare");
+            pool.lock().add(spare, HEAP);
+            pool.changed.notify_all();
+            let started = std::time::Instant::now();
+            loop {
+                let s = pool.lock();
+                if s.reserved() == HEAP && !s.growing {
+                    assert_eq!(s.reserved() - s.free(), 3 << 20);
+                    break;
+                }
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(5),
+                    "card pool kept {} MiB for 3 MiB of copies at its budget",
+                    s.reserved() >> 20,
+                );
+                drop(s);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Demand still grows the pool even while its payload budget is
+            // full (for example, while an older resource lease is in flight).
+            let (extra, data) = pool.place(2 << 20).expect("waiting demand served");
+            assert!(data.is_null(), "a live DEFAULT resource, not CPU mapping");
+            {
+                let s = pool.lock();
+                assert_eq!(s.reserved() - s.free(), 5 << 20);
+                assert!(s.reserved() >= 2 * HEAP);
+            }
+            drop(extra);
+            let started = std::time::Instant::now();
+            while pool.lock().reserved() > HEAP {
+                assert!(started.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // The first resource remained live throughout trimming.
+            assert!(shadow.carded());
+        });
     }
 
     /// Runs `body` on the host device in a process of its own (the test
