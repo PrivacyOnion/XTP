@@ -4979,6 +4979,7 @@ impl CardWork {
 
 struct Entry {
     end: u64,
+    generation: u64,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -4988,6 +4989,7 @@ struct Entry {
 struct BufferTable {
     entries: BTreeMap<(u64, usize), Entry>,
     classes: BTreeMap<u32, BTreeMap<(u64, usize), u64>>,
+    next_generation: u64,
 }
 
 impl BufferTable {
@@ -5006,27 +5008,73 @@ impl BufferTable {
 
     fn insert(&mut self, key: (u64, usize), len: u64) {
         self.remove(key);
+        self.next_generation = self
+            .next_generation
+            .checked_add(1)
+            .expect("buffer registration generations exhausted");
         let end = key.0.saturating_add(len);
         if let Some(class) = (end - key.0).checked_ilog2() {
             self.classes.entry(class).or_default().insert(key, end);
         }
-        self.entries.insert(key, Entry { end, shadow: None });
+        self.entries.insert(
+            key,
+            Entry {
+                end,
+                generation: self.next_generation,
+                shadow: None,
+            },
+        );
+    }
+
+    /// The newest starting buffer holding the whole range. Usually it is
+    /// among the nearest entries; many short buffers must not hide an
+    /// older heap, so fall back to the length index when that scan misses.
+    fn locate(&self, address: u64, bytes: u64) -> Option<((u64, usize), u64)> {
+        let required = address.checked_add(bytes.max(1))?;
+        if let Some((&key, entry)) = self
+            .entries
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= required)
+        {
+            return Some((key, entry.end));
+        }
+        self.covering(address, required)
+            .max_by_key(|(key, _)| *key)
+            .map(|(&key, &end)| (key, end))
+    }
+
+    /// Every containing entry, without scanning unrelated shorter buffers.
+    /// `required` is an exclusive end strictly above `address`.
+    fn covering(&self, address: u64, required: u64) -> impl Iterator<Item = (&(u64, usize), &u64)> {
+        self.classes
+            .iter()
+            .filter_map(move |(&class, group)| {
+                let max_len = u64::MAX >> (63 - class);
+                (max_len >= required - address).then(|| {
+                    let first = required.saturating_sub(max_len);
+                    group.range((first, 0)..=(address, usize::MAX))
+                })
+            })
+            .flatten()
+            .filter(move |(_, end)| **end >= required)
+    }
+
+    fn holders(&self, address: u64) -> Vec<(u64, u64)> {
+        let Some(required) = address.checked_add(1) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<_> = self.covering(address, required).collect();
+        entries.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+        entries
+            .into_iter()
+            .map(|(k, end)| (k.0, end - k.0))
+            .collect()
     }
 
     fn owner(&self, address: u64, bytes: u64) -> Option<(usize, u64)> {
-        let required = address.checked_add(bytes.max(1))?;
-        self.classes
-            .iter()
-            .filter_map(|(&class, group)| {
-                let max_len = u64::MAX >> (63 - class);
-                let first = address.saturating_sub(max_len - 1);
-                group
-                    .range((first, 0)..=(address, usize::MAX))
-                    .rev()
-                    .find(|(_, end)| **end >= required)
-            })
-            .max_by_key(|(key, _)| *key)
-            .map(|(key, &end)| (key.1, end))
+        self.locate(address, bytes).map(|(key, end)| (key.1, end))
     }
 }
 
@@ -5053,14 +5101,11 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// len)`, made on first use.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    let (key, entry_end) = {
+    let (key, entry_end, generation) = {
         let map = buffers();
         let found = map
-            .entries
-            .range(..=(address, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= end);
+            .locate(address, len)
+            .and_then(|(key, _)| map.entries.get_key_value(&key));
         match found {
             Some((
                 _,
@@ -5068,7 +5113,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
                     shadow: Some(s), ..
                 },
             )) => return Some(s.clone()),
-            Some((&key, e)) => (key, e.end),
+            Some((&key, e)) => (key, e.end, e.generation),
             None => {
                 drop(map);
                 return loose(address, end);
@@ -5099,10 +5144,12 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut map = buffers();
     match map.entries.get_mut(&key) {
         // Another thread made one meanwhile: that one (ours goes).
-        Some(Entry {
-            shadow: Some(s), ..
-        }) => return Some(s.clone()),
-        Some(entry) if entry.end == entry_end => entry.shadow = Some(made.clone()),
+        Some(entry) if entry.generation == generation => {
+            if let Some(s) = &entry.shadow {
+                return Some(s.clone());
+            }
+            entry.shadow = Some(made.clone());
+        }
         // Released (or made again) meanwhile: ours serves this use only.
         _ => {
             drop(map);
@@ -5138,14 +5185,7 @@ pub(crate) fn buffer_owner(address: u64, bytes: u64) -> Option<(usize, u64)> {
 /// copies), as (start, length); none for memory outside every buffer,
 /// which [`find`] copies in windows. For logs: it makes no copy.
 pub(crate) fn holders(address: u64) -> Vec<(u64, u64)> {
-    buffers()
-        .entries
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .filter(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
-        .collect()
+    buffers().holders(address)
 }
 
 /// The copy [`find`] gives `[address, address + len)`, if it is made
@@ -5154,13 +5194,10 @@ pub(crate) fn existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     let map = buffers();
     match map
-        .entries
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
+        .locate(address, len)
+        .and_then(|(key, _)| map.entries.get(&key))
     {
-        Some((_, entry)) => entry.shadow.clone(),
+        Some(entry) => entry.shadow.clone(),
         None => {
             drop(map);
             let start = address & !(WINDOW - 1);
@@ -5820,6 +5857,93 @@ mod tests {
         assert_eq!(refreshed, 1 << 16, "a refresh's blocks apart");
         let line = loose_use();
         assert!(line.contains(" copies, "), "{line}");
+    }
+
+    /// Many smaller buffers may end before a lookup into an older heap.
+    /// They must not hide the heap's existing host copy: a second copy
+    /// loses GPU writes made through the first one.
+    #[test]
+    fn registered_buffer_lookup_survives_many_shorter_buffers() {
+        let test = "shadow::tests::registered_buffer_lookup_survives_many_shorter_buffers";
+        alone(test, || {
+            let Some(gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let base = watched(4 * PAGE);
+            let address = base + 2 * PAGE;
+            register(base, base as u64, (4 * PAGE) as u64);
+            let first = find(address as u64, 16).unwrap();
+            first.update(address, 16);
+            for i in 1..=96 {
+                register(base + i, (base + i) as u64, 1);
+            }
+            assert_eq!(
+                buffer_owner(address as u64, 16),
+                Some((base, (base + 4 * PAGE) as u64))
+            );
+            let existing = existing(address as u64, 16).expect("the registered copy still exists");
+            let found = find(address as u64, 16).unwrap();
+            assert!(Arc::ptr_eq(&first, &existing));
+            assert!(Arc::ptr_eq(&first, &found));
+            let list = gpu.host().new_list().unwrap();
+            assert!(write(&list, address as u64, 0x1234_5678, 4));
+            list.close();
+            gpu.host().execute(&[&list]);
+            gpu.host().drain();
+            assert_eq!(first.host_bytes(address, 4), 0x1234_5678u32.to_le_bytes());
+            for i in 1..=96 {
+                unregister(base + i, (base + i) as u64);
+            }
+            unregister(base, base as u64);
+        });
+    }
+
+    #[test]
+    fn buffer_interval_owners_match_full_search_after_mutation() {
+        let mut table = BufferTable::default();
+        for i in 0..256usize {
+            let start = ((i * 37) % 127) as u64;
+            table.insert((start, i), 1u64 << (i % 9));
+        }
+        table.insert((u64::MAX - 100, 500), 200);
+        table.insert((u64::MAX - 1, 501), 0);
+        table.insert((17, 1000), u64::MAX);
+        table.insert((1 << 40, 1001), 1 << 63);
+        for pass in 0..3 {
+            for address in (0..640).chain([1 << 40, u64::MAX - 100, u64::MAX - 1, u64::MAX]) {
+                let holders: Vec<_> = table
+                    .entries
+                    .range(..=(address, usize::MAX))
+                    .rev()
+                    .filter(|(_, e)| e.end > address)
+                    .map(|(k, e)| (k.0, e.end - k.0))
+                    .collect();
+                assert_eq!(table.holders(address), holders);
+                for bytes in [0u64, 1, 17, 64, 256, u64::MAX] {
+                    let expected = address.checked_add(bytes.max(1)).and_then(|end| {
+                        table
+                            .entries
+                            .range(..=(address, usize::MAX))
+                            .rev()
+                            .find(|(_, e)| e.end >= end)
+                            .map(|(k, e)| (k.1, e.end))
+                    });
+                    assert_eq!(
+                        table.owner(address, bytes),
+                        expected,
+                        "pass {pass}, address {address:#x}, bytes {bytes:#x}"
+                    );
+                }
+            }
+            for i in 0..256usize {
+                let start = ((i * 37) % 127) as u64;
+                if pass == 0 && i % 2 == 0 {
+                    table.remove((start, i));
+                } else if pass == 1 {
+                    table.insert((start, i), (i % 23) as u64);
+                }
+            }
+        }
     }
 
     /// A mirror counts each 4 KiB page snapshots wrote once.
@@ -8261,6 +8385,61 @@ mod tests {
             back.as_secs_f64() * 1e3,
             written as f64 / 1e6
         );
+    }
+
+    /// Reusing a resource key during allocation must not publish a retired
+    /// copy into its replacement, or hand a replacement to an old recording.
+    #[test]
+    fn a_replaced_buffer_does_not_take_a_retired_generations_shadow() {
+        let test = "shadow::tests::a_replaced_buffer_does_not_take_a_retired_generations_shadow";
+        alone(test, || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            for make_replacement in [false, true] {
+                let base = watched(2 << 20);
+                let len = 0x9_0456u64;
+                register(base, base as u64, len);
+                let (release, held) = std::sync::mpsc::channel();
+                *crate::host::buffers::HOLD.lock().unwrap() =
+                    Some((len.next_multiple_of(1 << 16), held));
+                let waiting = std::thread::spawn(move || find(base as u64, 16).unwrap());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while crate::host::buffers::HOLD.lock().unwrap().is_some() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "allocation did not reach the gate"
+                    );
+                    std::thread::yield_now();
+                }
+                // A title resource pointer and address can both be reused,
+                // even with the same size, while allocation waits in VidMm.
+                unregister(base, base as u64);
+                register(base, base as u64, len);
+                let new = make_replacement.then(|| find(base as u64, 16).unwrap());
+                release.send(()).unwrap();
+                let old = waiting.join().unwrap();
+                if !make_replacement {
+                    assert!(
+                        existing(base as u64, 16).is_none(),
+                        "retired allocation was published into the replacement"
+                    );
+                }
+                let new = new.unwrap_or_else(|| find(base as u64, 16).unwrap());
+                assert!(
+                    !Arc::ptr_eq(&old, &new),
+                    "old recording took the replacement's copy"
+                );
+                old.set_host(base, 16, 0x5a);
+                assert_eq!(
+                    new.host_bytes(base, 16),
+                    vec![0; 16],
+                    "copies share backing memory"
+                );
+                assert_eq!(old.host_bytes(base, 16), vec![0x5a; 16]);
+                unregister(base, base as u64);
+            }
+        });
     }
 
     /// A copy is made without the buffer map's lock held: while one thread
