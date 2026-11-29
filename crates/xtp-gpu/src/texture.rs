@@ -618,17 +618,17 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         &buffer,
         predicate.as_ref(),
     );
-    // Once per submission however many of its lists sample the texture.
-    list.defer_texture(staging.clone());
-    // Then, for this list: whether its copy runs. Not over what a GPU write
-    // submitted before it put there.
+    // Once per submission however many of its lists sample the texture, then
+    // for this list whether its copy runs (not over what a GPU write submitted
+    // before it put there).
     let (bytes, key) = (staging.size, resource as usize);
-    list.defer_host((0, 0), move || {
+    let for_decide = staging.clone();
+    list.defer_texture_with(staging, move || {
         // Not from a buffer that holds nothing detiled (its memory was not
         // mapped at the check).
         let due = !gpu_written(key)
-            && !staging.blank.load(Ordering::Acquire)
-            && target.as_ref().is_none_or(|t| staging.copy_due(t));
+            && !for_decide.blank.load(Ordering::Acquire)
+            && target.as_ref().is_none_or(|t| for_decide.copy_due(t));
         let runs = match &predicate {
             Some(p) => p.decide(due),
             None => true,
@@ -639,7 +639,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         DECIDED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((staging.id, runs));
+            .push((for_decide.id, runs));
     });
     true
 }
@@ -808,34 +808,34 @@ fn upload_late(
     staging
         .recorded
         .store(SWEEPS.load(Ordering::Relaxed), Ordering::Relaxed);
-    // The check at submission; the list holds the state, and the host copy
-    // below, until it is reset.
-    list.defer_texture(staging.clone());
+    // The check at submission and its late-copy decision; the list holds the
+    // state, and the host copy below, until it is reset.
     let (key, before) = (resource as usize, std::ptr::from_ref(list) as usize);
-    list.defer_host((0, 0), move || {
+    let for_decide = staging.clone();
+    list.defer_texture_with(staging, move || {
         // Not over what a GPU write submitted before put there; not from a
         // buffer that holds no detiling (none made: nothing written); not
         // if the host copy has these bytes (copied by a list before).
         let target = Arc::downgrade(&copy);
         if gpu_written(key)
-            || staging.buffer().is_none()
-            || staging.blank.load(Ordering::Acquire)
-            || !staging.copy_due(&target)
+            || for_decide.buffer().is_none()
+            || for_decide.blank.load(Ordering::Acquire)
+            || !for_decide.copy_due(&target)
         {
             return;
         }
-        if !record_late(before, &staging, &copy) {
+        if !record_late(before, &for_decide, &copy) {
             // Not copied after all: its next upload copies.
-            *staging.copied.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *for_decide.copied.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
         COPIES[1].fetch_add(1, Ordering::Relaxed);
-        COPIED[1].fetch_add(staging.size, Ordering::Relaxed);
+        COPIED[1].fetch_add(for_decide.size, Ordering::Relaxed);
         #[cfg(test)]
         DECIDED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((staging.id, true));
+            .push((for_decide.id, true));
     });
 }
 
@@ -1681,7 +1681,7 @@ static NET_LATER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// resource order from where it stopped, a lap every [`NET_LAP`] at most,
 /// and marks suspect those whose memory no longer hashes as what was
 /// detiled.
-fn net_walk() {
+pub(crate) fn net_walk() {
     let budget = net_budget();
     if budget == 0 {
         return;
@@ -2292,11 +2292,72 @@ impl Staging {
     /// turn first (counted with the check).
     pub(crate) fn refresh(&self, before_write: impl FnOnce()) -> usize {
         net_walk();
+        self.refresh_no_net(before_write)
+    }
+
+    /// [`Staging::refresh`] when the caller has already run [`net_walk`]
+    /// for the current batch.
+    pub(crate) fn refresh_no_net(&self, before_write: impl FnOnce()) -> usize {
         if self.host_owned.load(Ordering::Relaxed) {
             0
         } else {
             self.refresh_now(before_write)
         }
+    }
+
+    /// Title layout bytes read when refreshing this texture.
+    pub(crate) fn layout_size(&self) -> u64 {
+        self.layout.size
+    }
+
+    /// Finishes `self` early if it is host-owned or already clean under the
+    /// write watch or guards (without taking a snapshot or hashing).
+    pub(crate) fn try_finish_clean(&self) -> bool {
+        if self.host_owned.load(Ordering::Relaxed) {
+            return true;
+        }
+        if self.force.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if self.force.load(Ordering::Acquire) || last.asked == 0 {
+            return false;
+        }
+        let size = self.layout.size as usize;
+        let start = self.memory as usize;
+        if crate::watch::writes(start, start + size, false).is_some() {
+            if !crate::watch::changed_since(start, start + size, last.asked) {
+                self.note_check(&mut last);
+                return true;
+            }
+            return false;
+        }
+        if guards()
+            && !verify_guards()
+            && !self.suspect.load(Ordering::Relaxed)
+            && let Some(now) = crate::watch::writes(start, start + size, true)
+            && !crate::watch::changed_since(start, start + size, last.asked)
+        {
+            last.asked = now;
+            self.sampled.store(true, Ordering::Relaxed);
+            self.note_check(&mut last);
+            #[cfg(feature = "diagnostics")]
+            self.seen.clean.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    fn note_check(&self, last: &mut Last) {
+        #[cfg(feature = "diagnostics")]
+        {
+            let submission = crate::timestamps::submissions();
+            self.seen.checks.fetch_add(1, Ordering::Relaxed);
+            if last.checked.replace(submission) == Some(submission) {
+                self.seen.again.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let _ = last;
     }
 
     /// Returns the bytes of title memory read.
@@ -2337,14 +2398,7 @@ impl Staging {
     fn check(&self, last: &mut Last, forced: bool, before_write: impl FnOnce()) -> usize {
         let size = self.layout.size as usize;
         let start = self.memory as usize;
-        #[cfg(feature = "diagnostics")]
-        {
-            let submission = crate::timestamps::submissions();
-            self.seen.checks.fetch_add(1, Ordering::Relaxed);
-            if last.checked.replace(submission) == Some(submission) {
-                self.seen.again.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        self.note_check(last);
         if let Some(now) = crate::watch::writes(start, start + size, false) {
             if !forced
                 && last.asked != 0
@@ -3399,7 +3453,7 @@ mod census {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::resource::tests_support::{committed, read_back, sampled};
 
@@ -4229,6 +4283,31 @@ mod tests {
         (resource, crate::resource::host_resource(resource).unwrap())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_staging_4x4(background: u8) -> (This, Arc<Staging>) {
+        let (resource, texture) = texture_4x4(background);
+        let stage = staging(resource, texture).unwrap();
+        (resource, stage)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_release(resource: This) {
+        release(resource);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staging_written_count(stage: &Staging) -> u64 {
+        stage.written.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staging_first_row(stage: &Staging) -> [u8; 16] {
+        let upload = stage.upload.lock().unwrap_or_else(|e| e.into_inner());
+        let upload = upload.as_ref().expect("staged upload buffer");
+        // SAFETY: the guard keeps the mapping alive; first 16 bytes are row 0.
+        unsafe { *(upload.data as *const [u8; 16]) }
+    }
+
     #[test]
     fn consecutive_texture_refreshes_stay_between_host_callbacks() {
         let Some(gpu) =
@@ -4267,6 +4346,122 @@ mod tests {
         gpu.host().drain();
         release(a);
         release(b);
+    }
+
+    #[test]
+    fn batched_uploads_across_read_only_steps_preserve_digests_and_texels() {
+        let test =
+            "texture::tests::batched_uploads_across_read_only_steps_preserve_digests_and_texels";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let _serial = crate::watch::tests::serial();
+
+        // Guarded textures in section views plus a TitleBuffer for interleaved
+        // `Step::Refresh` and an upload allocation for `Step::Fill`.
+        const LEN: usize = 64 << 10;
+        let (view_a, other_a) = section_views(LEN);
+        let (view_b, other_b) = section_views(LEN);
+        let (view_c, other_c) = section_views(LEN);
+        let (res_a, tex_a) = texture_in(view_a);
+        let (res_b, tex_b) = texture_in(view_b);
+        let (res_c, tex_c) = texture_in(view_c);
+        let stage_a = staging(res_a, tex_a).unwrap();
+        let stage_b = staging(res_b, tex_b).unwrap();
+        let stage_c = staging(res_c, tex_c).unwrap();
+        let size_a = stage_a.layout.size as usize;
+        let size_b = stage_b.layout.size as usize;
+        let size_c = stage_c.layout.size as usize;
+
+        // SAFETY: each view owns `LEN` bytes of committed title memory.
+        unsafe {
+            (view_a as *mut u8).write_bytes(0x11, size_a);
+            (view_b as *mut u8).write_bytes(0x22, size_b);
+            (view_c as *mut u8).write_bytes(0x33, size_c);
+        }
+
+        let buf = crate::testgpu::TitleBuffer::new(256);
+        buf.set_words(|w| 0x7000_0000 + w as u32);
+        let shadow = buf.shadow();
+        let fill_src = [0x5au8; 32];
+        let mut fill_dst = [0u8; 32];
+
+        let list = host.new_list().unwrap();
+        assert!(upload(&list, res_a, tex_a));
+        shadow.refresh(&list, buf.address(), 64);
+        assert!(upload(&list, res_b, tex_b));
+        list.defer_fill(fill_dst.as_mut_ptr(), fill_src.as_ptr(), 32);
+        assert!(upload(&list, res_c, tex_c));
+        list.close();
+
+        let _decided = DECIDED.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_decided);
+        DECIDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        host.execute(&[&list]);
+        host.drain();
+
+        assert_eq!(fill_dst, fill_src);
+        assert!(texels_of(host, tex_a).iter().all(|&b| b == 0x11));
+        assert!(texels_of(host, tex_b).iter().all(|&b| b == 0x22));
+        assert!(texels_of(host, tex_c).iter().all(|&b| b == 0x33));
+        // SAFETY: `buf` owns 256 bytes of committed title memory.
+        let buf_bytes = unsafe { std::slice::from_raw_parts(buf.address() as *const u8, 64) };
+        assert_eq!(shadow.host_bytes(buf.address() as usize, 64), buf_bytes);
+
+        // Second submission: only `b` changes, `a` and `c` stay clean.
+        // SAFETY: `view_b` owns `size_b` bytes.
+        unsafe { (view_b as *mut u8).write_bytes(0x44, size_b) };
+        let list2 = host.new_list().unwrap();
+        upload(&list2, res_a, tex_a);
+        shadow.refresh(&list2, buf.address(), 64);
+        upload(&list2, res_b, tex_b);
+        upload(&list2, res_c, tex_c);
+        list2.close();
+        host.execute(&[&list2]);
+        host.drain();
+
+        assert!(texels_of(host, tex_a).iter().all(|&b| b == 0x11));
+        assert!(texels_of(host, tex_b).iter().all(|&b| b == 0x44));
+        assert!(texels_of(host, tex_c).iter().all(|&b| b == 0x33));
+        if guards() && !verify_guards() {
+            assert_eq!(stage_a.written.load(Ordering::Acquire), 1);
+            assert_eq!(stage_b.written.load(Ordering::Acquire), 2);
+            assert_eq!(stage_c.written.load(Ordering::Acquire), 1);
+        }
+
+        // Release staging buffers and verify batched `upload_late` preserves
+        // exact texels when memory changes before submission.
+        drop((stage_a, stage_b, stage_c));
+        list.reset();
+        list2.reset();
+        assert!(release_staging_now(res_a));
+        assert!(release_staging_now(res_b));
+        assert!(release_staging_now(res_c));
+        let late_list = host.new_list().unwrap();
+        upload(&late_list, res_a, tex_a);
+        shadow.refresh(&late_list, buf.address(), 64);
+        upload(&late_list, res_b, tex_b);
+        // Modify both after recording, before submission.
+        // SAFETY: views own their committed memory.
+        unsafe {
+            (view_a as *mut u8).write_bytes(0x55, size_a);
+            (view_b as *mut u8).write_bytes(0x66, size_b);
+        }
+        late_list.close();
+        host.execute(&[&late_list]);
+        host.drain();
+
+        assert!(texels_of(host, tex_a).iter().all(|&b| b == 0x55));
+        assert!(texels_of(host, tex_b).iter().all(|&b| b == 0x66));
+
+        release(res_a);
+        release(res_b);
+        release(res_c);
+        crate::watch::title_memory_remapped(view_a, LEN);
+        crate::watch::title_memory_remapped(view_b, LEN);
+        crate::watch::title_memory_remapped(view_c, LEN);
+        let _ = (other_a, other_b, other_c);
     }
 
     /// What native D3D12 holds after copies of 2×2 blocks of the given

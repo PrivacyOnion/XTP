@@ -1572,9 +1572,13 @@ enum Step {
     /// A memory write the list records on the GPU (bytes), for the
     /// frame-rate line.
     GpuWord(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
-    /// Brings a texture's staging buffer up to date: once per submission,
+    /// Brings a texture's staging buffer up to date (and, optionally, decides
+    /// its copy or records a late copy once refreshed): once per submission,
     /// whichever lists sample it, until a `Copy` or `Run` intervenes.
-    Texture(std::sync::Arc<crate::texture::Staging>),
+    Texture(
+        std::sync::Arc<crate::texture::Staging>,
+        Option<Box<dyn Fn() + Send>>,
+    ),
     /// Reads a CPU-written linear movie plane into a per-list upload buffer.
     Plane((usize, usize), Box<dyn Fn() + Send>),
     /// Shaders of the list pick buffer views of a view heap's title slots
@@ -1807,7 +1811,7 @@ impl Pending {
                     Step::Refresh(_, address, len) => {
                         touches.reads.push((*address, address + len));
                     }
-                    Step::Texture(staging) => {
+                    Step::Texture(staging, _) => {
                         touches.reads.push(staging.range());
                         touches
                             .staging
@@ -3801,9 +3805,22 @@ impl HostList {
     }
 
     /// Brings a texture's staging buffer up to date when the list is
-    /// submitted, keeping it alive until the list is reset.
+    /// submitted, keeping it alive until the list is reset (tests).
+    #[cfg(test)]
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().copies.push(Step::Texture(staging));
+        self.deferred().copies.push(Step::Texture(staging, None));
+    }
+
+    /// Like [`HostList::defer_texture`], running `after` in recorded order once
+    /// the staging buffer has been refreshed.
+    pub(crate) fn defer_texture_with(
+        &self,
+        staging: std::sync::Arc<crate::texture::Staging>,
+        after: impl Fn() + Send + 'static,
+    ) {
+        self.deferred()
+            .copies
+            .push(Step::Texture(staging, Some(Box::new(after))));
     }
 
     /// Refreshes a list-owned movie plane after settling its title memory range.
@@ -3848,16 +3865,21 @@ impl HostList {
         let _steps = Phase::Steps.enter();
         let deferred = self.deferred();
         batch.work.merged_fills += deferred.merged_fills;
+        let mut texture_decisions: Vec<&dyn Fn()> = Vec::new();
         for step in &deferred.copies {
             if wide {
                 // Deferred callbacks can observe upload memory or change
                 // which texture should be refreshed. Keep runs within their
-                // original position in this list, before its late copies.
+                // original position in this list, before its late copies, while
+                // keeping texture refreshes batched across read-only steps.
                 if !matches!(step, Step::Fill(..)) {
                     batch.fill_with(true);
                 }
-                if !matches!(step, Step::Texture(..)) {
-                    batch.refresh_textures();
+                if !matches!(
+                    step,
+                    Step::Texture(..) | Step::Fill(..) | Step::Refresh(..) | Step::Picked(..)
+                ) {
+                    batch.refresh_textures_with(&mut texture_decisions);
                 }
             }
             let kind = match step {
@@ -3973,7 +3995,7 @@ impl HostList {
                     moved(Moved::ListWrite, *bytes);
                     Kind::GpuWord
                 }
-                Step::Texture(staging) => {
+                Step::Texture(staging, decide) => {
                     if batch.texture_due(staging) {
                         let (from, to) = staging.range();
                         if wide
@@ -3981,12 +4003,25 @@ impl HostList {
                             && !batch.has_staging_conflict(staging)
                         {
                             batch.texture_runs.push(staging.clone());
+                            if let Some(decide) = decide {
+                                texture_decisions.push(decide.as_ref());
+                            }
                         } else {
-                            batch.refresh_textures();
+                            batch.refresh_textures_with(&mut texture_decisions);
                             batch.settle(from, to - from, false);
                             let _texture = Phase::Textures.enter();
                             batch.work.texture_bytes +=
                                 staging.refresh(|| batch.settle_staging(staging)) as u64;
+                            drop(_texture);
+                            if let Some(decide) = decide {
+                                decide();
+                            }
+                        }
+                    } else if let Some(decide) = decide {
+                        if batch.texture_runs.is_empty() {
+                            decide();
+                        } else {
+                            texture_decisions.push(decide.as_ref());
                         }
                     }
                     Kind::Texture
@@ -4015,6 +4050,7 @@ impl HostList {
                         batch.add(shadow, address, len);
                     }
                     if !writes.is_empty() {
+                        batch.refresh_textures_with(&mut texture_decisions);
                         for (shadow, from, to) in &writes {
                             let (address, len) = (*from as usize, (to - from) as usize);
                             batch.settle(address, len, false);
@@ -4034,7 +4070,7 @@ impl HostList {
         }
         if wide {
             batch.fill_with(true);
-            batch.refresh_textures();
+            batch.refresh_textures_with(&mut texture_decisions);
         }
     }
 }
@@ -4067,6 +4103,9 @@ struct Batch<'a> {
     /// title address ranges `[from, to)` written at each such step.
     title_writes: u64,
     title_write_ranges: Vec<(usize, usize)>,
+    /// Number of non-empty [`Batch::refresh_textures_with`] flushes (tests).
+    #[cfg(test)]
+    texture_batches: usize,
 }
 
 impl Batch<'_> {
@@ -4182,19 +4221,50 @@ impl Batch<'_> {
             .conflict(address, address.saturating_add(len), false)
     }
 
-    fn refresh_textures(&mut self) {
+    fn refresh_textures_with(&mut self, decisions: &mut Vec<&dyn Fn()>) {
         if self.texture_runs.is_empty() {
+            for decide in decisions.drain(..) {
+                decide();
+            }
             return;
         }
+        #[cfg(test)]
+        {
+            self.texture_batches += 1;
+        }
         let _texture = Phase::Textures.enter();
-        let bytes = std::sync::atomic::AtomicUsize::new(0);
-        crate::workers::each_wide(self.texture_runs.len(), &|i| {
-            // Submission is serialized. The earlier staging users and
-            // writers were ruled out before this run was queued.
-            bytes.fetch_add(self.texture_runs[i].refresh(|| ()), Ordering::Relaxed);
-        });
-        self.texture_runs.clear();
-        self.work.texture_bytes += bytes.into_inner() as u64;
+        crate::texture::net_walk();
+        if self.texture_runs.len() == 1 {
+            self.work.texture_bytes += self.texture_runs[0].refresh_no_net(|| ()) as u64;
+            self.texture_runs.clear();
+            drop(_texture);
+            for decide in decisions.drain(..) {
+                decide();
+            }
+            return;
+        }
+        let mut dirty: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
+        for staging in self.texture_runs.drain(..) {
+            if !staging.try_finish_clean() {
+                dirty.push(staging);
+            }
+        }
+        if !dirty.is_empty() {
+            if dirty.len() > 2 {
+                dirty.sort_unstable_by_key(|a| std::cmp::Reverse(a.layout_size()));
+            }
+            let bytes = std::sync::atomic::AtomicUsize::new(0);
+            crate::workers::each_wide(dirty.len(), &|i| {
+                // Submission is serialized. The earlier staging users and
+                // writers were ruled out before this run was queued.
+                bytes.fetch_add(dirty[i].refresh_no_net(|| ()), Ordering::Relaxed);
+            });
+            self.work.texture_bytes += bytes.into_inner() as u64;
+        }
+        drop(_texture);
+        for decide in decisions.drain(..) {
+            decide();
+        }
     }
 
     /// Checks that no write in the batch can overlap another read or write.
@@ -5898,5 +5968,289 @@ mod batch {
         let factory: IDXGIFactory2 =
             unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
         let _ = super::query_tearing_support(&factory);
+    }
+
+    struct RunTimeViewsGuard;
+
+    impl RunTimeViewsGuard {
+        fn enable() -> Self {
+            crate::descriptor::host::RUN_TIME_VIEWS_TEST.set(Some(true));
+            Self
+        }
+    }
+
+    impl Drop for RunTimeViewsGuard {
+        fn drop(&mut self) {
+            crate::descriptor::host::RUN_TIME_VIEWS_TEST.set(None);
+        }
+    }
+
+    fn make_picked(
+        writing: bool,
+    ) -> (
+        crate::testgpu::TitleBuffer,
+        Arc<crate::descriptor::host::Picked>,
+    ) {
+        let buf = crate::testgpu::TitleBuffer::new(1 << 12);
+        let heap =
+            crate::descriptor::host::HostHeap::new_with(false, 8, true).expect("a host view heap");
+        let slots = vec![0u64; 8 * 4];
+        let slot_addr = slots.as_ptr() as u64;
+        let mut w = [0u32; 10];
+        w[0] = 0;
+        w[1] = 1;
+        if writing {
+            w[2] = 0;
+            w[4] = 16;
+            w[5] = 16;
+            w[8] = 0;
+            crate::descriptor::create_uav(
+                std::ptr::null(),
+                buf.resource(),
+                std::ptr::null(),
+                &w,
+                slot_addr,
+            );
+        } else {
+            w[2] = windows::Win32::Graphics::Direct3D12::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            w[4] = 0;
+            w[6] = 16;
+            w[7] = 16;
+            w[8] = 0;
+            crate::descriptor::create_srv(std::ptr::null(), buf.resource(), &w, slot_addr);
+        }
+        heap.mirror(0, slot_addr, false);
+        let picked = heap.picked_spans(slot_addr).expect("a listing");
+        (buf, picked)
+    }
+
+    #[test]
+    fn texture_steps_batch_across_refresh_fill_and_read_only_picked() {
+        let Some(gpu) = crate::testgpu::device("host::batch::texture_steps_batch_across_read_only")
+        else {
+            return;
+        };
+        let _views = RunTimeViewsGuard::enable();
+        let (r0, s0) = crate::texture::tests::test_staging_4x4(0x11);
+        let (r1, s1) = crate::texture::tests::test_staging_4x4(0x22);
+        let (r2, s2) = crate::texture::tests::test_staging_4x4(0x33);
+        let (r3, s3) = crate::texture::tests::test_staging_4x4(0x44);
+
+        let buf = crate::testgpu::TitleBuffer::new(256);
+        buf.set_words(|w| 0x1000 + w as u32);
+        let shadow = buf.shadow();
+        let (picked_buf, picked_ro) = make_picked(false);
+
+        let fill_src = vec![0x7au8; 32];
+        let mut fill_dst = vec![0u8; 32];
+
+        let list = gpu.host().new_list().unwrap();
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let stages = [s0.clone(), s1.clone(), s2.clone(), s3.clone()];
+        let o0 = order.clone();
+        let all = stages.clone();
+        list.defer_texture_with(s0.clone(), move || {
+            // Because read-only steps do not flush `texture_runs`, every
+            // texture in the batch has already been refreshed when the first
+            // post-refresh callback executes.
+            for stage in &all {
+                assert_eq!(crate::texture::tests::staging_written_count(stage), 1);
+            }
+            o0.lock().unwrap_or_else(|e| e.into_inner()).push(0);
+        });
+        list.defer_refresh(&shadow, buf.address() as usize, 32);
+        list.defer_fill(fill_dst.as_mut_ptr(), fill_src.as_ptr(), 16);
+
+        let o1 = order.clone();
+        list.defer_texture_with(s1.clone(), move || {
+            o1.lock().unwrap_or_else(|e| e.into_inner()).push(1);
+        });
+
+        let mut picked_use = crate::descriptor::host::PickedUse::default();
+        picked_use.defer(&list, &picked_ro, false);
+
+        let o2 = order.clone();
+        list.defer_texture_with(s2.clone(), move || {
+            o2.lock().unwrap_or_else(|e| e.into_inner()).push(2);
+        });
+        list.defer_refresh(&shadow, buf.address() as usize + 64, 32);
+        // SAFETY: second 16-byte slice of `fill_dst`/`fill_src`.
+        list.defer_fill(
+            unsafe { fill_dst.as_mut_ptr().add(16) },
+            unsafe { fill_src.as_ptr().add(16) },
+            16,
+        );
+
+        let o3 = order.clone();
+        list.defer_texture_with(s3.clone(), move || {
+            o3.lock().unwrap_or_else(|e| e.into_inner()).push(3);
+        });
+
+        let mut batch = Batch {
+            submission: crate::shadow::submission(),
+            ..Batch::default()
+        };
+        list.run_deferred_with(&mut batch, true);
+
+        assert_eq!(batch.texture_batches, 1, "expected one combined wide flush");
+        assert_eq!(
+            *order.lock().unwrap_or_else(|e| e.into_inner()),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(fill_dst, fill_src);
+        assert_eq!(batch.refreshes.len(), 3);
+        for (stage, byte) in [(&s0, 0x11), (&s1, 0x22), (&s2, 0x33), (&s3, 0x44)] {
+            assert_eq!(crate::texture::tests::staging_first_row(stage), [byte; 16]);
+        }
+
+        drop(picked_buf);
+        for r in [r0, r1, r2, r3] {
+            crate::texture::tests::test_release(r);
+        }
+    }
+
+    #[test]
+    fn mutating_steps_flush_texture_runs_before_mutation() {
+        let Some(gpu) = crate::testgpu::device("host::batch::mutating_steps_flush_texture_runs")
+        else {
+            return;
+        };
+        let _views = RunTimeViewsGuard::enable();
+        let seen_before = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        // 1. `Step::Copy` flushes pending textures BEFORE overwriting title memory.
+        {
+            let (r0, s0) = crate::texture::tests::test_staging_4x4(0x11);
+            let (from, to) = s0.range();
+            let len = to - from;
+            let new_bytes = vec![0xAAu8; len];
+            let list = gpu.host().new_list().unwrap();
+            let s0_first = s0.clone();
+            let sb = seen_before.clone();
+            list.defer_texture_with(s0.clone(), move || {
+                sb.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(crate::texture::tests::staging_first_row(&s0_first)[0]);
+            });
+            list.defer_copy(from as *mut u8, new_bytes.as_ptr(), len);
+            list.defer_texture_with(s0.clone(), || {});
+            let mut batch = Batch {
+                submission: crate::shadow::submission(),
+                ..Batch::default()
+            };
+            list.run_deferred_with(&mut batch, true);
+            assert_eq!(batch.texture_batches, 2);
+            assert_eq!(
+                *seen_before.lock().unwrap_or_else(|e| e.into_inner()),
+                [0x11],
+                "Step::Copy must flush s0 before mutating its memory"
+            );
+            assert_eq!(crate::texture::tests::staging_first_row(&s0), [0xAA; 16]);
+            crate::texture::tests::test_release(r0);
+        }
+
+        // 2. `Step::Run` flushes pending textures BEFORE running its mutating callback.
+        {
+            let (r0, s0) = crate::texture::tests::test_staging_4x4(0x22);
+            let (from, to) = s0.range();
+            let len = to - from;
+            let list = gpu.host().new_list().unwrap();
+            let s0_check = s0.clone();
+            list.defer_texture_with(s0.clone(), || {});
+            list.defer((from, len), (0, 0), move || {
+                assert_eq!(crate::texture::tests::staging_written_count(&s0_check), 1);
+                assert_eq!(
+                    crate::texture::tests::staging_first_row(&s0_check),
+                    [0x22; 16]
+                );
+                // SAFETY: `from..from + len` is `s0`'s live title memory.
+                unsafe { (from as *mut u8).write_bytes(0xBB, len) };
+            });
+            list.defer_texture_with(s0.clone(), || {});
+            let mut batch = Batch {
+                submission: crate::shadow::submission(),
+                ..Batch::default()
+            };
+            list.run_deferred_with(&mut batch, true);
+            assert_eq!(batch.texture_batches, 2);
+            assert_eq!(crate::texture::tests::staging_first_row(&s0), [0xBB; 16]);
+            crate::texture::tests::test_release(r0);
+        }
+
+        // 3. `Step::Host` flushes pending textures BEFORE running its callback.
+        {
+            let (r0, s0) = crate::texture::tests::test_staging_4x4(0x33);
+            let (r1, s1) = crate::texture::tests::test_staging_4x4(0x44);
+            let list = gpu.host().new_list().unwrap();
+            let s0_check = s0.clone();
+            let s1_check = s1.clone();
+            list.defer_texture_with(s0.clone(), || {});
+            list.defer_host((0, 0), move || {
+                assert_eq!(crate::texture::tests::staging_written_count(&s0_check), 1);
+                assert_eq!(crate::texture::tests::staging_written_count(&s1_check), 0);
+            });
+            list.defer_texture_with(s1.clone(), || {});
+            let mut batch = Batch {
+                submission: crate::shadow::submission(),
+                ..Batch::default()
+            };
+            list.run_deferred_with(&mut batch, true);
+            assert_eq!(batch.texture_batches, 2);
+            crate::texture::tests::test_release(r0);
+            crate::texture::tests::test_release(r1);
+        }
+
+        // 4. `Step::GpuWrite` flushes pending textures BEFORE recording the GPU write.
+        {
+            let (r0, s0) = crate::texture::tests::test_staging_4x4(0x55);
+            let (r1, s1) = crate::texture::tests::test_staging_4x4(0x66);
+            let buf = crate::testgpu::TitleBuffer::new(256);
+            let shadow = buf.shadow();
+            let list = gpu.host().new_list().unwrap();
+            let s0_first = s0.clone();
+            let s1_first = s1.clone();
+            list.defer_texture_with(s0.clone(), move || {
+                assert_eq!(crate::texture::tests::staging_written_count(&s0_first), 1);
+                assert_eq!(crate::texture::tests::staging_written_count(&s1_first), 0);
+            });
+            shadow.gpu_writes(&list, buf.address(), 64);
+            list.defer_texture_with(s1.clone(), || {});
+            let mut batch = Batch {
+                submission: crate::shadow::submission(),
+                ..Batch::default()
+            };
+            list.run_deferred_with(&mut batch, true);
+            assert_eq!(batch.texture_batches, 2);
+            crate::texture::tests::test_release(r0);
+            crate::texture::tests::test_release(r1);
+        }
+
+        // 5. `Step::Picked` with non-empty `writes` flushes pending textures BEFORE
+        // declaring GPU writes.
+        {
+            let (r0, s0) = crate::texture::tests::test_staging_4x4(0x77);
+            let (r1, s1) = crate::texture::tests::test_staging_4x4(0x88);
+            let (picked_buf, picked_rw) = make_picked(true);
+            let list = gpu.host().new_list().unwrap();
+            let s0_first = s0.clone();
+            let s1_first = s1.clone();
+            list.defer_texture_with(s0.clone(), move || {
+                assert_eq!(crate::texture::tests::staging_written_count(&s0_first), 1);
+                assert_eq!(crate::texture::tests::staging_written_count(&s1_first), 0);
+            });
+            let mut picked_use = crate::descriptor::host::PickedUse::default();
+            picked_use.defer(&list, &picked_rw, true);
+            list.defer_texture_with(s1.clone(), || {});
+            let mut batch = Batch {
+                submission: crate::shadow::submission(),
+                ..Batch::default()
+            };
+            list.run_deferred_with(&mut batch, true);
+            assert_eq!(batch.texture_batches, 2);
+            drop(picked_buf);
+            crate::texture::tests::test_release(r0);
+            crate::texture::tests::test_release(r1);
+        }
     }
 }
