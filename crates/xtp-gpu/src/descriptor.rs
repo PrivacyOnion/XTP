@@ -3401,18 +3401,33 @@ mod tests {
         assert!(synced.0.is_none());
     }
 
+    /// A scan-only look reports pending records only: on a heap of the
+    /// test's own (its address in [`LOOKED_AT_BY_TESTS`], so no other
+    /// test's [`sync_heaps`] looks at it), a scan after a drain finds
+    /// nothing pending, one after a record stored as bytes finds it
+    /// pending, and the drain after clears it.
     #[cfg(windows)]
     #[test]
-    fn sync_heaps_scan_only_returns_false_when_nothing_is_pending() {
-        if !LOOKED_AT_BY_TESTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-        {
+    fn scan_only_look_returns_false_when_nothing_is_pending() {
+        let Some(_gpu) =
+            crate::testgpu::device("scan_only_look_returns_false_when_nothing_is_pending")
+        else {
             return;
-        }
-        let _drain = sync_heaps(false);
-        assert!(!sync_heaps(true));
+        };
+        let memory = TitlePages::new(1, 0);
+        let per_page = (crate::watch::PAGE / 32) as u32;
+        let h = placed_views(memory.at as u64, per_page);
+        let title = heap(h);
+        title.host().expect("a host heap");
+        let mut found = Copies::default();
+        title.look_for_copies(&mut found, false);
+        assert!(!title.look_for_copies(&mut found, true));
+        let record = constant_record(256);
+        store_record(title, &record, 0);
+        assert!(title.look_for_copies(&mut found, true));
+        title.look_for_copies(&mut found, false);
+        assert!(!title.look_for_copies(&mut found, true));
+        release_placed(h);
     }
 
     #[cfg(windows)]
