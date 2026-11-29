@@ -921,8 +921,8 @@ fn rt_spares_serve_later_generations_once_free() {
     let rec = Recorder::new(list.host()).expect("a DXR recorder");
     let mut table = Registry::default();
     let (free, held) = (
-        ResultBuffer::new(&rec, 4096).unwrap(),
-        ResultBuffer::new(&rec, 4096).unwrap(),
+        ResultBuffer::new(&rec, 4096, false).unwrap(),
+        ResultBuffer::new(&rec, 4096, false).unwrap(),
     );
     let gpu = free.gpu();
     // A recording or a slot still holds this one.
@@ -939,7 +939,7 @@ fn rt_spares_serve_later_generations_once_free() {
     assert!(table.take_spare(0x100, 4096).is_some(), "free once let go");
     assert!(table.spares.is_empty());
     for _ in 0..SPARES + 2 {
-        table.keep_spare(0x100, ResultBuffer::new(&rec, 256).unwrap());
+        table.keep_spare(0x100, ResultBuffer::new(&rec, 256, false).unwrap());
     }
     assert_eq!(table.spares[&0x100].len(), SPARES);
     let frame = table.aged;
@@ -948,7 +948,7 @@ fn rt_spares_serve_later_generations_once_free() {
     table.age_spares(frame + SPARE_FRAMES + 1);
     assert!(table.spares.is_empty(), "given back");
     // Memory the title releases or builds over drops its spares.
-    table.keep_spare(0x300, ResultBuffer::new(&rec, 256).unwrap());
+    table.keep_spare(0x300, ResultBuffer::new(&rec, 256, false).unwrap());
     table.retire(0x2c0, 0x340, None);
     assert!(table.spares.is_empty());
 }
@@ -1474,6 +1474,7 @@ fn rt_a_refit_of_changed_topology_rebuilds() {
     let mut refit = tlas_refit(tlas.address(), &two);
     refit.Inputs.NumDescs = 2;
     let other = TitleList::new();
+    // SAFETY: the title list and the instance buffer are live.
     // SAFETY: the title list and the instance buffer are live.
     unsafe { assert!(Builder.build(other.this(), &refit)) };
     other.run();
