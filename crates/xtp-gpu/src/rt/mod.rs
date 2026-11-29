@@ -15,6 +15,7 @@ mod indices;
 mod instances;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod probe;
+mod refit;
 
 use instances::BlasMap;
 use std::collections::BTreeMap;
@@ -195,32 +196,54 @@ impl<'a> Recorder<'a> {
     /// A result of `bytes` for a structure at title address `at`: the
     /// result of a generation retired there that nothing holds any more
     /// ([`Registry::take_spare`]), else a new one.
-    fn result(&self, at: Option<u64>, bytes: u64) -> Option<Arc<ResultBuffer>> {
-        if let Some(spare) = at.and_then(|at| registry().take_spare(at, bytes)) {
+    fn result(&self, at: Option<u64>, bytes: u64, update: bool) -> Option<Arc<ResultBuffer>> {
+        // A spare is a released generation's result: the driver may keep
+        // its dead structure's metadata by its address, so an update does
+        // not build over one ([`ResultBuffer::new`]).
+        if !update && let Some(spare) = at.and_then(|at| registry().take_spare(at, bytes)) {
             return Some(spare);
         }
-        evicting(|| ResultBuffer::new(self, bytes))
+        evicting(|| ResultBuffer::new(self, bytes, update))
     }
 
     /// Records the build of `inputs` into a result of its own, reusing one
-    /// retired at title address `at` when it can.
-    fn build(&self, inputs: &Inputs, at: Option<u64>, ordered: bool) -> Option<Structure> {
+    /// retired at title address `at` when it can. `source` is the result a
+    /// `PERFORM_UPDATE` build updates ([`refit`]), or 0 for a full build.
+    ///
+    /// The prebuild is asked of the inputs without `PERFORM_UPDATE` — a
+    /// full build's sizes, which also serve an update — and the scratch is
+    /// the larger of the two the prebuild reports.
+    fn build(
+        &self,
+        inputs: &Inputs,
+        at: Option<u64>,
+        ordered: bool,
+        source: u64,
+    ) -> Option<Structure> {
+        let mut prebuild = *inputs;
+        prebuild.Flags &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
         let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: the caller owns all geometry descriptions for this call.
         unsafe {
             self.device
-                .GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut sizes)
+                .GetRaytracingAccelerationStructurePrebuildInfo(&prebuild, &mut sizes)
         };
         if sizes.ResultDataMaxSizeInBytes == 0 {
             return None;
         }
-        let result = self.result(at, sizes.ResultDataMaxSizeInBytes)?;
+        let update = source != 0;
+        let result = self.result(at, sizes.ResultDataMaxSizeInBytes, update)?;
+        if !update {
+            result.rebuilt();
+        }
         let mut scratch = self
             .list
             .rt_scratch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let bytes = sizes.ScratchDataSizeInBytes;
+        let bytes = sizes
+            .ScratchDataSizeInBytes
+            .max(sizes.UpdateScratchDataSizeInBytes);
         let mut scratch_address = 0;
         if bytes != 0 {
             if scratch.as_ref().is_none_or(|buffer| width(buffer) < bytes) {
@@ -246,10 +269,9 @@ impl<'a> Recorder<'a> {
             let what = unsafe { describe(inputs) };
             let at = at.map_or_else(|| "none".into(), |at| format!("{at:#x}"));
             format!(
-                "host DXR build {what}, title address {at}, result {} at {:#x}, scratch {}",
+                "host DXR build {what}, title address {at}, result {} at {:#x}, scratch {bytes}",
                 sizes.ResultDataMaxSizeInBytes,
                 result.gpu(),
-                sizes.ScratchDataSizeInBytes
             )
         });
         // SAFETY: all GPU ranges are owned by this recording. The global barrier orders prior
@@ -265,7 +287,7 @@ impl<'a> Recorder<'a> {
                     Inputs: *inputs,
                     DestAccelerationStructureData: result.gpu(),
                     ScratchAccelerationStructureData: scratch_address,
-                    SourceAccelerationStructureData: 0,
+                    SourceAccelerationStructureData: source,
                 },
                 postbuild
                     .as_ref()
@@ -279,6 +301,8 @@ impl<'a> Recorder<'a> {
             instances: None,
             compacted_size: postbuild.map(|(_, size)| size),
             holds: None,
+            identity: None,
+            flags: inputs.Flags,
         })
     }
 
@@ -300,7 +324,10 @@ impl<'a> Recorder<'a> {
         // A replay may rebuild different geometry into the same source.
         // Its allocation bounds every execution, unlike a prior fence's measurement.
         let bytes = capacity;
-        let dest = self.result(Some(at), bytes)?;
+        let dest = self.result(Some(at), bytes, false)?;
+        // A copy writes the whole structure: whatever its destination's
+        // addresses held is replaced, as a full build's is.
+        dest.rebuilt();
         self.list.keep_rt_result(&dest);
         #[cfg(feature = "diagnostics")]
         self.list.note_op(|| {
@@ -324,6 +351,12 @@ impl<'a> Recorder<'a> {
             producer: Producer::recorded(self.list),
             instances: source.instances.as_ref().map(|map| map.capture(self.list)),
             result: dest,
+            // A compacted copy is not what its inputs built: not an update
+            // source whose description the identity names.
+            identity: match mode {
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT => None,
+                _ => source.identity.clone(),
+            },
             ..source.clone()
         })
     }
@@ -363,6 +396,13 @@ struct Structure {
     /// A TLAS's stand-in BLAS, which its instances of a BLAS the host does
     /// not have name ([`empty_tlas`]), or that of the empty TLAS it is.
     holds: Option<Arc<ResultBuffer>>,
+    /// What this build's title inputs fixed, for [`refit`] to refit or skip
+    /// a later build of the same address.
+    identity: Option<Arc<refit::Identity>>,
+    /// The build flags the result was made with, sanitized, with
+    /// `PERFORM_UPDATE` on an updated one: a later update of it must carry
+    /// the same flags ([`refit`]).
+    flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
 }
 
 impl Structure {
@@ -383,6 +423,7 @@ type WeakSlot = std::sync::Weak<Mutex<Option<Structure>>>;
 type Candidates = Arc<BTreeMap<u64, Slot>>;
 
 struct BuildSlot {
+    dst: u64,
     known_extent: bool,
     generation: u64,
     slot: Slot,
@@ -393,11 +434,13 @@ impl BuildSlot {
     fn submit(&self, list: &HostList, built: Option<Structure>) {
         let slot = self.slot.clone();
         let overwritten = self.overwritten.clone();
+        let (dst, generation) = (self.dst, self.generation);
         list.defer_host((0, 0), move || {
             for old in &overwritten {
                 *old.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = built.clone();
+            registry().retract_pending_blas(dst, generation);
         });
     }
 }
@@ -436,6 +479,13 @@ struct Registry {
     spares: BTreeMap<u64, Vec<Spare>>,
     /// The frame spares were last aged in.
     aged: u64,
+    /// The BLAS builds and refits whose slot update is still deferred
+    /// ([`BuildSlot::submit`]), per title address: the generation that
+    /// built or refit it, and the recording that did. A TLAS of the same
+    /// recording must not be skipped over one ([`refit::plan`]): the
+    /// tables its plan compares still resolve the previous generation,
+    /// while its instances would be rewritten to the new one at the queue.
+    pending: BTreeMap<u64, Vec<(u64, Arc<()>)>>,
 }
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
@@ -604,6 +654,7 @@ impl Registry {
             },
         );
         BuildSlot {
+            dst: start,
             known_extent: bytes
                 .map_or(owner.is_some(), |n| n > 0 && start.checked_add(n).is_some()),
             generation: self.generation,
@@ -643,6 +694,34 @@ impl Registry {
                 )
             })
             .clone()
+    }
+
+    /// Notes the BLAS at `address` was built or refit at `generation` in
+    /// `recording`, whose slot still holds its previous generation.
+    fn note_pending_blas(&mut self, address: u64, generation: u64, recording: &Arc<()>) {
+        let notes = self.pending.entry(address).or_default();
+        if notes.iter().all(|&(g, _)| g != generation) {
+            notes.push((generation, recording.clone()));
+        }
+    }
+
+    /// Retracts the note of the build at `generation`, whose slot update
+    /// has run: the tables now resolve what it built.
+    fn retract_pending_blas(&mut self, address: u64, generation: u64) {
+        if let Some(notes) = self.pending.get_mut(&address) {
+            notes.retain(|&(g, _)| g != generation);
+            if notes.is_empty() {
+                self.pending.remove(&address);
+            }
+        }
+    }
+
+    /// Whether the BLAS at `address` was built or refit in `recording` and
+    /// its slot still holds its previous generation.
+    fn pending_blas(&self, address: u64, recording: &Arc<()>) -> bool {
+        self.pending
+            .get(&address)
+            .is_some_and(|notes| notes.iter().any(|(_, token)| Arc::ptr_eq(token, recording)))
     }
 }
 
@@ -767,6 +846,7 @@ fn empty_tlas(rec: &Recorder<'_>) -> Option<(Arc<ResultBuffer>, Arc<ResultBuffer
             },
             None,
             false,
+            0,
         )?;
         let address = blas.result.gpu();
         // An identity transform, ID and mask 0, the BLAS address last.
@@ -791,6 +871,7 @@ fn empty_tlas(rec: &Recorder<'_>) -> Option<(Arc<ResultBuffer>, Arc<ResultBuffer
             },
             None,
             true,
+            0,
         )?;
         Some((tlas, blas.result))
     })();
@@ -881,6 +962,10 @@ struct PreparedBlas {
     result_bytes: u64,
     scratch_bytes: u64,
     decode_bytes: u64,
+    /// What this build's raw title inputs fixed ([`refit::Identity`]), for
+    /// the chunk's plan to refit or skip the build against its last
+    /// generation, and for the published structure to carry.
+    identity: Option<refit::Identity>,
 }
 
 struct ChunkItem {
@@ -907,6 +992,14 @@ unsafe fn prepare_blas(
     if !known_extent {
         return None;
     }
+    // From the raw title descriptions, whose addresses `triangles` only
+    // translates in its own copies.
+    let identity = refit::on()
+        .then(|| {
+            // SAFETY: the descriptors are borrowed from this title call only.
+            unsafe { refit::Identity::of_blas(inputs) }
+        })
+        .flatten();
     let clean = Inputs {
         Flags: sanitized_flags(inputs.Flags),
         ..*inputs
@@ -939,6 +1032,7 @@ unsafe fn prepare_blas(
         result_bytes: sizes.ResultDataMaxSizeInBytes,
         scratch_bytes: sizes.ScratchDataSizeInBytes,
         decode_bytes,
+        identity,
     })
 }
 
@@ -976,32 +1070,94 @@ fn flush_blas_chunk(
         result: Arc<ResultBuffer>,
         prepared: PreparedBlas,
         scratch_offset: u64,
+        /// The last generation's result a `PERFORM_UPDATE` build updates,
+        /// or 0 for a full build.
+        source: u64,
     }
     let mut valid = Vec::with_capacity(chunk.len());
+    let mut registered = 0u32;
     for item in chunk {
+        // The structure last published at the address, before `begin`
+        // retires it.
+        let previous = if refit::on() {
+            registry().structures.get(&item.dst).cloned()
+        } else {
+            None
+        };
         let slot = registry().begin(item.dst, item.title_bytes);
-        let built = if slot.known_extent {
-            item.prepared.and_then(|p| {
-                let result = recorder.result(Some(item.dst), p.result_bytes)?;
-                Some((result, p))
+        // The plan before the result: an update's destination is chosen
+        // by it ([`Recorder::result`]).
+        let planned = if slot.known_extent {
+            item.prepared.map(|mut prepared| {
+                let plan = refit::plan(previous.as_ref(), prepared.identity.as_mut(), list);
+                (plan, prepared)
             })
         } else {
             None
         };
-        if let Some((result, prepared)) = built {
-            valid.push(ValidBlas {
-                dst: item.dst,
-                slot,
-                result,
-                prepared,
-                scratch_offset: 0,
-            });
+        if let Some((plan, prepared)) = planned {
+            match plan {
+                refit::Plan::Skip => {
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| {
+                        format!(
+                            "host DXR build at {:#x} skipped: unchanged since its last generation",
+                            item.dst
+                        )
+                    });
+                    let Some(prev) = previous else {
+                        refuse_blas_slot(Some(list), item.dst, slot);
+                        continue;
+                    };
+                    slot.submit(list, Some(prev.clone()));
+                    if registry().finish(item.dst, slot.generation, Some(prev)) {
+                        registered += 1;
+                    }
+                }
+                refit::Plan::Refit(source) => {
+                    // The refit reads the source on the GPU: kept for this
+                    // recording, as [`build_one`] keeps its refit's source,
+                    // so it is not given back and reused while in flight.
+                    if let Some(prev) = &previous {
+                        prev.retain(list);
+                    }
+                    match recorder.result(Some(item.dst), prepared.result_bytes, true) {
+                        Some(result) => valid.push(ValidBlas {
+                            dst: item.dst,
+                            slot,
+                            result,
+                            prepared,
+                            scratch_offset: 0,
+                            source,
+                        }),
+                        None => refuse_blas_slot(Some(list), item.dst, slot),
+                    }
+                }
+                refit::Plan::Build => {
+                    match recorder.result(Some(item.dst), prepared.result_bytes, false) {
+                        // A full build replaces whatever its destination's
+                        // addresses held: an update may build there later.
+                        Some(result) => {
+                            result.rebuilt();
+                            valid.push(ValidBlas {
+                                dst: item.dst,
+                                slot,
+                                result,
+                                prepared,
+                                scratch_offset: 0,
+                                source: 0,
+                            })
+                        }
+                        None => refuse_blas_slot(Some(list), item.dst, slot),
+                    }
+                }
+            }
         } else {
             refuse_blas_slot(Some(list), item.dst, slot);
         }
     }
     if valid.is_empty() {
-        return (false, 0);
+        return (false, registered);
     }
     let _timing = crate::timestamps::command(list, crate::timestamps::What::RaytracingBuild, None);
     let has_jobs = valid.iter().any(|v| !v.prepared.jobs.is_empty());
@@ -1034,7 +1190,7 @@ fn flush_blas_chunk(
         }
     }
     if valid.is_empty() {
-        return (false, 0);
+        return (false, registered);
     }
     let mut total_scratch = 0u64;
     for v in &mut valid {
@@ -1060,7 +1216,7 @@ fn flush_blas_chunk(
             for v in valid {
                 refuse_blas_slot(Some(list), v.dst, v.slot);
             }
-            return (false, 0);
+            return (false, registered);
         };
         list.keep(current);
         // SAFETY: `current` is a live UAV buffer at least `total_scratch` bytes wide.
@@ -1076,13 +1232,16 @@ fn flush_blas_chunk(
             recorder.commands.ResourceBarrier(&[uav_barrier()]);
         }
         for v in &valid {
-            let inputs = Inputs {
+            let mut inputs = Inputs {
                 DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                 Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
                     pGeometryDescs: v.prepared.geometries.as_ptr(),
                 },
                 ..v.prepared.inputs
             };
+            if v.source != 0 {
+                inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+            }
             let scratch_address = if v.prepared.scratch_bytes != 0 {
                 scratch_base + v.scratch_offset
             } else {
@@ -1111,7 +1270,7 @@ fn flush_blas_chunk(
                     Inputs: inputs,
                     DestAccelerationStructureData: v.result.gpu(),
                     ScratchAccelerationStructureData: scratch_address,
-                    SourceAccelerationStructureData: 0,
+                    SourceAccelerationStructureData: v.source,
                 },
                 postbuild
                     .as_ref()
@@ -1123,12 +1282,17 @@ fn flush_blas_chunk(
                 instances: None,
                 compacted_size: postbuild.map(|(_, size)| size),
                 holds: None,
+                identity: None,
+                flags: inputs.Flags,
             });
         }
         recorder.commands.ResourceBarrier(&[uav_barrier()]);
     }
-    let mut registered = 0u32;
-    for (v, structure) in valid.into_iter().zip(built_structures) {
+    for (v, mut structure) in valid.into_iter().zip(built_structures) {
+        structure.identity = v.prepared.identity.map(Arc::new);
+        // Its slot update is deferred: a TLAS of this recording must not
+        // skip over it ([`refit::plan`]).
+        registry().note_pending_blas(v.dst, v.slot.generation, &list.rt_recording());
         v.slot.submit(list, Some(structure.clone()));
         if registry().finish(v.dst, v.slot.generation, Some(structure)) {
             registered += 1;
@@ -1155,20 +1319,65 @@ unsafe fn build_one(
             barrier: false,
         };
     }
+    // The structure last published at the address, before `begin` retires
+    // it: a build of unchanged inputs skips, an update refits it.
+    let previous = if refit::on() {
+        registry().structures.get(&dst).cloned()
+    } else {
+        None
+    };
     let generation = registry().begin(dst, title_bytes);
     let barrier = std::cell::Cell::new(false);
     let built = (|| {
         if !generation.known_extent {
             return None;
         }
-        // The title supplies full geometry on refits. Rebuilding it also handles
-        // changed index data without relying on DXR's fixed-topology update contract.
         let mut inputs = desc.Inputs;
         inputs.Flags = sanitized_flags(inputs.Flags);
         let list = crate::list::host_list(title_list)?;
         let recorder = Recorder::new(list)?;
         let _timing =
             crate::timestamps::command(list, crate::timestamps::What::RaytracingBuild, None);
+        // What this build fixes about its inputs, from the title's raw
+        // descriptions, before `triangles` translates their addresses in
+        // its own copies: the raw flags, which the sanitized copy below
+        // strips `PERFORM_UPDATE` from, decide whether the build may be
+        // refit or skipped at all.
+        let mut identity = match desc.Inputs.Type {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL => {
+                // SAFETY: the descriptors are borrowed from this title call only.
+                unsafe { refit::Identity::of_blas(&desc.Inputs) }
+            }
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL => {
+                // SAFETY: `desc.Inputs` is a top-level build's.
+                unsafe { refit::Identity::of_tlas(&desc.Inputs) }
+            }
+            _ => None,
+        };
+        // An update of the structure last published here: its result as
+        // the source, a new result as the destination, the update flags
+        // on. A refit that cannot be recorded falls back to the full
+        // build below, of the same inputs.
+        let mut updated = None;
+        match refit::plan(previous.as_ref(), identity.as_mut(), list) {
+            refit::Plan::Skip => {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| {
+                    format!(
+                        "host DXR build at {dst:#x} skipped: unchanged since its last generation"
+                    )
+                });
+                return previous.clone();
+            }
+            refit::Plan::Refit(source) => {
+                if let Some(prev) = &previous {
+                    prev.retain(list);
+                }
+                updated = Some(source);
+            }
+            refit::Plan::Build => {}
+        }
+        let source = updated.unwrap_or(0);
         match inputs.Type {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL => {
                 // SAFETY: the descriptors are borrowed from this title call only.
@@ -1178,15 +1387,24 @@ unsafe fn build_one(
                     indices::record(&recorder, title_list, &mut geometries, &jobs, dst)?;
                 }
                 let ordered = ordered || !jobs.is_empty();
-                let inputs = Inputs {
+                let mut inputs = Inputs {
                     DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
                         pGeometryDescs: geometries.as_ptr(),
                     },
                     ..inputs
                 };
-                let built = recorder.build(&inputs, Some(dst), ordered)?;
+                if updated.is_some() {
+                    inputs.Flags |=
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+                }
+                let built = recorder.build(&inputs, Some(dst), ordered, source)?;
                 barrier.set(true);
+                // Its slot update is deferred: a TLAS of this recording
+                // must not skip over it ([`refit::plan`]).
+                registry().note_pending_blas(dst, generation.generation, &list.rt_recording());
+                let mut built = built;
+                built.identity = identity.map(Arc::new);
                 Some(built)
             }
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL => {
@@ -1214,16 +1432,25 @@ unsafe fn build_one(
                         instances: Some(map),
                         compacted_size: None,
                         holds: Some(stand_in),
+                        identity: None,
+                        flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE,
                     });
                 }
+                let mut inputs = inputs;
+                if updated.is_some() {
+                    inputs.Flags |=
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+                }
                 // The rewrite's barriers order what came before this build.
-                let built = recorder.build(&inputs, Some(dst), true)?;
+                let built = recorder.build(&inputs, Some(dst), true, source)?;
                 barrier.set(true);
-                Some(Structure {
+                let mut built = Structure {
                     instances: Some(map),
                     holds: Some(stand_in),
                     ..built
-                })
+                };
+                built.identity = identity.map(Arc::new);
+                Some(built)
             }
             _ => None,
         }

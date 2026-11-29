@@ -64,6 +64,15 @@ impl UploadMap {
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&map);
         Some(map)
     }
+
+    /// The BLAS result the table names at the title address `address`.
+    pub(super) fn result_at(&self, address: u64) -> Option<&Arc<ResultBuffer>> {
+        // Sorted: `resolve` collects a `BTreeMap`.
+        self.generations
+            .binary_search_by(|(a, _)| a.cmp(&address))
+            .ok()
+            .map(|i| &self.generations[i].1)
+    }
 }
 
 /// BLAS referenced by the latest execution of this TLAS generation. Each
