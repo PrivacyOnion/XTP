@@ -3,8 +3,34 @@
 //! Submission preparation and copy-back scans share a small pool of reusable
 //! helper threads. Set `XTP_WIDE=1` to enable parallel work and AVX2 comparisons.
 
+use std::cell::Cell;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
+
+thread_local! {
+    /// Nesting depth of active [`Pool::each`] / [`Pool::help`] execution on this thread.
+    static IN_WIDE: Cell<usize> = const { Cell::new(0) };
+}
+
+struct WideScope;
+
+impl WideScope {
+    fn enter() -> Self {
+        let _ = IN_WIDE.try_with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for WideScope {
+    fn drop(&mut self) {
+        let _ = IN_WIDE.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Whether the current thread is executing inside a [`Pool::each`] worker scope.
+pub(crate) fn in_wide() -> bool {
+    IN_WIDE.try_with(|depth| depth.get() > 0).unwrap_or(false)
+}
 
 /// Whether `XTP_WIDE=1` enables parallel submission and copy-back scans.
 /// Unset or `0` keeps the original single-threaded paths.
@@ -73,11 +99,12 @@ impl Inner {
             if let Some((work, i)) = take(&mut state) {
                 state.running += 1;
                 drop(state);
-                // SAFETY: `state.running` was incremented while `work` was
-                // live, so `Pool::each` cannot return or drop the closure
-                // until `state.running` reaches zero below.
-                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                    (*work.0)(i)
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _wide = WideScope::enter();
+                    // SAFETY: `state.running` was incremented while `work` was
+                    // live, so `Pool::each` cannot return or drop the closure
+                    // until `state.running` reaches zero below.
+                    unsafe { (*work.0)(i) }
                 }));
                 state = self.state();
                 state.running -= 1;
@@ -184,6 +211,7 @@ impl Pool {
             }
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _wide = WideScope::enter();
             loop {
                 let item = {
                     let mut state = self.inner.state();
@@ -412,5 +440,27 @@ mod tests {
             count.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(count.into_inner(), 100);
+    }
+
+    #[test]
+    fn in_wide_tracks_active_pool_workers_and_resets_after_panic() {
+        assert!(!in_wide());
+        let pool = Pool::new("xtp-pool-in-wide", 2);
+        let saw_wide = AtomicUsize::new(0);
+        pool.each(16, &|_| {
+            assert!(in_wide());
+            saw_wide.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(saw_wide.into_inner(), 16);
+        assert!(!in_wide());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.each(4, &|i| {
+                assert!(in_wide());
+                assert_ne!(i, 0, "expected panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(!in_wide());
     }
 }

@@ -2933,6 +2933,65 @@ fn read_title(dst: *mut u8, src: usize, len: usize) -> usize {
     zeros
 }
 
+/// Reads all of `[src, src + dst.len())` with plain loads ([`read_title`]).
+/// Returns `true` only when every byte was read cleanly (`zeros == 0`), in
+/// which case all of `dst` is initialized; returns `false` if any page could
+/// not be read or user-mode plain reads are disabled (`!plain()`).
+pub(crate) fn read_title_all(dst: &mut [std::mem::MaybeUninit<u8>], src: usize) -> bool {
+    read_title_all_with(dst, src, crate::workers::wide())
+}
+
+/// [`read_title_all`] with explicit worker-pool selection (`wide`). When
+/// `dst.len() >= WIDE_COPY_CHUNK`, `wide` is true, and the caller is not
+/// already inside an [`crate::workers::each_wide`] worker, fans out
+/// page-aligned `512 KiB` chunks across worker threads.
+pub(crate) fn read_title_all_with(
+    dst: &mut [std::mem::MaybeUninit<u8>],
+    src: usize,
+    wide: bool,
+) -> bool {
+    let len = dst.len();
+    if len == 0 {
+        return true;
+    }
+    if !plain() {
+        return false;
+    }
+    let Some(end) = src.checked_add(len) else {
+        return false;
+    };
+    if len >= WIDE_COPY_CHUNK && wide && !crate::workers::in_wide() {
+        let chunks = page_chunk_count(src, end);
+        if chunks >= 2 {
+            #[derive(Clone, Copy)]
+            struct SendPtr(*mut u8);
+            // SAFETY: each worker index `idx` writes only to its disjoint
+            // `[lo - src .. hi - src)` subrange inside `dst`.
+            unsafe impl Send for SendPtr {}
+            // SAFETY: as above.
+            unsafe impl Sync for SendPtr {}
+
+            let dst_base = SendPtr(dst.as_mut_ptr().cast::<u8>());
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            crate::workers::each_wide(chunks, &|idx| {
+                if failed.load(Ordering::Relaxed) {
+                    return;
+                }
+                let base = dst_base;
+                let (lo, hi) = page_chunk_bounds(src, end, idx);
+                // SAFETY: `lo >= src`, `hi <= end`, and `[lo - src .. hi - src)`
+                // are pairwise disjoint across all `idx` within `dst`.
+                let chunk_dst = unsafe { base.0.add(lo - src) };
+                if read_title(chunk_dst, lo, hi - lo) != 0 {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            });
+            return !failed.into_inner();
+        }
+    }
+    read_title(dst.as_mut_ptr().cast::<u8>(), src, len) == 0
+}
+
 /// Reads title memory at `src` into `dst` with the kernel's copy, which
 /// fails on a guarded page and leaves its guard: 64 KiB at a time, then by
 /// 4 KiB page in a piece that fails, as `crate::host::copy_mapped` does;

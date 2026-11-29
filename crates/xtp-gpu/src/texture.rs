@@ -322,27 +322,47 @@ fn evict_after_of(value: Option<&str>) -> Option<u64> {
 /// after it.
 static RELEASE_CURSOR: Mutex<usize> = Mutex::new(0);
 
-/// Room for a check's snapshot of texture memory, kept at the largest
-/// changed so far: the one room the checks read memory into, write-watched
-/// or not ([`Last`]).
-static SNAPSHOT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// Maximum snapshot buffer capacity retained per thread in [`SNAPSHOT`]
+/// (64 MiB), so an outlier huge texture does not permanently pin
+/// multi-hundred-MiB allocations across worker threads.
+const MAX_SNAPSHOT_KEPT: usize = 64 << 20;
 
-/// [`SNAPSHOT`]'s room, `len` bytes of it, out of the lock: a check that
-/// finds it taken (another check at the same time) reads into a room of
-/// its own, given back after ([`give_room`]).
+thread_local! {
+    /// Per-thread scratch room for a check's snapshot of texture memory,
+    /// avoiding mutex contention when worker threads check textures in parallel.
+    static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes this thread's [`SNAPSHOT`] room with `len() == 0` and capacity for at
+/// least `len` bytes, without zero-filling it first: callers fill `0..len`
+/// through `spare_capacity_mut()[..len]` and call `set_len(len)` only after
+/// every byte is initialized (or `resize(len, 0)` on a sparse fallback), then
+/// return it via [`give_room`].
 fn take_room(len: usize) -> Vec<u8> {
-    let mut room = std::mem::take(&mut *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()));
-    room.resize(len, 0);
+    let mut room = SNAPSHOT
+        .try_with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+        .unwrap_or_default();
+    room.clear();
+    if room.capacity() < len {
+        room.reserve_exact(len);
+    }
     room
 }
 
-/// Gives a room [`take_room`] handed out back to [`SNAPSHOT`], which keeps
-/// the larger of it and what it holds.
-fn give_room(room: Vec<u8>) {
-    let mut kept = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
-    if room.capacity() > kept.capacity() {
-        *kept = room;
+/// Returns a room handed out by [`take_room`] to this thread's [`SNAPSHOT`],
+/// keeping the larger buffer up to [`MAX_SNAPSHOT_KEPT`]; oversized outlier
+/// allocations are dropped instead of pinning memory on worker threads.
+fn give_room(mut room: Vec<u8>) {
+    if room.capacity() > MAX_SNAPSHOT_KEPT {
+        return;
     }
+    room.clear();
+    let _ = SNAPSHOT.try_with(|cell| {
+        let mut kept = cell.borrow_mut();
+        if room.capacity() > kept.capacity() {
+            *kept = room;
+        }
+    });
 }
 
 /// Textures whose host copy a GPU write (a copy or resolve into it) was
@@ -723,10 +743,12 @@ fn fill_plane(
         return true;
     }
     let mut read = take_room(len);
-    if !crate::host::read_into(at as *const u8, &mut read) {
+    if !crate::host::read_into_uninit(at as *const u8, &mut read.spare_capacity_mut()[..len]) {
         give_room(read);
         return false;
     }
+    // SAFETY: `read_into_uninit` succeeded for `len` bytes, initializing `0..len`.
+    unsafe { read.set_len(len) };
     let result = layout.detile(&read, 0, 0, out, pitch, bytes);
     if let Err(ref error) = result {
         once!("could not copy a linear movie plane into the list's upload buffer: {error:?}");
@@ -2438,25 +2460,38 @@ impl Staging {
         size
     }
 
-    /// The texture's memory, `size` bytes of it, read into the room the
-    /// checks share ([`take_room`]) through the kernel, which tells pages
-    /// that are not mapped: all of them mapped, or, for a reserved host copy,
-    /// at least one unit of its tiles whose memory is all readable
-    /// (`map_units` maps those units, the copy leaves the others; what is not
-    /// mapped reads as zeros). `None` otherwise (including hole-only reads
-    /// with no complete committed unit): nothing is detiled from it, so the
-    /// host copy keeps its staged texels and digest.
+    /// The texture's memory, `size` bytes of it, read into this thread's
+    /// snapshot room ([`take_room`]): first via fast user-mode reads
+    /// (`shadow::read_title_all`), falling back to the kernel's copy
+    /// (`host::read_into_uninit`, which pins pending copy-backs when
+    /// `readmap` is enabled), and finally to a zero-filled sparse read for a
+    /// reserved host copy when at least one unit of its tiles is completely
+    /// readable (`map_units` maps those units, the copy leaves the others; what
+    /// is not mapped reads as zeros). `None` otherwise (including hole-only
+    /// reads with no complete committed unit): nothing is detiled from it, so
+    /// the host copy keeps its staged texels and digest.
     // Attribution: addresses sparse hole read digest preservation from
     // TaynanGT/Vice-Tay commit 26aeded1 (GPL-3.0-or-later) using committed
     // range/unit coverage rather than zero-content filtering.
     fn snapshot(&self, size: usize) -> Option<Vec<u8>> {
         let mut room = take_room(size);
-        if crate::host::read_into(self.memory, &mut room) {
+        let dst = &mut room.spare_capacity_mut()[..size];
+        if crate::shadow::read_title_all(dst, self.memory as usize) {
+            // SAFETY: `read_title_all` returned `true`, so every byte of
+            // `dst[..size]` was written cleanly.
+            unsafe { room.set_len(size) };
+            return Some(room);
+        }
+        if crate::host::read_into_uninit(self.memory, dst) {
+            // SAFETY: `read_into_uninit` returned `true`, so all `size` bytes
+            // of `dst[..size]` were transferred cleanly.
+            unsafe { room.set_len(size) };
             return Some(room);
         }
         if let Some(tiles) = self.tiles()
             && any_committed(self.memory, size)
         {
+            room.resize(size, 0);
             let parts = crate::host::copy_mapped_parts(room.as_mut_ptr(), self.memory, size, false);
             if !parts.is_empty() && self.units_in(&tiles, &parts).into_iter().any(|u| u) {
                 return Some(room);
@@ -6033,6 +6068,374 @@ mod tests {
                 "{name}: failed detile must not modify destination"
             );
 
+            type Release = extern "system" fn(This) -> u32;
+            assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
+        }
+    }
+
+    #[test]
+    fn snapshot_fast_path_matches_digest_for_small_and_large_committed_textures() {
+        use std::mem::MaybeUninit;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READONLY,
+            PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+
+        let test = "texture::tests::snapshot_fast_path_matches_digest_for_small_and_large_committed_textures";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+
+        // Small (< 512 KiB) and large (>= 1 MiB) committed textures.
+        for (name, desc) in [
+            ("small_16k", sampled(64, 64, 28)),
+            ("large_1m", sampled(512, 512, 28)),
+        ] {
+            let resource = committed(&desc);
+            let started = Instant::now();
+            while crate::resource::host_resource(resource).is_none() {
+                assert!(
+                    started.elapsed().as_secs() < 5,
+                    "{name}: host copy never became resident"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let texture = crate::resource::host_resource(resource).unwrap();
+            let state = staging(resource, texture).unwrap();
+            let (memory, _) = crate::resource::texture_memory(resource).unwrap();
+            let size = state.layout.size as usize;
+
+            let fill_pattern = |seed: u8| {
+                // SAFETY: `memory` is the texture's committed title buffer of `size` bytes.
+                let slice = unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), size) };
+                for (i, b) in slice.iter_mut().enumerate() {
+                    *b = seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 8)) as u8);
+                }
+            };
+
+            // Pass 1: populates `PAGES` via kernel read; pass 2: pure user-mode `try_copy`.
+            fill_pattern(0x13);
+            // SAFETY: `memory` is committed for `size` bytes.
+            let expected_1 = unsafe { std::slice::from_raw_parts(memory, size) }.to_vec();
+            let digest_1 = blake3::hash(&expected_1);
+            for pass in 0..2 {
+                let snap = state
+                    .snapshot(size)
+                    .unwrap_or_else(|| panic!("{name}: pass {pass} snapshot failed"));
+                assert_eq!(snap.len(), size, "{name}: pass {pass} len");
+                assert_eq!(blake3::hash(&snap), digest_1, "{name}: pass {pass} digest");
+                assert_eq!(snap, expected_1, "{name}: pass {pass} bytes");
+                give_room(snap);
+            }
+
+            // Pass 3: mutate title memory and snapshot again on the fast user-mode path.
+            fill_pattern(0x79);
+            // SAFETY: `memory` is committed for `size` bytes.
+            let expected_2 = unsafe { std::slice::from_raw_parts(memory, size) }.to_vec();
+            let digest_2 = blake3::hash(&expected_2);
+            let snap_2 = state.snapshot(size).expect("mutated snapshot");
+            assert_eq!(blake3::hash(&snap_2), digest_2, "{name}: mutated digest");
+            assert_eq!(snap_2, expected_2, "{name}: mutated bytes");
+            give_room(snap_2);
+
+            // End-to-end submission refresh updates staged hash and GPU host copy.
+            sample_in(host, resource, 1);
+            if !state
+                .last
+                .lock()
+                .unwrap()
+                .hash
+                .is_some_and(|h| h == digest_2)
+            {
+                // For write-watched textures `last.hash` stays `None`, verify `detiled`/GPU copy.
+                let read = read_back(host, texture, COPY_DEST);
+                assert!(!read.is_empty(), "{name}: GPU copy readback");
+            }
+
+            // Direct `read_title_all_with` parity for both sequential and wide chunked paths,
+            // plus nested-worker safety inside `workers::each_wide`.
+            for wide in [false, true] {
+                let mut out: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); size];
+                assert!(
+                    crate::shadow::read_title_all_with(&mut out, memory as usize, wide),
+                    "{name}: read_title_all_with(wide={wide}) failed"
+                );
+                // SAFETY: `read_title_all_with` returned `true`, initializing all `size` bytes.
+                let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), size) };
+                assert_eq!(bytes, expected_2.as_slice(), "{name}: wide={wide} parity");
+            }
+            let mem_addr = memory as usize;
+            crate::workers::each_wide(2, &|_| {
+                let mut out: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); size];
+                assert!(crate::shadow::read_title_all_with(&mut out, mem_addr, true));
+                // SAFETY: `read_title_all_with` returned `true`.
+                let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), size) };
+                assert_eq!(bytes, expected_2.as_slice());
+            });
+
+            type Release = extern "system" fn(This) -> u32;
+            assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
+        }
+
+        // Verify `read_title_all_with` reads `PAGE_READONLY` cleanly without disturbing it,
+        // and leaves `PAGE_GUARD` guarded while returning `false`.
+        const LEN: usize = 64 << 10;
+        // SAFETY: fresh private allocation for protection tests.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!base.is_null());
+        // SAFETY: `base` is committed read-write for `LEN` bytes.
+        unsafe { base.cast::<u8>().write_bytes(0x5A, LEN) };
+        let mut old = 0;
+        // SAFETY: changing protection on our private test allocation.
+        let ok = unsafe { VirtualProtect(base, LEN, PAGE_READONLY, &mut old) };
+        assert_ne!(ok, 0);
+        let mut ro_out: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); LEN];
+        assert!(crate::shadow::read_title_all_with(
+            &mut ro_out,
+            base as usize,
+            false
+        ));
+        // SAFETY: `read_title_all_with` returned `true`.
+        let ro_bytes = unsafe { std::slice::from_raw_parts(ro_out.as_ptr().cast::<u8>(), LEN) };
+        assert!(ro_bytes.iter().all(|&b| b == 0x5A));
+        // SAFETY: plain POD struct zero-initialized before `VirtualQuery`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid query on our allocation.
+        let queried = unsafe { VirtualQuery(base, &mut info, size_of_val(&info)) };
+        assert_ne!(queried, 0);
+        assert_eq!(info.Protect, PAGE_READONLY);
+
+        // Now mark the middle page with `PAGE_GUARD`: `read_title_all_with` must fail and
+        // preserve `PAGE_GUARD`.
+        // SAFETY: valid page inside our private test allocation.
+        let guarded = unsafe {
+            VirtualProtect(
+                base.cast::<u8>().add(4096).cast(),
+                4096,
+                PAGE_READWRITE | PAGE_GUARD,
+                &mut old,
+            )
+        };
+        assert_ne!(guarded, 0);
+        let mut guard_out: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); LEN];
+        assert!(!crate::shadow::read_title_all_with(
+            &mut guard_out,
+            base as usize,
+            false
+        ));
+        // SAFETY: valid query on the guarded page.
+        let queried = unsafe {
+            VirtualQuery(
+                base.cast::<u8>().add(4096).cast(),
+                &mut info,
+                size_of_val(&info),
+            )
+        };
+        assert_ne!(queried, 0);
+        assert_ne!(info.Protect & PAGE_GUARD, 0);
+        // SAFETY: freeing our private test allocation.
+        unsafe { VirtualFree(base, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+
+    #[test]
+    fn snapshot_fallback_preserves_zeros_and_none_for_uncommitted_and_sparse() {
+        use std::mem::MaybeUninit;
+        use windows_sys::Win32::System::Memory::{
+            MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+        };
+
+        let test =
+            "texture::tests::snapshot_fallback_preserves_zeros_and_none_for_uncommitted_and_sparse";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+
+        // 1. Completely uncommitted reservation fails `read_title_all_with` (both narrow & wide).
+        const RESERVE_LEN: usize = 1 << 20;
+        // SAFETY: private reserved-only allocation.
+        let reserved_mem = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                RESERVE_LEN,
+                MEM_RESERVE,
+                windows_sys::Win32::System::Memory::PAGE_NOACCESS,
+            )
+        };
+        assert!(!reserved_mem.is_null());
+        for wide in [false, true] {
+            let mut out: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); RESERVE_LEN];
+            assert!(!crate::shadow::read_title_all_with(
+                &mut out,
+                reserved_mem as usize,
+                wide
+            ));
+        }
+        // SAFETY: freeing our private reservation.
+        unsafe { VirtualFree(reserved_mem, 0, MEM_RELEASE) };
+
+        // 2. Partially committed reserved texture: pre-polluted thread-local room must still
+        // yield exact zeros in the unmapped hole and committed bytes in complete units.
+        const LEN: usize = 1 << 20;
+        const PAGE: usize = 4096;
+        let at = private_memory(LEN, false);
+        let Some((resource, texture, tiles)) = reserved(&sampled_chain(256, 1, 9), Some(at)) else {
+            eprintln!("{test}: skipped, the device reserves no textures (tiled resources tier 2)");
+            free_memory(at, LEN);
+            return;
+        };
+        let _alone = SweptAlone::new(resource);
+        let state = staging(resource, texture).unwrap();
+        let layout = state.layout.clone();
+        let size = layout.size as usize;
+        assert!(size <= LEN);
+
+        // Fill all pages with `0x3C`, then decommit one page in mip 0.
+        // SAFETY: committed private test allocation.
+        unsafe { (at as *mut u8).write_bytes(0x3C, size) };
+        let (mip0_start, mip0_end) = title_mip(&layout, 0, 0).expect("mip 0");
+        let hole_page = (mip0_start as usize).next_multiple_of(PAGE);
+        assert!(hole_page + PAGE <= mip0_end as usize);
+        // SAFETY: decommitting one page inside our private test allocation.
+        let freed = unsafe { VirtualFree((at + hole_page) as *mut _, PAGE, MEM_DECOMMIT) };
+        assert_ne!(freed, 0);
+
+        // Dirty this thread's `SNAPSHOT` buffer with `0xA5` first to verify sparse fallback
+        // explicitly zero-fills rather than exposing stale buffer bytes.
+        let mut dirty = take_room(size);
+        dirty.resize(size, 0xA5);
+        give_room(dirty);
+
+        let snap = state.snapshot(size).expect("partial sparse snapshot");
+        assert_eq!(snap.len(), size);
+        assert!(
+            snap[hole_page..hole_page + PAGE].iter().all(|&b| b == 0),
+            "unmapped hole in sparse snapshot must be zero-filled"
+        );
+        let (mip1_start, mip1_end) = title_mip(&layout, 0, 1).expect("mip 1");
+        assert!(
+            snap[mip1_start as usize..mip1_end as usize]
+                .iter()
+                .all(|&b| b == 0x3C),
+            "committed mip 1 bytes must be preserved"
+        );
+        give_room(snap);
+
+        // Decommit almost everything so no complete unit remains; snapshot must return `None`.
+        let tail_page = (size - PAGE) & !(PAGE - 1);
+        if tail_page > 0 {
+            // SAFETY: decommitting pages inside our private test allocation.
+            let _ = unsafe { VirtualFree(at as *mut _, tail_page, MEM_DECOMMIT) };
+            assert!(!state.filled_units(&tiles).into_iter().any(|u| u));
+            assert!(state.snapshot(size).is_none());
+        }
+
+        let _ = gpu;
+        release(resource);
+        free_memory(at, LEN);
+    }
+
+    #[test]
+    fn parallel_refresh_uses_thread_local_rooms_without_corruption_and_caps_retained_capacity() {
+        let test = "texture::tests::parallel_refresh_uses_thread_local_rooms_without_corruption_and_caps_retained_capacity";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+
+        // Verify thread-local `SNAPSHOT` drops outlier allocations above `MAX_SNAPSHOT_KEPT`
+        // while retaining normal buffers up to `MAX_SNAPSHOT_KEPT`.
+        let huge = take_room(MAX_SNAPSHOT_KEPT + 4096);
+        assert!(huge.capacity() >= MAX_SNAPSHOT_KEPT + 4096);
+        give_room(huge);
+        let after_huge = take_room(4096);
+        assert!(after_huge.capacity() <= MAX_SNAPSHOT_KEPT);
+        give_room(after_huge);
+
+        let normal = take_room(1 << 20);
+        give_room(normal);
+        let reused = take_room(4096);
+        assert!(reused.capacity() >= (1 << 20));
+        give_room(reused);
+
+        // Build several distinct textures (mix of < 512 KiB and >= 1 MiB) and refresh them
+        // concurrently across multiple threads and `each_wide`.
+        let descs = [
+            sampled(64, 64, 28),
+            sampled(512, 512, 28),
+            sampled(128, 128, 28),
+            sampled(512, 512, 28),
+        ];
+        let items: Vec<(This, Arc<Staging>, usize, usize)> = descs
+            .iter()
+            .map(|desc| {
+                let resource = committed(desc);
+                let started = Instant::now();
+                while crate::resource::host_resource(resource).is_none() {
+                    assert!(
+                        started.elapsed().as_secs() < 5,
+                        "host copy never became resident"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let texture = crate::resource::host_resource(resource).unwrap();
+                let state = staging(resource, texture).unwrap();
+                let (memory, _) = crate::resource::texture_memory(resource).unwrap();
+                let size = state.layout.size as usize;
+                (resource, state, memory as usize, size)
+            })
+            .collect();
+        let refresh_targets: Vec<(Arc<Staging>, usize)> = items
+            .iter()
+            .map(|(_, state, _, size)| (state.clone(), *size))
+            .collect();
+
+        for round in 0..2u8 {
+            for (idx, (_, _, memory, size)) in items.iter().enumerate() {
+                // SAFETY: `memory` is committed for `size` bytes.
+                let slice = unsafe { std::slice::from_raw_parts_mut((*memory) as *mut u8, *size) };
+                let seed = round.wrapping_mul(64).wrapping_add(idx as u8 * 19 + 1);
+                for (j, b) in slice.iter_mut().enumerate() {
+                    *b = seed.wrapping_add((j.wrapping_mul(29) ^ (j >> 7)) as u8);
+                }
+            }
+
+            // Refresh all textures in parallel via `each_wide` and also across spawned threads.
+            crate::workers::each_wide(refresh_targets.len(), &|i| {
+                let (ref state, size) = refresh_targets[i];
+                let refreshed = state.refresh(|| ());
+                assert_eq!(refreshed, size);
+            });
+
+            std::thread::scope(|scope| {
+                for (idx, (_, state, mem, size)) in items.iter().enumerate() {
+                    let state = state.clone();
+                    let mem = *mem;
+                    let size = *size;
+                    scope.spawn(move || {
+                        let snap = state.snapshot(size).expect("parallel thread snapshot");
+                        // SAFETY: `mem` is committed for `size` bytes.
+                        let expected =
+                            unsafe { std::slice::from_raw_parts(mem as *const u8, size) };
+                        assert_eq!(
+                            blake3::hash(&snap),
+                            blake3::hash(expected),
+                            "round {round} tex {idx} digest mismatch"
+                        );
+                        assert_eq!(snap, expected, "round {round} tex {idx} byte mismatch");
+                        give_room(snap);
+                    });
+                }
+            });
+        }
+
+        for (resource, _, _, _) in items {
             type Release = extern "system" fn(This) -> u32;
             assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
         }

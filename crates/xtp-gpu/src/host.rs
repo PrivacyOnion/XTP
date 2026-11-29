@@ -4575,6 +4575,12 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// Reads title memory at `src` into uninitialized `dst`; returns `true` only
+/// when all `dst.len()` bytes were transferred cleanly.
+pub(crate) fn read_into_uninit(src: *const u8, dst: &mut [std::mem::MaybeUninit<u8>]) -> bool {
+    read(src, dst.as_mut_ptr().cast::<u8>(), dst.len())
+}
+
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
@@ -4584,7 +4590,9 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
     let copy = |done: &mut usize| unsafe {
+        *done = 0;
         ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, done) != 0
+            && *done == len
     };
     if copy(&mut done) {
         return true;
