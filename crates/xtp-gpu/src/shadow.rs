@@ -82,7 +82,7 @@ pub(crate) struct Shadow {
     len: u64,
     /// Per page of title memory from `start`'s on: what the copy last took
     /// of it, and after which write-watch asking.
-    copied: Mutex<Vec<Taken>>,
+    copied: Mutex<CopiedPages>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges GPU work of submissions not finished yet writes (its shaders,
@@ -175,6 +175,10 @@ struct Taken {
 }
 
 impl Taken {
+    fn fragmented(self) -> bool {
+        self.asked != 0 && self.to == 0
+    }
+
     /// Whether the copy holds the page's bytes `[from, to)` (offsets in the
     /// page) as title memory has them, the page last found written at the
     /// asking `write` (0: never).
@@ -192,6 +196,90 @@ impl Taken {
             asked: now,
             from: from as u32,
             to: to as u32,
+        }
+    }
+}
+
+/// Most pages have one current interval. Allocate a list only when two
+/// views leave a hole in the same watched page.
+struct CopiedPages {
+    pages: Vec<Taken>,
+    fragments: BTreeMap<usize, Vec<(usize, usize)>>,
+}
+
+impl CopiedPages {
+    fn replace(&mut self, page: usize, taken: Taken) {
+        if self.pages[page].fragmented() {
+            self.fragments.remove(&page);
+        }
+        self.pages[page] = taken;
+    }
+
+    fn holds(&self, page: usize, from: usize, to: usize, write: u64) -> bool {
+        let taken = self.pages[page];
+        if taken.fragmented() && write <= taken.asked {
+            let runs = &self.fragments[&page];
+            let i = runs.partition_point(|&(_, end)| end < to);
+            return runs.get(i).is_some_and(|&(a, _)| a <= from);
+        }
+        taken.holds(from, to, write)
+    }
+
+    /// Tell the copy loop which bytes it may skip, then record the union.
+    fn cover(
+        &mut self,
+        page: usize,
+        range: (usize, usize),
+        now: u64,
+        write: u64,
+        mut skip: impl FnMut(usize, usize),
+    ) {
+        let (a, b) = range;
+        let taken = self.pages[page];
+        if taken.holds(a, b, write) {
+            skip(a, b);
+            return;
+        }
+        if taken.asked == 0 || write > taken.asked {
+            self.replace(page, Taken::new(now, a, b));
+            return;
+        }
+        if !taken.fragmented() {
+            let (lo, hi) = (taken.from as usize, taken.to as usize);
+            if a <= hi && lo <= b {
+                if a.max(lo) < b.min(hi) {
+                    skip(a.max(lo), b.min(hi));
+                }
+                self.pages[page] = Taken::new(now, a.min(lo), b.max(hi));
+                return;
+            }
+            let pair = [(lo, hi), (a, b)];
+            let mut runs = Vec::from(pair);
+            runs.sort_unstable();
+            self.fragments.insert(page, runs);
+            self.pages[page] = Taken::new(now, 0, 0);
+            return;
+        }
+        let runs = self.fragments.get_mut(&page).expect("fragmented page");
+        let first = runs.partition_point(|&(_, hi)| hi < a);
+        if runs.get(first).is_some_and(|&(lo, hi)| lo <= a && b <= hi) {
+            skip(a, b);
+            return;
+        }
+        let count = runs[first..].partition_point(|&(lo, _)| lo <= b);
+        let (mut from, mut to) = (a, b);
+        for &(lo, hi) in &runs[first..first + count] {
+            if a.max(lo) < b.min(hi) {
+                skip(a.max(lo), b.min(hi));
+            }
+            from = from.min(lo);
+            to = to.max(hi);
+        }
+        runs.splice(first..first + count, [(from, to)]);
+        if runs.len() == 1 {
+            self.replace(page, Taken::new(now, from, to));
+        } else {
+            self.pages[page].asked = now;
         }
     }
 }
@@ -556,7 +644,10 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![Taken::default(); pages as usize]),
+            copied: Mutex::new(CopiedPages {
+                pages: vec![Taken::default(); pages as usize],
+                fragments: BTreeMap::new(),
+            }),
             watched: AtomicU8::new(0),
             busy: Mutex::default(),
             before: Mutex::default(),
@@ -1121,7 +1212,7 @@ impl Shadow {
         };
         let (written, now) = crate::watch::publish(address, key, gpu, before)?;
         if address.is_multiple_of(PAGE) && gpu.len() == PAGE {
-            lock(&self.copied)[address / PAGE - start / PAGE] = Taken::new(now, 0, PAGE);
+            lock(&self.copied).replace(address / PAGE - start / PAGE, Taken::new(now, 0, PAGE));
         }
         #[cfg(feature = "diagnostics")]
         if written == 0 {
@@ -1486,7 +1577,7 @@ impl Shadow {
         let base = start / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         for page in current {
-            copied[page - base] = Taken::new(now, 0, PAGE);
+            copied.replace(page - base, Taken::new(now, 0, PAGE));
         }
     }
 
@@ -1553,17 +1644,12 @@ impl Shadow {
         busy: &[(usize, usize)],
         polled: Option<u64>,
     ) -> usize {
-        let mut gaps = Vec::with_capacity(busy.len() + 1);
         let mut at = from;
-        for &(a, e) in busy {
-            if a > at {
-                gaps.push((at, a));
-            }
+        let gaps = busy.iter().copied().chain([(to, to)]).filter_map(|(a, e)| {
+            let gap = (at < a).then_some((at, a));
             at = at.max(e);
-        }
-        if at < to {
-            gaps.push((at, to));
-        }
+            gap
+        });
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED && !whole_ranges() {
             let now = match polled {
                 Some(now) => Some(now),
@@ -1575,7 +1661,7 @@ impl Shadow {
             };
             if let Some(now) = now {
                 self.watched.store(1, Ordering::Relaxed);
-                let copied: usize = gaps.iter().map(|&(a, b)| self.copy_stale(a, b, now)).sum();
+                let copied: usize = gaps.map(|(a, b)| self.copy_stale(a, b, now)).sum();
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -1586,7 +1672,7 @@ impl Shadow {
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
-        gaps.iter().map(|&(a, b)| self.copy(a, b)).sum()
+        gaps.map(|(a, b)| self.copy(a, b)).sum()
     }
 
     /// [`Shadow::update`] as before W1 (`XTP_SHADOW_ONCE=0`): an asking per
@@ -1633,7 +1719,12 @@ impl Shadow {
         (from / PAGE..=(to - 1) / PAGE).any(|page| {
             let write = crate::watch::last_write(page);
             let at = page * PAGE;
-            !copied[page - base].holds(from.max(at) - at, to.min(at + PAGE) - at, write)
+            !copied.holds(
+                page - base,
+                from.max(at) - at,
+                to.min(at + PAGE) - at,
+                write,
+            )
         })
     }
 
@@ -1694,33 +1785,26 @@ impl Shadow {
             // the page).
             let (a, b) = (from.max(at) - at, to.min(at + PAGE) - at);
             let whole = (start.max(at) - at, end.min(at + PAGE) - at);
-            let taken = &mut copied[page - base];
-            if taken.holds(a, b, write) {
-                if let Some(first) = run.take() {
-                    bytes += self.copy((first * PAGE).max(from), at.min(to));
+            run.get_or_insert(at + a);
+            let mut skip = |lo, hi| {
+                if let Some(first) = run.take()
+                    && first < at + lo
+                {
+                    bytes += self.copy(first, at + lo);
                 }
-                continue;
+                run = (hi < b).then_some(at + hi);
+            };
+            if once() {
+                copied.cover(page - base, (a, b), now, write, skip);
+            } else if copied.holds(page - base, a, b, write) {
+                skip(a, b);
+            } else if (a, b) == whole {
+                copied.replace(page - base, Taken::new(now, a, b));
             }
-            if (a, b) == whole {
-                *taken = Taken::new(now, a, b);
-            } else if once() {
-                // What it holds still, unwritten since, if this part
-                // overlaps or touches it: both.
-                let near = taken.asked != 0
-                    && write <= taken.asked
-                    && a <= taken.to as usize
-                    && taken.from as usize <= b;
-                *taken = if near {
-                    Taken::new(now, a.min(taken.from as usize), b.max(taken.to as usize))
-                } else {
-                    Taken::new(now, a, b)
-                };
-            }
-            run.get_or_insert(page);
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+            bytes += self.copy(first, to);
         }
         bytes
     }
@@ -2921,6 +3005,16 @@ pub(super) unsafe fn fill_upload(dst: *mut u8, src: usize, len: usize) {
     let measured = false;
     if measured || !plain() {
         crate::host::copy_mapped(dst, src as *const u8, len, false);
+        return;
+    }
+    if len >= 1 << 20 && crate::workers::wide() && !crate::workers::in_wide() {
+        let dst = dst as usize;
+        crate::workers::each_wide(page_chunk_count(src, src + len), &|i| {
+            let (lo, hi) = page_chunk_bounds(src, src + len, i);
+            // SAFETY: the chunks partition the caller's disjoint source and
+            // destination. A chunk is at most WIDE_COPY_CHUNK bytes.
+            unsafe { fill_upload((dst + (lo - src)) as *mut u8, lo, hi - lo) };
+        });
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -7528,11 +7622,17 @@ mod tests {
         assert_eq!(shadow.update(window, 0x100), 0x100);
         assert_eq!(shadow.update(window, PAGE), 0, "the first page whole");
         assert_eq!(shadow.host_bytes(window, PAGE), title(window, PAGE));
-        // A part of the third page apart from what it holds: copied, and
-        // held instead.
+        // Disjoint views in the same page both stay current.
         assert_eq!(shadow.update(window + 2 * PAGE + 0x400, 0x100), 0x100);
         assert_eq!(shadow.update(window + 2 * PAGE + 0x400, 0x100), 0);
-        assert_eq!(shadow.update(window + 2 * PAGE, 0x100), 0x100);
+        assert_eq!(shadow.update(window + 2 * PAGE, 0x100), 0);
+        // Only the two ends of an enclosing request are missing.
+        assert_eq!(shadow.update(window + 2 * PAGE + 0x200, 0x100), 0x100);
+        assert_eq!(shadow.update(window + 2 * PAGE + 0x180, 0x200), 0x100);
+        assert_eq!(shadow.update(window + 2 * PAGE + 0x180, 0x200), 0);
+        set_title(window + 2 * PAGE + 0x210, 1, 0x44);
+        assert_eq!(shadow.update(window + 2 * PAGE + 0x180, 0x200), 0x200);
+        assert_eq!(shadow.host_bytes(window + 2 * PAGE + 0x210, 1), [0x44]);
     }
 
     /// A refresh around what shaders in flight write: one asking for the
@@ -9723,6 +9823,20 @@ mod tests {
             shadow_wide.host_bytes(base_wide, total_len),
             shadow_seq.host_bytes(base_seq, total_len)
         );
+    }
+
+    #[test]
+    fn wide_fill_preserves_unaligned_edges_across_chunks() {
+        let test = "shadow::tests::wide_fill_preserves_unaligned_edges_across_chunks";
+        alone_with(test, &[("XTP_WIDE", "1")], || {
+            let n = (1 << 20) + 37;
+            let src: Vec<u8> = (0..n + 5).map(|i| (i % 251) as u8).collect();
+            let mut dst = vec![0xfe; n + 2];
+            // SAFETY: the source and destination are disjoint live allocations.
+            unsafe { fill_upload(dst.as_mut_ptr().add(1), src.as_ptr() as usize + 5, n) };
+            assert_eq!(dst[1..=n], src[5..]);
+            assert_eq!((dst[0], dst[n + 1]), (0xfe, 0xfe));
+        });
     }
 
     #[test]
