@@ -2550,6 +2550,11 @@ impl Staging {
     /// [`Staging::detile`] into `data`, the mapped staging buffer, in the
     /// host format.
     fn detile_plain(&self, tiled: &[u8], data: *mut u8) {
+        self.detile_plain_with(tiled, data, crate::workers::wide());
+    }
+
+    /// [`Staging::detile_plain`] with explicit worker-pool selection (`wide`).
+    fn detile_plain_with(&self, tiled: &[u8], data: *mut u8, wide: bool) {
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -2558,20 +2563,142 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+
+        const BAND_BYTES: usize = 128 * 1024;
+        const WIDE_MIN_BYTES: usize = 65_536;
+
+        struct Band {
+            mip: u32,
+            slice: u32,
+            y_start: u32,
+            y_end: u32,
+            offset: usize,
+            pitch: usize,
+            depth_pitch: usize,
+            len: usize,
+        }
+
+        let mut bands = Vec::with_capacity(self.footprints.len());
+        let mut total_bytes = 0usize;
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
-            let f = footprint.Footprint;
-            let pitch = f.RowPitch as usize;
-            let len = pitch * rows as usize * f.Depth as usize;
-            // SAFETY: the subresource's part of the mapped staging buffer.
-            let linear =
-                unsafe { std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize), len) };
-            if let Err(e) =
-                self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
-            {
-                tracing::warn!(?e, mip, slice, "texture not detiled");
+            let Some(m) = self.layout.mips.get(mip as usize) else {
+                tracing::warn!(
+                    e = ?xtp_formats::texture::Error::Invalid,
+                    mip,
+                    slice,
+                    "texture not detiled"
+                );
                 return;
+            };
+            let f = footprint.Footprint;
+            let depth = f.Depth as usize;
+            if rows == 0 || depth == 0 {
+                continue;
+            }
+            let pitch = f.RowPitch as usize;
+            let row_bytes = m.width as usize * self.layout.desc.element_bytes as usize;
+            let depth_pitch = pitch * rows as usize;
+            let base = footprint.Offset as usize;
+            // Only split 2D / array slice footprints (`Depth == 1`); 3D subresources
+            // interleave slices across `depth_pitch`, so each stays one contiguous copy.
+            if f.Depth == 1 && rows > 1 {
+                let rows_per_band = (BAND_BYTES / pitch.max(1)).max(1) as u32;
+                let mut y_start = 0;
+                while y_start < rows {
+                    let y_end = (y_start + rows_per_band).min(rows);
+                    let band_rows = (y_end - y_start) as usize;
+                    let len = (band_rows - 1) * pitch + row_bytes;
+                    total_bytes += len;
+                    bands.push(Band {
+                        mip,
+                        slice,
+                        y_start,
+                        y_end,
+                        offset: base + y_start as usize * pitch,
+                        pitch,
+                        depth_pitch,
+                        len,
+                    });
+                    y_start = y_end;
+                }
+            } else {
+                let len = (depth * rows as usize - 1) * pitch + row_bytes;
+                total_bytes += len;
+                bands.push(Band {
+                    mip,
+                    slice,
+                    y_start: 0,
+                    y_end: rows,
+                    offset: base,
+                    pitch,
+                    depth_pitch,
+                    len,
+                });
+            }
+        }
+
+        if bands.is_empty() {
+            return;
+        }
+
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        // SAFETY: `data` points to the mapped upload staging buffer live for the
+        // duration of `detile_plain_with`, and every `Band` covers a disjoint
+        // byte range `[offset .. offset + len)` within `self.size` once
+        // `detile_rows` verifies `row_bytes <= pitch` and `y_end <= m.height`.
+        let data = data as usize;
+        let failed = AtomicBool::new(false);
+        let run_band = |band: &Band| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            SCRATCH.with_borrow_mut(|scratch| {
+                scratch.clear();
+                scratch.resize(band.len, 0);
+                if let Err(e) = self.layout.detile_rows(
+                    tiled,
+                    band.mip,
+                    band.slice,
+                    band.y_start..band.y_end,
+                    scratch,
+                    band.pitch,
+                    band.depth_pitch,
+                ) {
+                    if !failed.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            ?e,
+                            mip = band.mip,
+                            slice = band.slice,
+                            "texture not detiled"
+                        );
+                    }
+                    return;
+                }
+                // SAFETY: `data + band.offset .. data + band.offset + band.len`
+                // is disjoint across all bands and lies inside the mapped staging
+                // buffer; `scratch` holds `band.len` initialized bytes in RAM.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        scratch.as_ptr(),
+                        (data as *mut u8).add(band.offset),
+                        band.len,
+                    );
+                }
+            });
+        };
+
+        if wide && total_bytes >= WIDE_MIN_BYTES && bands.len() > 1 {
+            crate::workers::each_wide(bands.len(), &|i| run_band(&bands[i]));
+        } else {
+            for band in &bands {
+                run_band(band);
+                if failed.load(Ordering::Relaxed) {
+                    return;
+                }
             }
         }
     }
@@ -5552,6 +5679,129 @@ mod tests {
             assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
             assert_eq!(crate::object::slot::<Release>(snap_res, 0x10)(snap_res), 0);
             free_memory(at, LEN);
+        }
+    }
+
+    #[test]
+    fn detile_plain_matches_layout_detile_across_bands_and_wide_workers() {
+        let test =
+            "texture::tests::detile_plain_matches_layout_detile_across_bands_and_wide_workers";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+
+        let bc7 = {
+            let desc = sampled(516, 516, 98); // DXGI_FORMAT_BC7_UNORM
+            // SAFETY: `ResourceDesc` is 56 bytes (14 words); word 7 holds
+            // `depth_or_array_size` (low half) and `mip_levels` (high half).
+            let mut words: [u32; 14] = unsafe { std::mem::transmute_copy(&desc) };
+            words[7] = 1 | (4 << 16);
+            // SAFETY: same layout back.
+            unsafe { std::mem::transmute_copy(&words) }
+        };
+
+        let tex3d = {
+            let desc = sampled(64, 64, 28);
+            // SAFETY: `ResourceDesc` is 56 bytes (14 words); word 0 is
+            // `dimension` (`4` = Texture3D) and word 7 holds depth + mips.
+            let mut words: [u32; 14] = unsafe { std::mem::transmute_copy(&desc) };
+            words[0] = 4;
+            words[7] = 16 | (2 << 16);
+            // SAFETY: same layout back.
+            unsafe { std::mem::transmute_copy(&words) }
+        };
+
+        let cases = [
+            ("rgba8_array_bands", sampled_chain(512, 2, 4)),
+            ("bc7_non_multiple_bands", bc7),
+            ("rgba8_small_single", sampled(64, 64, 28)),
+            ("rgba8_3d_depth", tex3d),
+        ];
+
+        for (name, desc) in cases {
+            let resource = committed(&desc);
+            let started = Instant::now();
+            while crate::resource::host_resource(resource).is_none() {
+                assert!(
+                    started.elapsed().as_secs() < 5,
+                    "{name}: host copy never became resident"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let texture = crate::resource::host_resource(resource).unwrap();
+            let state = staging(resource, texture).unwrap();
+            assert!(state.convert.is_none(), "{name}");
+
+            let tiled: Vec<u8> = (0..state.layout.size as usize)
+                .map(|i| (i.wrapping_mul(173) ^ (i >> 9) ^ 0x5d) as u8)
+                .collect();
+
+            let buf_size = state.size as usize;
+            let mut expected = vec![0u8; buf_size];
+            for (i, (footprint, &rows)) in state.footprints.iter().zip(&state.rows).enumerate() {
+                let (mip, slice) = (i as u32 % state.mips, i as u32 / state.mips);
+                let f = footprint.Footprint;
+                let pitch = f.RowPitch as usize;
+                let row_bytes = state.layout.mips[mip as usize].width as usize
+                    * state.layout.desc.element_bytes as usize;
+                let len = (f.Depth as usize * rows as usize - 1) * pitch + row_bytes;
+                let offset = footprint.Offset as usize;
+                state
+                    .layout
+                    .detile(
+                        &tiled,
+                        mip,
+                        slice,
+                        &mut expected[offset..offset + len],
+                        pitch,
+                        pitch * rows as usize,
+                    )
+                    .unwrap();
+            }
+
+            let mut seq = vec![0u8; buf_size];
+            state.detile_plain_with(&tiled, seq.as_mut_ptr(), false);
+            assert_eq!(seq, expected, "{name}: sequential detile_plain_with");
+
+            let mut wide = vec![0u8; buf_size];
+            state.detile_plain_with(&tiled, wide.as_mut_ptr(), true);
+            assert_eq!(wide, expected, "{name}: wide detile_plain_with");
+
+            state.detile(&tiled);
+            let mapped = state.mapped().unwrap();
+            // SAFETY: `mapped` is the live staging buffer of `state.size` bytes.
+            let mapped_bytes = unsafe { std::slice::from_raw_parts(mapped, buf_size) };
+            // Pooled upload buffers may hold stale bytes in alignment padding
+            // past `row_bytes`, so compare every active row of every subresource.
+            for (i, (footprint, &rows)) in state.footprints.iter().zip(&state.rows).enumerate() {
+                let mip = i as u32 % state.mips;
+                let f = footprint.Footprint;
+                let pitch = f.RowPitch as usize;
+                let row_bytes = state.layout.mips[mip as usize].width as usize
+                    * state.layout.desc.element_bytes as usize;
+                let base = footprint.Offset as usize;
+                for z in 0..f.Depth as usize {
+                    for y in 0..rows as usize {
+                        let off = base + (z * rows as usize + y) * pitch;
+                        assert_eq!(
+                            &mapped_bytes[off..off + row_bytes],
+                            &expected[off..off + row_bytes],
+                            "{name}: mapped detile sub {i} z {z} y {y}"
+                        );
+                    }
+                }
+            }
+
+            // A short `tiled` input fails cleanly without overwriting existing bytes.
+            let mut preserved = vec![0xa7u8; buf_size];
+            state.detile_plain_with(&tiled[..1], preserved.as_mut_ptr(), true);
+            assert!(
+                preserved.iter().all(|&b| b == 0xa7),
+                "{name}: failed detile must not modify destination"
+            );
+
+            type Release = extern "system" fn(This) -> u32;
+            assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
         }
     }
 }

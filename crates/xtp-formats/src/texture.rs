@@ -741,7 +741,52 @@ impl Layout {
         depth_pitch: usize,
     ) -> Result<(), Error> {
         let needed = self.resident_bytes(mip).ok_or(Error::Invalid)?;
-        self.copy::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, needed)
+        self.copy::<true>(
+            tiled,
+            linear,
+            mip,
+            slice,
+            None,
+            row_pitch,
+            depth_pitch,
+            needed,
+        )
+    }
+
+    /// Copies element rows `y_range` of mip `mip` of array slice `slice` into
+    /// `linear` starting at row 0 (3D: every depth slice of the mip, `slice` 0,
+    /// with depth slices `depth_pitch` bytes apart; for single-slice textures
+    /// where `depth == 1`, `depth_pitch` is unused).
+    ///
+    /// `y_range` is measured in element rows (`0..m.height`: texel rows for
+    /// uncompressed formats, 4-texel block rows for block-compressed formats).
+    /// Returns [`Error::Invalid`] if `y_range.start > y_range.end` or
+    /// `y_range.end > m.height`; an empty range is a no-op once the layout,
+    /// slice, and `tiled` size are validated. `tiled` starts at offset 0 of
+    /// the texture and must hold at least [`Layout::resident_bytes`] for
+    /// `mip`, or the copy returns [`Error::TooSmall`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn detile_rows(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        y_range: std::ops::Range<u32>,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        let needed = self.resident_bytes(mip).ok_or(Error::Invalid)?;
+        self.copy::<true>(
+            tiled,
+            linear,
+            mip,
+            slice,
+            Some(y_range),
+            row_pitch,
+            depth_pitch,
+            needed,
+        )
     }
 
     /// Copies linear rows into mip `mip` of array slice `slice`, with the
@@ -756,10 +801,21 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.copy::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, self.size)
+        self.copy::<false>(
+            linear,
+            tiled,
+            mip,
+            slice,
+            None,
+            row_pitch,
+            depth_pitch,
+            self.size,
+        )
     }
 
-    /// Copies contiguous runs between tiled and linear memory.
+    /// Copies contiguous runs between tiled and linear memory for `y_range`
+    /// (or `0..m.height` when `None`), mapping `y_range.start` to row 0 of
+    /// linear memory.
     #[allow(clippy::too_many_arguments)]
     fn copy<const DETILE: bool>(
         &self,
@@ -767,11 +823,21 @@ impl Layout {
         dst: &mut [u8],
         mip: u32,
         slice: u32,
+        y_range: Option<std::ops::Range<u32>>,
         row_pitch: usize,
         depth_pitch: usize,
         tiled_need: u64,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let y_range = match y_range {
+            Some(range) => {
+                if range.start > range.end || range.end > m.height {
+                    return Err(Error::Invalid);
+                }
+                range
+            }
+            None => 0..m.height,
+        };
         let depth = m.depth;
         let first = if self.desc.dimension == Dimension::Tex3d {
             if slice != 0 {
@@ -787,19 +853,27 @@ impl Layout {
         if !self.addressable() {
             return Err(Error::Unsupported);
         }
-        let n = self.desc.element_bytes as usize;
-        let bytes = m.width as usize * n;
-        let need = (depth as usize - 1)
-            .checked_mul(depth_pitch)
-            .zip((m.height as usize - 1).checked_mul(row_pitch))
-            .and_then(|(depth_offset, row_offset)| depth_offset.checked_add(row_offset))
-            .and_then(|offset| offset.checked_add(bytes))
-            .ok_or(Error::TooSmall)?;
         let (tiled_len, linear_len) = if DETILE {
             (src.len(), dst.len())
         } else {
             (dst.len(), src.len())
         };
+        let rows = (y_range.end - y_range.start) as usize;
+        let Some(last_row) = rows.checked_sub(1) else {
+            return if (tiled_len as u64) < tiled_need {
+                Err(Error::TooSmall)
+            } else {
+                Ok(())
+            };
+        };
+        let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let need = (depth as usize - 1)
+            .checked_mul(depth_pitch)
+            .zip(last_row.checked_mul(row_pitch))
+            .and_then(|(depth_offset, row_offset)| depth_offset.checked_add(row_offset))
+            .and_then(|offset| offset.checked_add(bytes))
+            .ok_or(Error::TooSmall)?;
         if (tiled_len as u64) < tiled_need || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
@@ -826,8 +900,9 @@ impl Layout {
         for z in 0..depth {
             let (s, _) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+            for y in y_range.clone() {
+                let linear_row =
+                    z as usize * depth_pitch + (y - y_range.start) as usize * row_pitch;
                 let Some(pattern) = self.pattern else {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
@@ -1921,6 +1996,150 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn detile_rows_matches_detile_across_uncompressed_and_bc_bands() {
+        let mut bc7 = desc(521, 317, 9, 16, Swizzle::SW_64KB_D);
+        bc7.block = 4;
+        let mut bc1 = desc(257, 195, 7, 8, Swizzle::SW_4KB_S_X);
+        bc1.block = 4;
+        let mut array_rgba = desc(133, 97, 6, 4, Swizzle::SW_64KB_R_X);
+        array_rgba.depth = 3;
+        let cases = [
+            ("linear", desc(99, 63, 1, 4, Swizzle::LINEAR), 0),
+            ("rgba8_array_xor", array_rgba, 0x1f3),
+            ("r8_z_xor", desc(301, 173, 8, 1, Swizzle::SW_64KB_Z_X), 0x7a),
+            ("bc1_4k_s_x", bc1, 0x25),
+            ("bc7_64k_d", bc7, 0),
+        ];
+        for (name, d, xor) in cases {
+            let layout = Layout::for_gpu(&d, Pipes::SERIES_X, xor).unwrap();
+            let tiled: Vec<u8> = (0..layout.size as usize)
+                .map(|i| (i.wrapping_mul(131) ^ (i >> 7) ^ xor as usize) as u8)
+                .collect();
+            let bpe = d.element_bytes as usize;
+            let slices = if d.dimension == Dimension::Tex3d {
+                1
+            } else {
+                d.depth
+            };
+            for slice in 0..slices {
+                for (mip, m) in layout.mips.iter().enumerate() {
+                    let mip = mip as u32;
+                    let active = m.width as usize * bpe;
+                    let row_pitch = active + 19;
+                    let mut full = vec![0xa5u8; m.height as usize * row_pitch];
+                    layout
+                        .detile(&tiled, mip, slice, &mut full, row_pitch, 0)
+                        .unwrap();
+
+                    let mut band_start = 0u32;
+                    let mut step = 1u32;
+                    while band_start < m.height {
+                        let band_end = (band_start + step).min(m.height);
+                        let band_rows = (band_end - band_start) as usize;
+                        // Tightly sized to `(band_rows - 1) * row_pitch + active`,
+                        // matching Staging's band allocations.
+                        let band_len = (band_rows - 1) * row_pitch + active;
+                        let mut band = vec![0x5au8; band_len];
+                        layout
+                            .detile_rows(
+                                &tiled,
+                                mip,
+                                slice,
+                                band_start..band_end,
+                                &mut band,
+                                row_pitch,
+                                0,
+                            )
+                            .unwrap();
+                        for local_y in 0..band_rows {
+                            let y = band_start as usize + local_y;
+                            let band_off = local_y * row_pitch;
+                            let full_off = y * row_pitch;
+                            assert_eq!(
+                                band[band_off..band_off + active],
+                                full[full_off..full_off + active],
+                                "{name} slice {slice} mip {mip} row {y}"
+                            );
+                            if local_y + 1 < band_rows {
+                                assert!(
+                                    band[band_off + active..band_off + row_pitch]
+                                        .iter()
+                                        .all(|&b| b == 0x5a),
+                                    "{name} slice {slice} mip {mip} padding touched at row {y}"
+                                );
+                            }
+                        }
+                        band_start = band_end;
+                        step = (step + 5) % 23 + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detile_rows_validates_ranges_and_sizes() {
+        let mut d = desc(64, 32, 1, 16, Swizzle::SW_64KB_D);
+        d.block = 4;
+        let layout = Layout::new(&d).unwrap();
+        let m = &layout.mips[0];
+        assert_eq!(m.height, 8);
+        let tiled = vec![0x3cu8; layout.size as usize];
+        let row_pitch = m.width as usize * 16;
+
+        // Empty range is a no-op and leaves the buffer untouched.
+        let mut sentinel = [0x99u8; 4];
+        layout
+            .detile_rows(&tiled, 0, 0, 3..3, &mut sentinel, row_pitch, 0)
+            .unwrap();
+        layout
+            .detile_rows(&tiled, 0, 0, m.height..m.height, &mut [], 0, 0)
+            .unwrap();
+        assert_eq!(sentinel, [0x99; 4]);
+
+        // Inverted or out-of-bounds y_range returns Error::Invalid.
+        assert_eq!(
+            layout.detile_rows(
+                &tiled,
+                0,
+                0,
+                std::ops::Range { start: 4, end: 2 },
+                &mut sentinel,
+                row_pitch,
+                0
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            layout.detile_rows(&tiled, 0, 0, 0..m.height + 1, &mut sentinel, row_pitch, 0),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            layout.detile_rows(&tiled, 1, 0, 0..1, &mut sentinel, row_pitch, 0),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            layout.detile_rows(&tiled, 0, 1, 0..1, &mut sentinel, row_pitch, 0),
+            Err(Error::Invalid)
+        );
+
+        // Short output buffer or narrow pitch returns Error::TooSmall.
+        let mut too_small = vec![0u8; 2 * row_pitch - 1];
+        assert_eq!(
+            layout.detile_rows(&tiled, 0, 0, 0..2, &mut too_small, row_pitch, 0),
+            Err(Error::TooSmall)
+        );
+        assert_eq!(
+            layout.detile_rows(&tiled, 0, 0, 0..1, &mut too_small, row_pitch - 1, 0),
+            Err(Error::TooSmall)
+        );
+        assert_eq!(
+            layout.detile_rows(&tiled[..1], 0, 0, 0..0, &mut [], row_pitch, 0),
+            Err(Error::TooSmall)
+        );
     }
 
     /// Detile speed per mode on one core:
