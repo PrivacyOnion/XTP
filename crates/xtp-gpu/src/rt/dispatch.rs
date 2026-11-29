@@ -377,7 +377,13 @@ fn compose(
     }
     let common = D3D12_RESOURCE_STATE_COMMON;
     let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    let before = [uav_barrier()];
+    // The pass reads the arguments the title's shaders wrote in this list:
+    // the flush only when such writes are pending (#131); the queue orders
+    // everything earlier.
+    let mut before = Vec::with_capacity(1);
+    if rec.list.take_uav_dirty() {
+        before.push(uav_barrier());
+    }
     let mut after: Vec<_> = inputs
         .iter()
         .map(|b| crate::host::transition(b, uav, common))
@@ -396,11 +402,13 @@ fn compose(
         )
     });
     // SAFETY: each root view covers the shader's checked range. The global
-    // barrier orders the title's GPU writers of the arguments before the
-    // pass; the recording retains its inputs and output.
+    // barrier, when recorded, orders the title's GPU writers of the
+    // arguments before the pass; the recording retains its inputs and output.
     unsafe {
         let c = &rec.commands;
-        c.ResourceBarrier(&before);
+        if !before.is_empty() {
+            c.ResourceBarrier(&before);
+        }
         c.SetComputeRootSignature(&pass.0);
         c.SetPipelineState(&pass.1);
         c.SetComputeRoot32BitConstants(0, 3, shape.as_ptr().cast(), 0);
