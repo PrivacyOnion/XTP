@@ -582,31 +582,36 @@ pub(crate) fn submitted(runs: &[&HostList]) {
 /// finished their submission: no waits here).
 fn read(recordings: &[Arc<Recording>]) {
     let Some(heap) = heap() else { return };
-    let words = heap.words();
     let mut read = Vec::new();
     for recording in recordings.iter().filter(|r| !r.lost) {
-        for (k, label) in recording.labels.iter().enumerate() {
-            let at = recording.index(k as u32) as usize * words;
-            let result: Vec<u64> = (0..words)
-                // SAFETY: the query's result is in the read-back buffer,
-                // which the finished submission resolved into.
-                .map(|w| unsafe { heap.data.add(at + w).read_volatile() })
-                .collect();
-            read.push((*label, Counts::of(&result)));
-        }
+        read.extend(counts_of(recording, heap));
     }
     let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Sums::new);
     for (label, counts) in &read {
         sums.add(*label, counts);
     }
-    #[cfg(test)]
-    READ.lock().unwrap_or_else(|e| e.into_inner()).extend(read);
 }
 
-/// Queries read in tests, in order.
-#[cfg(test)]
-static READ: Mutex<Vec<(Label, Counts)>> = Mutex::new(Vec::new());
+/// What a recording's queries hold, in order: each query's label and the
+/// counters it read.
+fn counts_of(recording: &Recording, heap: &Heap) -> Vec<(Label, Counts)> {
+    let words = heap.words();
+    recording
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(k, label)| {
+            let at = recording.index(k as u32) as usize * words;
+            let result: Vec<u64> = (0..words)
+                // SAFETY: the query's result is in the read-back buffer,
+                // which the finished submission resolved into.
+                .map(|w| unsafe { heap.data.add(at + w).read_volatile() })
+                .collect();
+            (*label, Counts::of(&result))
+        })
+        .collect()
+}
 
 /// Programs by name (host pipelines' names: their shaders' hashes); 0 is
 /// none.
@@ -906,6 +911,26 @@ mod tests {
         assert!(!plain[0].contains("MS"), "{}", plain[0]);
     }
 
+    /// The counts of a list's own queries, read as the submission read
+    /// them: a test reads the entries of its own list, so another test's
+    /// entries (tests run in parallel) cannot mix in.
+    fn read_of(list: &HostList) -> Vec<(Label, Counts)> {
+        let Some(heap) = super::heap() else {
+            return Vec::new();
+        };
+        let recording = {
+            let lists = super::LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            match lists.as_ref().and_then(|l| l.get(&super::key(list))) {
+                Some(super::Entry::Closed(r)) => r.clone(),
+                _ => return Vec::new(),
+            }
+        };
+        if recording.lost {
+            return Vec::new();
+        }
+        super::counts_of(&recording, heap)
+    }
+
     /// Queries made, ended and resolved in a list, read after its
     /// submission: a marked dispatch of the test kernel (one group of 64
     /// threads) counts 64 compute invocations; a command marked inside
@@ -941,13 +966,11 @@ mod tests {
         assert!(NESTED.load(Ordering::Relaxed) > nested);
         close(&list);
         list.close();
-        let before = READ.lock().unwrap_or_else(|e| e.into_inner()).len();
         host.execute(&[&list]);
         submitted(&[&list]);
         host.drain();
         FORCED.with(|f| f.set(false));
-        let read: Vec<(Label, Counts)> =
-            READ.lock().unwrap_or_else(|e| e.into_inner())[before..].to_vec();
+        let read = read_of(&list);
         let ours: Vec<(What, u64)> = read
             .iter()
             .map(|(l, c)| (l.what, c.get(Counter::Cs)))
