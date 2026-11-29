@@ -15,6 +15,8 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
+mod buffer_cache;
+#[cfg(windows)]
 pub(crate) mod host;
 
 #[cfg(windows)]
@@ -1009,6 +1011,33 @@ const SYNC_PAGES: usize = 8;
 #[cfg(windows)]
 const SYNC_AT_A_TIME: usize = 256;
 
+/// Leave several jobs per worker so a slow cluster can be stolen in pieces.
+/// Scans retain bulk reads on large heaps. Mirror jobs are sized from the
+/// actual changed slot count, independent of the pages they came from.
+#[cfg(windows)]
+fn sync_chunk(items: usize, maximum: usize) -> usize {
+    items.div_ceil(sync_threads() * 4).clamp(1, maximum)
+}
+
+/// A non-empty record has to be pinned and resolved before mirroring.
+#[cfg(windows)]
+fn mirror_jobs(changed: &[(u32, u64)], budget: usize) -> Vec<Range<usize>> {
+    let mut jobs = Vec::new();
+    let (mut start, mut cost) = (0, 0);
+    for (i, &(_, key)) in changed.iter().enumerate() {
+        cost += if key == 0 { 1 } else { 4 };
+        if cost >= budget {
+            jobs.push(start..i + 1);
+            start = i + 1;
+            cost = 0;
+        }
+    }
+    if start < changed.len() {
+        jobs.push(start..changed.len());
+    }
+    jobs
+}
+
 /// What one worker chunk found on its pages of a heap during
 /// [`Heap::look_for_copies`].
 #[cfg(windows)]
@@ -1135,14 +1164,15 @@ impl Heap {
             next = slots.end;
             ranges.push(slots);
         }
+        let scan_chunk = sync_chunk(ranges.len(), SYNC_PAGES);
         let read_parts: Vec<std::sync::Mutex<SyncPart>> = ranges
-            .chunks(SYNC_PAGES)
+            .chunks(scan_chunk)
             .map(|_| Default::default())
             .collect();
         each_sync(read_parts.len(), &|n| {
             let mut out = SyncPart::default();
             let mut bytes = Vec::new();
-            let pages = ranges.chunks(SYNC_PAGES).nth(n).unwrap_or_default();
+            let pages = ranges.chunks(scan_chunk).nth(n).unwrap_or_default();
             for run in pages.chunk_by(|a, b| a.end == b.start) {
                 changed_slots_into(watch, &mut bytes, (start, step), run, &mut out);
             }
@@ -1165,13 +1195,12 @@ impl Heap {
             changed = pending.into_iter().collect();
         }
         let has_changes = !changed.is_empty();
-        let mirror_parts: Vec<std::sync::Mutex<Copies>> = changed
-            .chunks(SYNC_AT_A_TIME)
-            .map(|_| Default::default())
-            .collect();
-        each_sync(mirror_parts.len(), &|n| {
+        let jobs = mirror_jobs(&changed, sync_chunk(changed.len(), SYNC_AT_A_TIME));
+        let mirror_parts: Vec<std::sync::Mutex<Copies>> =
+            jobs.iter().map(|_| Default::default()).collect();
+        each_sync(jobs.len(), &|n| {
             let mut local = Copies::default();
-            for &(index, key) in changed.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
+            for &(index, key) in &changed[jobs[n].clone()] {
                 let made = host.made_key(index);
                 let Some(kind) = host.mirror_copied(index, key, &watch.noted[index as usize])
                 else {
@@ -1214,6 +1243,7 @@ pub(crate) fn take_synced(frames: f64) -> HeapSyncLine {
         copies,
         micros,
         waited_micros,
+        buffer_views: buffer_cache::take_counts(),
         unplaced: 0,
         past: 0,
         frames: frames.max(1.0),
@@ -1242,6 +1272,7 @@ pub(crate) fn take_synced(frames: f64) -> HeapSyncLine {
 /// [`sync_heaps`]' part of the frame line ([`take_synced`]).
 #[cfg(windows)]
 pub(crate) struct HeapSyncLine {
+    buffer_views: (u64, u64),
     copies: Copies,
     micros: u64,
     waited_micros: u64,
@@ -1272,7 +1303,7 @@ impl HeapSyncLine {
              other views, {:.1} no view of ours; {:.1} not what their host slot was made from; \
              {:.1} slots not mapped (again at the next look); {:.3} ms ({:.3} ms waited for); \
              {} blocks no write watch answers for, {} slots of heaps in XTP's memory and {} past \
-             host heaps (not looked at)",
+             host heaps (not looked at); buffer descriptor cache: {:.1} hits, {:.1} misses",
             per(c.pages),
             per(c.slots),
             per(c.copied),
@@ -1291,6 +1322,8 @@ impl HeapSyncLine {
             c.unwatched,
             self.unplaced,
             self.past,
+            per(self.buffer_views.0),
+            per(self.buffer_views.1),
         );
     }
 }
@@ -3581,6 +3614,15 @@ mod tests {
             free: vec![0],
         };
         assert!(vacant.live(2 << 32).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mirror_jobs_split_dense_records_without_losing_slots() {
+        let mut changed = vec![(0, 0); 8];
+        changed.extend([(1, 1); 5]);
+        assert_eq!(mirror_jobs(&changed, 8), [0..8, 8..10, 10..12, 12..13]);
+        assert!(mirror_jobs(&[], 1).is_empty());
     }
 
     /// 8 threads mirror disjoint and overlapping slots while the background
