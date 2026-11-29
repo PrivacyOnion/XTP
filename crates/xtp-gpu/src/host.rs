@@ -675,6 +675,30 @@ mod tests {
     }
 
     #[test]
+    fn spare_scratch_mib_reads_its_setting() {
+        assert_eq!(spare_scratch_mib(None), 64);
+        assert_eq!(spare_scratch_mib(Some("")), 64);
+        assert_eq!(spare_scratch_mib(Some("  ")), 64);
+        assert_eq!(spare_scratch_mib(Some("not a number")), 64);
+        assert_eq!(spare_scratch_mib(Some("0")), 0);
+        assert_eq!(spare_scratch_mib(Some(" 8 ")), 8);
+        assert_eq!(spare_scratch_mib(Some("64")), 64);
+        assert_eq!(spare_scratch_mib(Some("4096")), 4096);
+        assert_eq!(spare_scratch_mib(Some("8192")), 4096);
+        assert_eq!(spare_scratch_mib(Some("-1")), 64);
+    }
+
+    #[test]
+    fn spare_room_counts_the_kept_widths_not_their_pointers() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(spare_room(64 * MIB, &[]), 64 * MIB);
+        assert_eq!(spare_room(64 * MIB, &[4 * MIB; 15]), 4 * MIB);
+        assert_eq!(spare_room(64 * MIB, &[4 * MIB; 16]), 0);
+        // Kept widths past the budget: nothing more, and no underflow.
+        assert_eq!(spare_room(64 * MIB, &[100 * MIB]), 0);
+    }
+
+    #[test]
     fn submission_callbacks_run_after_the_heap_sync_join() {
         let Some(gpu) = crate::testgpu::device(
             "host::tests::submission_callbacks_run_after_the_heap_sync_join",
@@ -1653,6 +1677,34 @@ static SPARE_SCRATCH: Mutex<Vec<(ID3D12Resource, usize, u64)>> = Mutex::new(Vec:
 /// Spares kept of each kind at most.
 const SPARES: usize = 256;
 
+/// MiB of spare scratch chunks kept at most, from the setting's text: 64
+/// when unset or not a number, else the asked count up to 4096 (`0` keeps
+/// none).
+fn spare_scratch_mib(text: Option<&str>) -> u64 {
+    text.and_then(|t| t.trim().parse::<u64>().ok())
+        .map_or(64, |mib| mib.min(4096))
+}
+
+/// The bytes of spare scratch chunks kept at most, once per process
+/// (`XTP_SPARE_SCRATCH_MIB`, 64 by default; `0` keeps none). The world's
+/// lists recycle a few chunks a frame; a spare for every list ever reset
+/// held a GiB of mapped upload the next submission could not use
+/// (`SPARES` chunks of 4 MiB). A chunk past the budget drops, which its
+/// lease gives back to the upload pool, whose reserve thread frees the
+/// heaps left empty.
+fn spare_scratch_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        spare_scratch_mib(std::env::var("XTP_SPARE_SCRATCH_MIB").ok().as_deref()) << 20
+    })
+}
+
+/// The bytes of spare scratch chunks the budget still keeps, past the widths
+/// `kept` of those already in the pool.
+fn spare_room(budget: u64, kept: &[u64]) -> u64 {
+    budget.saturating_sub(kept.iter().copied().sum())
+}
+
 /// Recordings of lists ended (by a reset) since the last memory line, by the
 /// scratch memory they used: up to 256 KiB, 1 MiB, 4 MiB, past 4 MiB; then
 /// the chunks those lists held and the bytes they used.
@@ -1725,8 +1777,22 @@ impl Retired {
             }
         }
         let mut spare = pool(&SPARE_SCRATCH);
-        let room = SPARES.saturating_sub(spare.len());
-        spare.extend(self.scratch.chunks.into_iter().take(room));
+        // The tuple's second word is a mapped pointer, not a size: a spare
+        // chunk's bytes come from its own description.
+        let kept: Vec<u64> = spare
+            .iter()
+            // SAFETY: a plain query.
+            .map(|(buffer, _, _)| unsafe { buffer.GetDesc() }.Width)
+            .collect();
+        let mut room = spare_room(spare_scratch_bytes(), &kept);
+        for (buffer, data, gpu) in self.scratch.chunks {
+            // SAFETY: a plain query.
+            let len = unsafe { buffer.GetDesc() }.Width;
+            if spare.len() < SPARES && len <= room {
+                room -= len;
+                spare.push((buffer, data, gpu));
+            }
+        }
         drop((self.deferred, self.states, self.budget));
     }
 }
