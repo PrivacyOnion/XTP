@@ -117,7 +117,7 @@ pub(crate) struct Host {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
-    submitted: Mutex<u64>,
+    submitted: Mutex<(u64, BatchScratch)>,
     /// The value the last submission handed to the queue signals, stored
     /// before it is handed over ([`Host::executing`]).
     executing: AtomicU64,
@@ -604,7 +604,7 @@ fn create(software: bool) -> windows::core::Result<Host> {
             depth_bounds,
             queue,
             fence,
-            submitted: Mutex::new(0),
+            submitted: Mutex::default(),
             executing: AtomicU64::new(0),
             presented: AtomicU64::new(0),
             timeline: Timeline::new(),
@@ -709,6 +709,59 @@ mod tests {
     }
 
     #[test]
+    fn recording_merges_only_matching_uploads_and_gpu_writers() {
+        let Some(gpu) =
+            crate::testgpu::device("recording_merges_only_matching_uploads_and_gpu_writers")
+        else {
+            return;
+        };
+        let list = gpu.host().new_list().unwrap();
+        for (offset, len) in [(4, 8), (0, 8), (2, 2), (12, 4)] {
+            list.defer_fill_at(100, offset, 200 + offset, len);
+        }
+        list.defer_fill_at(100, 2, 300, 1);
+        let buffer = crate::testgpu::TitleBuffer::new(256);
+        let copy = buffer.shadow();
+        let at = buffer.address() as usize;
+        for (offset, len) in [(8, 8), (4, 4), (6, 12), (5, 1)] {
+            list.defer_gpu_write(&copy, at + offset, len);
+        }
+        list.writer.store(7, Ordering::Relaxed);
+        list.defer_gpu_write(&copy, at + 10, 4);
+        list.defer_host((0, 0), || {});
+        list.defer_gpu_write(&copy, at + 10, 4);
+        assert!(matches!(list.deferred().copies.as_slice(), [
+            Step::Fill(100, 200, 16), Step::Fill(102, 300, 1),
+            Step::GpuWrite(_, start, 14, 0), Step::GpuWrite(_, _, 4, 7),
+            Step::Host(..), Step::GpuWrite(_, _, 4, 7)
+        ] if *start == at + 4));
+    }
+
+    #[test]
+    fn overlapping_uploads_copy_each_live_byte_and_keep_read_dependencies() {
+        let src: Vec<u8> = (0..64).collect();
+        let mut dst = [0xffu8; 16];
+        let d = dst.as_mut_ptr() as usize;
+        let s = src.as_ptr() as usize;
+        let mut batch = Batch::default();
+        for (offset, from, len) in [(0, 0, 12), (4, 16, 8), (7, 32, 2), (2, 48, 3)] {
+            batch.scratch.fills.push((d + offset, s + from, len));
+        }
+        batch.fill_with(true);
+        assert_eq!(batch.work.fill_bytes, 12);
+        assert_eq!(
+            &dst[..13],
+            &[0, 1, 48, 49, 50, 17, 18, 32, 33, 21, 22, 23, 255]
+        );
+        batch
+            .scratch
+            .fills
+            .extend([(d, s + 8, 4), (d + 8, d, 4), (d, s, 4)]);
+        batch.fill_with(true);
+        assert_eq!(&dst[8..12], &[8, 9, 10, 11]);
+    }
+
+    #[test]
     fn refreshes_merge_overlaps_and_neighbours_until_a_write() {
         let Some(gpu) =
             crate::testgpu::device("refreshes_merge_overlaps_and_neighbours_until_a_write")
@@ -745,7 +798,8 @@ mod tests {
             batch.add(&shadow, base + offset, 4);
         }
         let ranges = |b: &Batch<'_>| {
-            b.refreshes
+            b.scratch
+                .refreshes
                 .iter()
                 .map(|(_, a, z)| (a - base, z - base))
                 .collect::<Vec<_>>()
@@ -781,6 +835,7 @@ mod tests {
             (base_a + 32) as u64,
         )]);
         let remaining: Vec<_> = batch
+            .scratch
             .refreshes
             .iter()
             .map(|(s, a, z)| (std::sync::Arc::ptr_eq(s, &shadow_a), *a, *z))
@@ -809,6 +864,7 @@ mod tests {
         batch.flush_before_writes(&writes);
         assert_eq!(
             batch
+                .scratch
                 .refreshes
                 .iter()
                 .map(|r| r.1 - base as usize)
@@ -846,10 +902,11 @@ mod tests {
         let mut batch = Batch::default();
         let src = src as usize;
         batch
+            .scratch
             .fills
             .extend((0..128).map(|i| (addr + i % 2, src + i % 3, 1)));
-        assert!(!batch.fills_disjoint());
         batch.fill_with(true);
+        assert_eq!(batch.work.fill_bytes, 2);
         // 126 is the last fill of byte 0 and 127 is the last of byte 1.
         assert_eq!(*upload, [0x11, 0x22, 0, 0]);
     }
@@ -887,7 +944,7 @@ mod tests {
             let mut dst_fill = vec![0xeeu8; FILLS * 16];
             let mut fill_batch = Batch::default();
             for i in 0..FILLS {
-                fill_batch.fills.push((
+                fill_batch.scratch.fills.push((
                     dst_fill.as_mut_ptr() as usize + i * 16,
                     src_fill.as_ptr() as usize + i * 16,
                     16,
@@ -1578,6 +1635,12 @@ impl Retired {
     }
 }
 
+/// Union of two valid overlapping or adjacent byte ranges, in either order.
+fn joined_range(a: usize, n: usize, b: usize, m: usize) -> Option<(usize, usize)> {
+    let (end_a, end_b) = (a.checked_add(n)?, b.checked_add(m)?);
+    (a <= end_b && b <= end_a).then(|| (a.min(b), end_a.max(end_b) - a.min(b)))
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes): the title's
@@ -1734,6 +1797,7 @@ struct Deferred {
     copies: Vec<Step>,
     /// Fill steps saved at record time, counted each time this list runs.
     merged_fills: u64,
+    last_fill_base: usize,
     uploads: Vec<ID3D12Resource>,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
@@ -2180,7 +2244,8 @@ impl Host {
         // One submission at a time from preparation to submission (to
         // copy-back with `XTP_SYNC_SUBMIT`): what a step waits for is
         // decided against the submissions before it.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let (submitted, scratch) = &mut *state;
         let started = std::time::Instant::now();
         let waited_before = waited_here();
         let recording = preparation::Recording::start(started, waited_before);
@@ -2206,6 +2271,7 @@ impl Host {
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch {
+            scratch: std::mem::take(scratch),
             host: Some(self),
             submission: crate::shadow::submission(),
             ..Batch::default()
@@ -2268,6 +2334,11 @@ impl Host {
         }
         // Preparing, without the waits for earlier submissions (counted as
         // waiting).
+        batch.scratch.textures.clear();
+        batch.scratch.title_write_ranges.clear();
+        batch.scratch.groups.clear();
+        batch.scratch.fill_destinations.clear();
+        *scratch = batch.scratch;
         let waited_now = waited_here();
         let waited = std::time::Duration::from_micros(waited_now - waited_before);
         let now = std::time::Instant::now();
@@ -3437,15 +3508,20 @@ impl HostList {
     pub(crate) fn defer_fill_at(&self, base: usize, offset: usize, src: usize, len: usize) {
         let dst = base + offset;
         let mut deferred = self.deferred();
-        if let Some(Step::Fill(prev_dst, prev_src, bytes)) = deferred.copies.last_mut()
-            && *prev_dst >= base
-            && prev_dst.checked_add(*bytes) == Some(dst)
-            && prev_src.checked_add(*bytes) == Some(src)
+        if deferred.last_fill_base == base
+            && let Some(Step::Fill(prev_dst, prev_src, bytes)) = deferred.copies.last_mut()
+            && prev_dst.abs_diff(dst) == prev_src.abs_diff(src)
+            && (*prev_dst <= dst) == (*prev_src <= src)
+            && let Some((first, size)) = joined_range(*prev_dst, *bytes, dst, len)
         {
-            *bytes += len;
-            deferred.merged_fills += 1;
-            return;
+            let source = (*prev_src).min(src);
+            if first.saturating_add(size) <= source || source.saturating_add(size) <= first {
+                (*prev_dst, *prev_src, *bytes) = (first, source, size);
+                deferred.merged_fills += 1;
+                return;
+            }
         }
+        deferred.last_fill_base = base;
         deferred.copies.push(Step::Fill(dst, src, len));
     }
 
@@ -3528,12 +3604,19 @@ impl HostList {
             writes.record(copy, address, len);
         }
         deferred.indirect_writers.record(&shadow.buffer, true);
-        deferred.copies.push(Step::GpuWrite(
-            shadow.clone(),
-            address,
-            len,
-            self.writer.load(Ordering::Relaxed),
-        ));
+        let writer = self.writer.load(Ordering::Relaxed);
+        if let Some(Step::GpuWrite(previous, from, bytes, previous_writer)) =
+            deferred.copies.last_mut()
+            && *previous_writer == writer
+            && std::sync::Arc::ptr_eq(previous, shadow)
+            && let Some((first, size)) = joined_range(*from, *bytes, address, len)
+        {
+            (*from, *bytes) = (first, size);
+            return;
+        }
+        deferred
+            .copies
+            .push(Step::GpuWrite(shadow.clone(), address, len, writer));
     }
 
     /// A buffer copy the list records on the GPU writes `[address, address
@@ -3961,7 +4044,9 @@ impl HostList {
                 // which texture should be refreshed. Keep runs within their
                 // original position in this list, before its late copies, while
                 // keeping texture refreshes batched across read-only steps.
-                if !matches!(step, Step::Fill(..)) {
+                // A refresh only queues a shadow range. It cannot observe
+                // the list's upload bytes or change the source of a fill.
+                if !matches!(step, Step::Fill(..) | Step::Refresh(..)) {
                     batch.fill_with(true);
                 }
                 if !matches!(
@@ -4001,15 +4086,15 @@ impl HostList {
                                 .expect("conflict belongs to the host")
                                 .settle(value);
                         }
-                        batch.fills.push((dst, src, len));
+                        batch.scratch.fills.push((dst, src, len));
                     } else {
                         batch.settle(src, len, false);
                         let _fill = Phase::Fills.enter();
                         // SAFETY: the list keeps the upload destination mapped
                         // and disjoint from title memory through submission.
                         unsafe { crate::shadow::fill_upload(dst as *mut u8, src, len) };
+                        batch.work.fill_bytes += len as u64;
                     }
-                    batch.work.fill_bytes += len as u64;
                     Kind::Fill
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -4091,7 +4176,7 @@ impl HostList {
                             && batch.read_conflict(from, to - from).is_none()
                             && !batch.has_staging_conflict(staging)
                         {
-                            batch.texture_runs.push(staging.clone());
+                            batch.scratch.texture_runs.push(staging.clone());
                             if let Some(decide) = decide {
                                 texture_decisions.push(decide.as_ref());
                             }
@@ -4107,7 +4192,7 @@ impl HostList {
                             }
                         }
                     } else if let Some(decide) = decide {
-                        if batch.texture_runs.is_empty() {
+                        if batch.scratch.texture_runs.is_empty() {
                             decide();
                         } else {
                             texture_decisions.push(decide.as_ref());
@@ -4128,7 +4213,7 @@ impl HostList {
                 // nothing has changed since).
                 Step::Picked(step) => {
                     let (reads, writes) =
-                        step.due_ranges(batch.submission, &batch.title_write_ranges);
+                        step.due_ranges(batch.submission, &batch.scratch.title_write_ranges);
                     for (shadow, from, to) in &reads {
                         let (address, len) = (*from as usize, (to - from) as usize);
                         #[cfg(feature = "diagnostics")]
@@ -4175,26 +4260,31 @@ impl HostList {
 #[derive(Default)]
 struct Batch<'a> {
     work: preparation::Work,
-    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    /// Consecutive upload fills and scratch for checking their destinations.
-    fills: Vec<(usize, usize, usize)>,
-    fill_destinations: Vec<(usize, usize)>,
-    /// Consecutive distinct staging buffers with no earlier in-flight users.
-    texture_runs: Vec<std::sync::Arc<crate::texture::Staging>>,
-    /// Staging buffers (by address) refreshed since the last title write.
-    textures: std::collections::HashSet<usize>,
+    scratch: BatchScratch,
     /// The host, whose earlier submissions may still be in flight.
     host: Option<&'a Host>,
     /// The submission's number in the host copies (`shadow::submission`).
     submission: u64,
-    /// Steps that wrote title memory so far ([`Batch::title_written`]):
-    /// what was refreshed before one is refreshed again after it, and the
-    /// title address ranges `[from, to)` written at each such step.
-    title_writes: u64,
-    title_write_ranges: Vec<(usize, usize)>,
     /// Number of non-empty [`Batch::refresh_textures_with`] flushes (tests).
     #[cfg(test)]
     texture_batches: usize,
+}
+
+/// Empty work buffers retained under the submission lock between batches.
+#[derive(Default)]
+struct BatchScratch {
+    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Consecutive upload fills and scratch for checking their destinations.
+    fills: Vec<(usize, usize, usize)>,
+    fill_destinations: Vec<(usize, usize)>,
+    fill_pieces: Vec<(usize, usize, usize)>,
+    /// Consecutive distinct staging buffers with no earlier in-flight users.
+    texture_runs: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Staging buffers (by address) refreshed since the last title write.
+    textures: std::collections::HashSet<usize>,
+    title_write_ranges: Vec<(usize, usize)>,
+    drained: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    groups: Vec<std::ops::Range<usize>>,
 }
 
 impl Batch<'_> {
@@ -4272,26 +4362,30 @@ impl Batch<'_> {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow);
         let first = self
+            .scratch
             .refreshes
             .partition_point(|(s, _, to)| (std::sync::Arc::as_ptr(s), *to) < (key, address));
-        let pending = &self.refreshes[first..];
+        let pending = &self.scratch.refreshes[first..];
         let count = pending
             .partition_point(|(s, from, _)| (std::sync::Arc::as_ptr(s), *from) <= (key, end));
         if count == 0 {
-            self.refreshes.insert(first, (shadow.clone(), address, end));
+            self.scratch
+                .refreshes
+                .insert(first, (shadow.clone(), address, end));
         } else {
             let to = end.max(pending[count - 1].2);
-            let (_, from, last) = &mut self.refreshes[first];
+            let (_, from, last) = &mut self.scratch.refreshes[first];
             *from = address.min(*from);
             *last = to;
-            self.refreshes.drain(first + 1..first + count);
+            self.scratch.refreshes.drain(first + 1..first + count);
         }
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures
+        self.scratch
+            .textures
             .insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
@@ -4311,7 +4405,7 @@ impl Batch<'_> {
     }
 
     fn refresh_textures_with(&mut self, decisions: &mut Vec<&dyn Fn()>) {
-        if self.texture_runs.is_empty() {
+        if self.scratch.texture_runs.is_empty() {
             for decide in decisions.drain(..) {
                 decide();
             }
@@ -4323,21 +4417,17 @@ impl Batch<'_> {
         }
         let _texture = Phase::Textures.enter();
         crate::texture::net_walk();
-        if self.texture_runs.len() == 1 {
-            self.work.texture_bytes += self.texture_runs[0].refresh_no_net(|| ()) as u64;
-            self.texture_runs.clear();
+        if self.scratch.texture_runs.len() == 1 {
+            self.work.texture_bytes += self.scratch.texture_runs[0].refresh_no_net(|| ()) as u64;
+            self.scratch.texture_runs.clear();
             drop(_texture);
             for decide in decisions.drain(..) {
                 decide();
             }
             return;
         }
-        let mut dirty: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
-        for staging in self.texture_runs.drain(..) {
-            if !staging.try_finish_clean() {
-                dirty.push(staging);
-            }
-        }
+        let dirty = &mut self.scratch.texture_runs;
+        dirty.retain(|staging| !staging.try_finish_clean());
         if !dirty.is_empty() {
             if dirty.len() > 2 {
                 dirty.sort_unstable_by_key(|a| std::cmp::Reverse(a.layout_size()));
@@ -4349,6 +4439,7 @@ impl Batch<'_> {
                 bytes.fetch_add(dirty[i].refresh_no_net(|| ()), Ordering::Relaxed);
             });
             self.work.texture_bytes += bytes.into_inner() as u64;
+            dirty.clear();
         }
         drop(_texture);
         for decide in decisions.drain(..) {
@@ -4356,37 +4447,95 @@ impl Batch<'_> {
         }
     }
 
-    /// Checks that no write in the batch can overlap another read or write.
-    fn fills_disjoint(&mut self) -> bool {
-        let destinations = &mut self.fill_destinations;
+    /// Keep the last writer of each destination byte. A source inside the
+    /// upload destinations can depend on an earlier fill and stays ordered.
+    fn prepare_fills(&mut self) -> bool {
+        let BatchScratch {
+            fills,
+            fill_destinations: destinations,
+            fill_pieces,
+            ..
+        } = &mut self.scratch;
         destinations.clear();
         destinations.extend(
-            self.fills
+            fills
                 .iter()
                 .filter(|f| f.2 != 0)
-                .map(|&(dst, _, len)| (dst, dst.saturating_add(len))),
+                .map(|&(dst, _, len)| (dst, dst + len)),
         );
         destinations.sort_unstable();
-        destinations.windows(2).all(|w| w[0].1 <= w[1].0)
-            && self.fills.iter().all(|&(_, src, len)| {
-                if len == 0 {
-                    return true;
+        let count = destinations.len();
+        destinations.dedup_by(|next, prev| {
+            if next.0 < prev.1 {
+                prev.1 = prev.1.max(next.1);
+                true
+            } else {
+                false
+            }
+        });
+        if fills.iter().any(|&(_, src, len)| {
+            let i = destinations.partition_point(|&(_, end)| end <= src);
+            len != 0 && destinations.get(i).is_some_and(|&(dst, _)| dst < src + len)
+        }) {
+            return false;
+        }
+        if count == destinations.len() {
+            return true;
+        }
+
+        // Walk backwards. Only gaps between the later writes still need
+        // bytes from this fill. Each covered interval is removed at most once.
+        let mut covered = std::collections::BTreeMap::<usize, usize>::new();
+        fill_pieces.clear();
+        for &(dst, src, len) in fills.iter().rev().filter(|f| f.2 != 0) {
+            let end = dst + len;
+            let (mut first, mut last, mut at) = (dst, end, dst);
+            if let Some((&lo, &hi)) = covered.range(..dst).next_back()
+                && hi >= dst
+            {
+                if hi >= end {
+                    continue;
                 }
-                let i = destinations.partition_point(|&(_, end)| end <= src);
-                destinations
-                    .get(i)
-                    .is_none_or(|&(dst, _)| src.saturating_add(len) <= dst)
-            })
+                covered.remove(&lo);
+                first = lo;
+                at = hi;
+            }
+            while let Some((&lo, &hi)) = covered.range(dst..=end).next() {
+                if at < lo {
+                    fill_pieces.push((at, src + (at - dst), lo - at));
+                }
+                at = hi;
+                last = last.max(hi);
+                covered.remove(&lo);
+            }
+            if at < end {
+                fill_pieces.push((at, src + (at - dst), end - at));
+            }
+            covered.insert(first, last);
+        }
+        std::mem::swap(fills, fill_pieces);
+        fill_pieces.clear();
+        true
     }
 
     fn fill_with(&mut self, wide: bool) {
         const FEW: usize = 96;
         const PART: usize = 64;
-        if self.fills.is_empty() {
+        let count = self.scratch.fills.len();
+        if count == 0 {
             return;
         }
         let _fill = Phase::Fills.enter();
-        let parallel = wide && self.fills.len() >= FEW && self.fills_disjoint();
+        // Small runs in ascending, disjoint upload slices execute in order
+        // without a sort or any dependency checks.
+        let ordered = count < FEW
+            && self
+                .scratch
+                .fills
+                .windows(2)
+                .all(|w| w[0].0 + w[0].2 <= w[1].0);
+        let parallel = !ordered && self.prepare_fills() && wide && self.scratch.fills.len() >= FEW;
+        self.work.fill_bytes += self.scratch.fills.iter().map(|f| f.2 as u64).sum::<u64>();
         let fill = |&(dst, src, len): &(usize, usize, usize)| {
             // SAFETY: recording holds each mapped upload destination and
             // keeps it disjoint from its source. A parallel run also checked
@@ -4394,7 +4543,7 @@ impl Batch<'_> {
             unsafe { crate::shadow::fill_upload(dst as *mut u8, src, len) };
         };
         if parallel {
-            let fills = &self.fills;
+            let fills = &self.scratch.fills;
             crate::workers::each_wide(fills.len().div_ceil(PART), &|i| {
                 let from = i * PART;
                 fills[from..(from + PART).min(fills.len())]
@@ -4402,17 +4551,16 @@ impl Batch<'_> {
                     .for_each(fill);
             });
         } else {
-            self.fills.iter().for_each(fill);
+            self.scratch.fills.iter().for_each(fill);
         }
-        self.fills.clear();
+        self.scratch.fills.clear();
     }
 
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
         self.flush();
-        self.textures.clear();
-        self.title_writes += 1;
+        self.scratch.textures.clear();
     }
 
     /// Like [`Batch::title_written`], recording `[address, address + len)`
@@ -4420,7 +4568,8 @@ impl Batch<'_> {
     /// only picked runs touched by that write.
     fn title_written_at(&mut self, address: usize, len: usize) {
         self.title_written();
-        self.title_write_ranges
+        self.scratch
+            .title_write_ranges
             .push((address, address.saturating_add(len)));
     }
 
@@ -4433,15 +4582,19 @@ impl Batch<'_> {
         let end = at.saturating_add(len);
         let key = std::sync::Arc::as_ptr(dst);
         let first = self
+            .scratch
             .refreshes
             .partition_point(|(s, _, to)| (std::sync::Arc::as_ptr(s), *to) <= (key, at));
-        let count = self.refreshes[first..]
+        let count = self.scratch.refreshes[first..]
             .partition_point(|(s, from, _)| (std::sync::Arc::as_ptr(s), *from) < (key, end));
         if count == 0 {
             return;
         }
-        let drained: Vec<_> = self.refreshes.drain(first..first + count).collect();
+        let mut drained = std::mem::take(&mut self.scratch.drained);
+        drained.extend(self.scratch.refreshes.drain(first..first + count));
         self.flush_ranges(&drained, crate::workers::wide());
+        drained.clear();
+        self.scratch.drained = drained;
     }
 
     /// Both lists are ordered by copy and start. Keep a write in play until
@@ -4450,26 +4603,26 @@ impl Batch<'_> {
         &mut self,
         writes: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)],
     ) {
-        if self.refreshes.is_empty() || writes.is_empty() {
+        if self.scratch.refreshes.is_empty() || writes.is_empty() {
             return;
         }
         let mut writes = writes.iter().peekable();
-        let drained: Vec<_> = self
-            .refreshes
-            .extract_if(.., |(shadow, from, to)| {
-                let key = std::sync::Arc::as_ptr(shadow);
-                while let Some(&(copy, start, end)) = writes.peek() {
-                    let other = std::sync::Arc::as_ptr(copy);
-                    if (other, *end) <= (key, *from as u64) {
-                        writes.next();
-                    } else {
-                        return other == key && *start < *to as u64;
-                    }
+        let mut drained = std::mem::take(&mut self.scratch.drained);
+        drained.extend(self.scratch.refreshes.extract_if(.., |(shadow, from, to)| {
+            let key = std::sync::Arc::as_ptr(shadow);
+            while let Some(&(copy, start, end)) = writes.peek() {
+                let other = std::sync::Arc::as_ptr(copy);
+                if (other, *end) <= (key, *from as u64) {
+                    writes.next();
+                } else {
+                    return other == key && *start < *to as u64;
                 }
-                false
-            })
-            .collect();
+            }
+            false
+        }));
         self.flush_ranges(&drained, crate::workers::wide());
+        drained.clear();
+        self.scratch.drained = drained;
     }
 
     fn flush(&mut self) {
@@ -4480,11 +4633,13 @@ impl Batch<'_> {
     /// and multiple shadows are queued, ranges are grouped by shadow so no two
     /// worker threads ever contend on the same shadow's lock.
     fn flush_all(&mut self, wide: bool) {
-        if self.refreshes.is_empty() {
+        if self.scratch.refreshes.is_empty() {
             return;
         }
-        let ranges = std::mem::take(&mut self.refreshes);
+        let mut ranges = std::mem::take(&mut self.scratch.refreshes);
         self.flush_ranges(&ranges, wide);
+        ranges.clear();
+        self.scratch.refreshes = ranges;
     }
 
     #[track_caller]
@@ -4570,7 +4725,8 @@ impl Batch<'_> {
         let _copy = Phase::Copies.enter();
         // `ranges` is sorted by `(Arc::as_ptr(shadow), from)`, so each
         // contiguous run belongs to one shadow.
-        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+        let groups = &mut self.scratch.groups;
+        groups.clear();
         let mut start = 0;
         while start < ranges.len() {
             let mut end = start + 1;
@@ -6186,7 +6342,7 @@ mod batch {
             [0, 1, 2, 3]
         );
         assert_eq!(fill_dst, fill_src);
-        assert_eq!(batch.refreshes.len(), 3);
+        assert_eq!(batch.scratch.refreshes.len(), 3);
         for (stage, byte) in [(&s0, 0x11), (&s1, 0x22), (&s2, 0x33), (&s3, 0x44)] {
             assert_eq!(crate::texture::tests::staging_first_row(stage), [byte; 16]);
         }
