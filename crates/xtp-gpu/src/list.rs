@@ -929,7 +929,12 @@ fn copy_source(
 /// stencil ([`console_depth`]) and a source that is no texture are logged
 /// once and not copied. Each row narrower than its pitch is a range of its
 /// own for the submission to write back (rows as wide make one range): a
-/// read-back of a big region in narrow rows declares many.
+/// read-back of a big region in narrow rows declares many. A region wider
+/// than the footprint holds at `at` (a copy without a box takes the whole
+/// source subresource) is cut to the footprint, in whole blocks of
+/// block-compressed formats, as its write-back's spans are: a copy that
+/// takes more than the destination holds is not recordable — the host
+/// refuses the list at Close (E_INVALIDARG), which fails the run.
 #[cfg(windows)]
 fn read_back(
     list: &crate::host::HostList,
@@ -1022,7 +1027,29 @@ fn read_back(
     }
     // The subresource index is the first word of a location of kind 0.
     let size = copy_size(&desc, src.footprint.offset as u32, source_box);
-    let Some(spans) = written_spans(&footprint, at, size) else {
+    let Some((_, block)) = crate::resource::element(footprint.format()) else {
+        return;
+    };
+    let (width, height, depth, _) = footprint.shape();
+    // The region the copy takes must fit the footprint it lands in at
+    // `at`: a copy without a box takes the whole source subresource,
+    // which a smaller footprint cannot hold — the host refuses the list
+    // at Close (E_INVALIDARG) and the run fails fast (`fail`). Cut the
+    // region to the footprint, in whole blocks of block-compressed
+    // formats, as the write-back's spans are ([`written_spans`]) and a
+    // resolve clips a larger source to its destination.
+    let mut cut = [
+        size[0].min(width.saturating_sub(at[0])),
+        size[1].min(height.saturating_sub(at[1])),
+        size[2].min(depth.saturating_sub(at[2])),
+    ];
+    let cut_box = cut != size;
+    if cut_box {
+        // Whole blocks: the box's extents are block multiples then.
+        let whole = |texels: u32| u32::try_from(u64::from(texels) / block * block).unwrap_or(0);
+        cut = [whole(cut[0]), whole(cut[1]), cut[2]];
+    }
+    let Some(spans) = written_spans(&footprint, at, cut) else {
         return;
     };
     if spans.is_empty() {
@@ -1043,7 +1070,26 @@ fn read_back(
     to.footprint.offset = offset;
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    // The box the copy takes: the title's, or the region cut to the
+    // footprint from its origin (the title box's, else the subresource's
+    // first texel) when the copy would take more than the footprint holds.
+    let cut_to_footprint = cut_box.then(|| {
+        // SAFETY: the title passes a box or null.
+        let (left, top, front) = unsafe { source_box.as_ref() }
+            .map_or((0, 0, 0), |&[left, top, front, ..]| (left, top, front));
+        [
+            left,
+            top,
+            front,
+            left + cut[0],
+            top + cut[1],
+            front + cut[2],
+        ]
+    });
+    let host_box = match &cut_to_footprint {
+        Some(boxed) => Some(std::ptr::from_ref(boxed).cast::<D3D12_BOX>()),
+        None => (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>()),
+    };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
         format!(
@@ -3778,6 +3824,66 @@ mod tests {
             release(t);
             want[2048 / 4] = red;
             assert_eq!(b.words(), want, "after the second list");
+        }
+
+        /// A four-byte write-back after a refresh survives its submission:
+        /// a first submission's read-back (four 16-byte rows, 784 B) the
+        /// shadow lives through, then a second submission reads the buffer
+        /// as a copy source (a declared refresh, `copy_source`) and reads
+        /// back one texel — a single four-byte span (0, 4) written back.
+        /// (Issue #161: the second submission failed fast on WARP,
+        /// 0xc0000409, with no Rust panic.)
+        #[test]
+        fn a_four_byte_write_back_after_a_refresh_survives_the_submission() {
+            let test =
+                "list::tests::gpu::a_four_byte_write_back_after_a_refresh_survives_the_submission";
+            let Some(_gpu) = device(test) else { return };
+            const RED: [u8; 4] = [255, 0, 0, 255];
+            let red = u32::from_le_bytes(RED);
+            let t = texture(4, 4);
+            let b = TitleBuffer::new(8192);
+            b.set_words(|i| i as u32);
+            let first = TitleList::new();
+            fill(first.this(), t, (0, 0, 4, 4), RED);
+            copy_region(
+                &first,
+                &placed(&b, 4096, RGBA8, [4, 4, 1], 256),
+                [0, 0, 0],
+                &subresource(t, 0),
+                None,
+            );
+            first.run();
+            let mut want = b.words();
+            for y in 0..4 {
+                want[(4096 + y * 256) / 4..][..4].fill(red);
+            }
+            assert_eq!(b.words(), want, "after the first read-back");
+            // The buffer read as a copy source declares a refresh; the
+            // read-back after it writes back one texel: four bytes.
+            let second = TitleList::new();
+            copy_region(
+                &second,
+                &subresource(t, 0),
+                [0, 0, 0],
+                &placed(&b, 0, RGBA8, [1, 1, 1], 256),
+                None,
+            );
+            copy_region(
+                &second,
+                &placed(&b, 2048, RGBA8, [1, 1, 1], 256),
+                [0, 0, 0],
+                &subresource(t, 0),
+                None,
+            );
+            second.run();
+            release(t);
+            // The read-back wrote back the texel the buffer-to-texture copy
+            // had just written into it: the buffer's first word (0), which
+            // the refresh had taken from title memory, at 2048. Nothing
+            // else moved.
+            let mut after = want;
+            after[512] = 0;
+            assert_eq!(b.words(), after, "after the second submission");
         }
 
         /// A title resource description (`D3D12_RESOURCE_DESC`), as the
