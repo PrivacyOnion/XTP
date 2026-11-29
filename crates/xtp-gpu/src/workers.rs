@@ -124,6 +124,10 @@ impl Inner {
             if state.stop {
                 break;
             }
+            // This thread goes back to waiting, and will run no check that
+            // judges its snapshot room again: the room goes here if it is
+            // stale or over the budget now kept (texture.rs trim_room).
+            crate::texture::trim_room();
             state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
