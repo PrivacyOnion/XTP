@@ -60,7 +60,7 @@
 //! shader writes are done; the debug layer may report the state.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -758,7 +758,7 @@ impl Shadow {
         submission: u64,
         address: usize,
         len: usize,
-        changed: Option<&[AtomicBool]>,
+        changed: Option<&[AtomicU64]>,
     ) -> usize {
         if let Some(card) = &self.card {
             return self.card_back(card, submission, address, len);
@@ -775,25 +775,6 @@ impl Shadow {
             && from < to
             && let Some(before) = snapshot.bytes(from, to)
         {
-            // By piece: the copy compared with its bytes before the
-            // submission, title memory read only where the GPU wrote, a run
-            // of such pieces with one copy (Marvisak/VIctory#1124: through
-            // the kernel a call cost tens to hundreds of microseconds however
-            // small, and its world put back ~650 pieces a frame).
-            let end_of = |at: usize| (at + PIECE - (start + at) % PIECE).min(to);
-            // SAFETY: inside the mapping; the submitting thread leaves the
-            // range alone until this submission has finished.
-            let host =
-                |a: usize, b: usize| unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
-            let differs = |before: &[u8], a: usize, b: usize| {
-                if let Some(changed) = changed {
-                    changed[(start + a) / PIECE - (start + from) / PIECE].load(Ordering::Relaxed)
-                } else if crate::workers::wide() {
-                    crate::compare::differ(host(a, b), &before[a - from..b - from])
-                } else {
-                    host(a, b) != &before[a - from..b - from]
-                }
-            };
             #[cfg(any(test, feature = "diagnostics"))]
             let census = census::before_back(submission, start + from, start + to, || {
                 self.census_view(start + from)
@@ -803,36 +784,114 @@ impl Shadow {
             let scan_start = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let mut merging = std::time::Duration::ZERO;
-            let mut at = from;
-            while at < to {
-                let mut end = end_of(at);
-                if differs(before, at, end) {
-                    // The pieces after it the GPU changed too, up to a run
-                    // (one piece at a time as before W1).
-                    while once() && end < to && end - at < RUN && differs(before, end, end_of(end))
-                    {
-                        end = end_of(end);
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    let merge_start = std::time::Instant::now();
-                    let old = &mut before[at - from..end - from];
-                    // SAFETY: inside the mapping; the submitting thread
-                    // leaves the range alone until this submission has
-                    // finished.
-                    let host =
-                        unsafe { std::slice::from_raw_parts_mut(self.data.add(at), end - at) };
-                    if crate::readmap::enabled() {
-                        written +=
-                            self.put_mapped_range(submission, start + at, host, old, &mut synced);
-                    } else {
-                        written += self.put_back(at, end, host, old, &mut synced).0;
-                    }
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        merging += merge_start.elapsed();
-                    }
+            let mut put_run = |before: &mut [u8], at: usize, end: usize| {
+                #[cfg(feature = "diagnostics")]
+                let merge_start = std::time::Instant::now();
+                let old = &mut before[at - from..end - from];
+                // SAFETY: inside the mapping; the submitting thread
+                // leaves the range alone until this submission has
+                // finished.
+                let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), end - at) };
+                if crate::readmap::enabled() {
+                    written +=
+                        self.put_mapped_range(submission, start + at, host, old, &mut synced);
+                } else {
+                    written += self.put_back(at, end, host, old, &mut synced).0;
                 }
-                at = end;
+                #[cfg(feature = "diagnostics")]
+                {
+                    merging += merge_start.elapsed();
+                }
+            };
+            if let Some(words) = changed {
+                let abs_from = start + from;
+                let total_pieces = (start + to).div_ceil(PIECE) - abs_from / PIECE;
+                debug_assert_eq!(words.len(), total_pieces.div_ceil(64));
+                let first_aligned = from + PIECE - abs_from % PIECE;
+                let piece_start = |k: usize| {
+                    if k == 0 {
+                        from
+                    } else {
+                        first_aligned + (k - 1) * PIECE
+                    }
+                };
+                let piece_end = |k: usize| {
+                    if k + 1 == total_pieces {
+                        to
+                    } else {
+                        first_aligned + k * PIECE
+                    }
+                };
+                let is_dirty =
+                    |k: usize| (words[k / 64].load(Ordering::Relaxed) & (1u64 << (k % 64))) != 0;
+                let mut k = 0usize;
+                while k < total_pieces {
+                    let mut w = k / 64;
+                    let mut mask = words[w].load(Ordering::Relaxed) >> (k % 64);
+                    if mask == 0 {
+                        w += 1;
+                        while w < words.len() {
+                            mask = words[w].load(Ordering::Relaxed);
+                            if mask != 0 {
+                                break;
+                            }
+                            w += 1;
+                        }
+                        if mask == 0 {
+                            break;
+                        }
+                        k = w * 64 + mask.trailing_zeros() as usize;
+                    } else {
+                        k += mask.trailing_zeros() as usize;
+                    }
+                    if k >= total_pieces {
+                        break;
+                    }
+                    let at = piece_start(k);
+                    let mut end = piece_end(k);
+                    k += 1;
+                    while once() && k < total_pieces && end - at < RUN && is_dirty(k) {
+                        end = piece_end(k);
+                        k += 1;
+                    }
+                    put_run(before, at, end);
+                }
+            } else {
+                // By piece: the copy compared with its bytes before the
+                // submission, title memory read only where the GPU wrote, a run
+                // of such pieces with one copy (Marvisak/VIctory#1124: through
+                // the kernel a call cost tens to hundreds of microseconds however
+                // small, and its world put back ~650 pieces a frame).
+                let end_of = |at: usize| (at + PIECE - (start + at) % PIECE).min(to);
+                // SAFETY: inside the mapping; the submitting thread leaves the
+                // range alone until this submission has finished.
+                let host = |a: usize, b: usize| unsafe {
+                    std::slice::from_raw_parts(self.data.add(a), b - a)
+                };
+                let differs = |before: &[u8], a: usize, b: usize| {
+                    if crate::workers::wide() {
+                        crate::compare::differ(host(a, b), &before[a - from..b - from])
+                    } else {
+                        host(a, b) != &before[a - from..b - from]
+                    }
+                };
+                let mut at = from;
+                while at < to {
+                    let mut end = end_of(at);
+                    if differs(before, at, end) {
+                        // The pieces after it the GPU changed too, up to a run
+                        // (one piece at a time as before W1).
+                        while once()
+                            && end < to
+                            && end - at < RUN
+                            && differs(before, end, end_of(end))
+                        {
+                            end = end_of(end);
+                        }
+                        put_run(before, at, end);
+                    }
+                    at = end;
+                }
             }
             #[cfg(feature = "diagnostics")]
             {
@@ -1658,7 +1717,7 @@ pub(crate) fn copy_back_all_with(
     let started = std::time::Instant::now();
     let found = find_pieces(submission, back);
     #[cfg(feature = "diagnostics")]
-    if !found.bits.is_empty() {
+    if !found.words.is_empty() {
         crate::copystat::add(
             crate::copystat::C::BackScanNs,
             started.elapsed().as_nanos() as u64,
@@ -1670,7 +1729,7 @@ pub(crate) fn copy_back_all_with(
     back.iter()
         .zip(found.ranges)
         .map(|((shadow, address, len), range)| {
-            let changed = (!range.is_empty()).then(|| &found.bits[range]);
+            let changed = (!range.is_empty()).then(|| &found.words[range]);
             shadow.copy_back_with(submission, *address, *len, changed)
         })
         .sum()
@@ -1678,11 +1737,12 @@ pub(crate) fn copy_back_all_with(
 
 struct ChangedPieces {
     ranges: Vec<std::ops::Range<usize>>,
-    bits: Vec<AtomicBool>,
+    words: Vec<AtomicU64>,
 }
 
-/// Finds changed 64 KiB pieces before landing. Jobs compare up to 1 MiB
-/// apiece. The caller holds the snapshot guards and workers read slices.
+/// Finds changed 64 KiB pieces before landing as a packed bitset (one `u64`
+/// word per 64 pieces per range). Chunk jobs compare up to 4 words (256
+/// pieces) apiece. The caller holds the snapshot guards and workers read slices.
 fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> ChangedPieces {
     use std::sync::TryLockError;
     let mut indices: Vec<_> = (0..back.len()).collect();
@@ -1711,9 +1771,20 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
         locked.push((group, snapshots));
     }
 
+    struct ScanChunk<'a> {
+        word_offset: usize,
+        piece_count: usize,
+        start_addr: usize,
+        host: &'a [u8],
+        before: &'a [u8],
+    }
+
+    const WORDS_PER_CHUNK: usize = 4;
+    const PIECES_PER_CHUNK: usize = WORDS_PER_CHUNK * 64;
+
     let mut ranges = vec![0..0; back.len()];
-    let mut total = 0;
-    let mut scans = Vec::new();
+    let mut total_words = 0;
+    let mut chunks = Vec::new();
     for (group, snapshots) in &locked {
         let Some(snapshot) = snapshots.live.iter().find(|b| b.submission == submission) else {
             continue;
@@ -1726,37 +1797,67 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
             }
             let start = shadow.start as usize + from;
             let count = (shadow.start as usize + to).div_ceil(PIECE) - start / PIECE;
-            ranges[i] = total..total + count;
-            total += count;
+            let word_count = count.div_ceil(64);
+            ranges[i] = total_words..total_words + word_count;
             // SAFETY: the declaration covers this mapped range. Its GPU
             // fence has passed, refreshes skip busy bytes, and the timeline
             // excludes overlapping GPU writers and completions through this
             // copy until the range lands. The Arc owns the mapping and the
             // guard holds the preimage until all scoped jobs have finished.
             let host = unsafe { std::slice::from_raw_parts(shadow.data.add(from), to - from) };
-            scans.push((i, start, host, &snapshot.mirror.bytes[from..to]));
+            let before = &snapshot.mirror.bytes[from..to];
+            let first_aligned = PIECE - start % PIECE;
+            let mut piece_offset = 0;
+            let mut byte_offset = 0;
+            while piece_offset < count {
+                let chunk_pieces = (count - piece_offset).min(PIECES_PER_CHUNK);
+                let end_piece = piece_offset + chunk_pieces;
+                let byte_end = if end_piece == count {
+                    host.len()
+                } else {
+                    first_aligned + (end_piece - 1) * PIECE
+                };
+                chunks.push(ScanChunk {
+                    word_offset: total_words + piece_offset / 64,
+                    piece_count: chunk_pieces,
+                    start_addr: start + byte_offset,
+                    host: &host[byte_offset..byte_end],
+                    before: &before[byte_offset..byte_end],
+                });
+                piece_offset = end_piece;
+                byte_offset = byte_end;
+            }
+            total_words += word_count;
         }
     }
 
-    let bits: Vec<_> = (0..total).map(|_| AtomicBool::new(false)).collect();
-    let mut pieces = Vec::with_capacity(total);
-    for (i, start, host, before) in scans {
-        let mut from = 0;
-        for out in &bits[ranges[i].clone()] {
-            let to = from + (PIECE - (start + from) % PIECE).min(host.len() - from);
-            pieces.push((&host[from..to], &before[from..to], out));
-            from = to;
+    let words: Vec<_> = (0..total_words).map(|_| AtomicU64::new(0)).collect();
+    crate::workers::each_wide(chunks.len(), &|idx| {
+        let chunk = &chunks[idx];
+        let mut byte_at = 0;
+        let mut rem = chunk.piece_count;
+        let word_count = chunk.piece_count.div_ceil(64);
+        for w in 0..word_count {
+            let bits = rem.min(64);
+            let mut mask = 0u64;
+            for bit in 0..bits {
+                let piece_end = byte_at
+                    + (PIECE - (chunk.start_addr + byte_at) % PIECE)
+                        .min(chunk.host.len() - byte_at);
+                if crate::compare::differ(
+                    &chunk.host[byte_at..piece_end],
+                    &chunk.before[byte_at..piece_end],
+                ) {
+                    mask |= 1u64 << bit;
+                }
+                byte_at = piece_end;
+            }
+            words[chunk.word_offset + w].store(mask, Ordering::Relaxed);
+            rem -= bits;
         }
-    }
-    const PIECES_PER_JOB: usize = (1 << 20) / PIECE;
-    crate::workers::each_wide(pieces.len().div_ceil(PIECES_PER_JOB), &|job| {
-        let from = job * PIECES_PER_JOB;
-        let to = (from + PIECES_PER_JOB).min(pieces.len());
-        for &(host, before, out) in &pieces[from..to] {
-            out.store(crate::compare::differ(host, before), Ordering::Relaxed);
-        }
+        debug_assert_eq!(byte_at, chunk.host.len());
     });
-    ChangedPieces { ranges, bits }
+    ChangedPieces { ranges, words }
 }
 
 /// The copy-back's unit: title memory is compared, read and written back
@@ -7891,17 +7992,17 @@ mod tests {
         let whole = [(shadow.clone(), base, 2 * PAGE)];
         {
             let _held = lock(&shadow.before);
-            assert!(find_pieces(id, &whole).bits.is_empty());
+            assert!(find_pieces(id, &whole).words.is_empty());
         }
         let found = find_pieces(id, &whole);
-        assert_eq!(found.bits.len(), 2);
-        assert!(found.bits.iter().all(|bit| bit.load(Ordering::Relaxed)));
+        assert_eq!(found.words.len(), 1);
+        assert_eq!(found.words[0].load(Ordering::Relaxed), 0b11);
 
         let overlapping = [
             (shadow.clone(), base + PAGE - 1, 2),
             (shadow.clone(), base, 2 * PAGE),
         ];
-        assert!(find_pieces(id, &overlapping).bits.is_empty());
+        assert!(find_pieces(id, &overlapping).words.is_empty());
         assert_eq!(copy_back_all_with(id, &overlapping, true), 2);
         assert_eq!(title(base + PAGE - 2, 4), [0, 0xb7, 0xb7, 0]);
         assert!(shadow.busy().iter().all(|b| b.submission != id));
@@ -8574,5 +8675,173 @@ mod tests {
         assert!(shadow.stale(window + PAGE, window + 2 * PAGE));
 
         unregister(0x5eed_1003, window as u64);
+    }
+
+    #[test]
+    fn wide_copy_back_skips_clean_words_and_matches_sequential() {
+        let test = "shadow::tests::wide_copy_back_skips_clean_words_and_matches_sequential";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = 260 * PAGE;
+        let buf_wide = crate::testgpu::TitleBuffer::new(total_len);
+        let buf_seq = crate::testgpu::TitleBuffer::new(total_len);
+        let pattern = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9) ^ 0x5a5a_a5a5;
+        buf_wide.set_words(pattern);
+        buf_seq.set_words(pattern);
+        let shadow_wide = buf_wide.shadow();
+        let shadow_seq = buf_seq.shadow();
+        let base_wide = buf_wide.address() as usize;
+        let base_seq = buf_seq.address() as usize;
+        assert_eq!(shadow_wide.update(base_wide, total_len), total_len);
+        assert_eq!(shadow_seq.update(base_seq, total_len), total_len);
+
+        let id_wide = submission();
+        let id_seq = submission();
+        shadow_wide.writing(id_wide, base_wide, total_len);
+        shadow_seq.writing(id_seq, base_seq, total_len);
+
+        // Dirty pieces in word 0 and word 4, leaving words 1..=3 completely clean.
+        for &(off, len, byte) in &[
+            (PAGE + 0x40, 24usize, 0xa1u8),
+            (257 * PAGE + 0x100, 48, 0xb2),
+            (259 * PAGE + 0x200, 32, 0xc3),
+        ] {
+            shadow_wide.set_host(base_wide + off, len, byte);
+            shadow_seq.set_host(base_seq + off, len, byte);
+        }
+        set_title(base_wide + 257 * PAGE + 0x110, 8, 0x7d);
+        set_title(base_seq + 257 * PAGE + 0x110, 8, 0x7d);
+
+        let range_wide = [(shadow_wide.clone(), base_wide, total_len)];
+        let found = find_pieces(id_wide, &range_wide);
+        assert_eq!(found.words.len(), 5);
+        assert_eq!(found.words[0].load(Ordering::Relaxed), 1 << 1);
+        assert_eq!(found.words[1].load(Ordering::Relaxed), 0);
+        assert_eq!(found.words[2].load(Ordering::Relaxed), 0);
+        assert_eq!(found.words[3].load(Ordering::Relaxed), 0);
+        assert_eq!(found.words[4].load(Ordering::Relaxed), (1 << 1) | (1 << 3));
+
+        let written_wide = copy_back_all_with(id_wide, &range_wide, true);
+        let written_seq =
+            copy_back_all_with(id_seq, &[(shadow_seq.clone(), base_seq, total_len)], false);
+        assert_eq!(written_wide, written_seq);
+        assert_eq!(title(base_wide, total_len), title(base_seq, total_len));
+        assert_eq!(
+            shadow_wide.host_bytes(base_wide, total_len),
+            shadow_seq.host_bytes(base_seq, total_len)
+        );
+        assert!(shadow_wide.busy().iter().all(|b| b.submission != id_wide));
+    }
+
+    #[test]
+    fn wide_copy_back_handles_unaligned_ranges_across_page_and_word_boundaries() {
+        let test = "shadow::tests::wide_copy_back_handles_unaligned_ranges_across_page_and_word_boundaries";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = 70 * PAGE;
+        let buf_wide = crate::testgpu::TitleBuffer::new(total_len);
+        let buf_seq = crate::testgpu::TitleBuffer::new(total_len);
+        let pattern = |i: usize| (i as u32).wrapping_mul(0x045d_9f3b) ^ 0x33cc_55aa;
+        buf_wide.set_words(pattern);
+        buf_seq.set_words(pattern);
+        let shadow_wide = buf_wide.shadow();
+        let shadow_seq = buf_seq.shadow();
+        let base_wide = buf_wide.address() as usize;
+        let base_seq = buf_seq.address() as usize;
+        assert_eq!(shadow_wide.update(base_wide, total_len), total_len);
+        assert_eq!(shadow_seq.update(base_seq, total_len), total_len);
+
+        let addr_off = 123usize;
+        let range_len = 66 * PAGE + 456;
+        let id_wide = submission();
+        let id_seq = submission();
+        shadow_wide.writing(id_wide, base_wide + addr_off, range_len);
+        shadow_seq.writing(id_seq, base_seq + addr_off, range_len);
+
+        // Piece 0 (unaligned start), pieces 63..=64 (across u64 word boundary),
+        // and piece 66 (unaligned end).
+        for &(off, len, byte) in &[
+            (addr_off + 17, 11usize, 0x41u8),
+            (64 * PAGE - 8, 16, 0x52),
+            (addr_off + 66 * PAGE + 200, 19, 0x63),
+        ] {
+            shadow_wide.set_host(base_wide + off, len, byte);
+            shadow_seq.set_host(base_seq + off, len, byte);
+        }
+        set_title(base_wide + 64 * PAGE, 4, 0x99);
+        set_title(base_seq + 64 * PAGE, 4, 0x99);
+
+        let written_wide = copy_back_all_with(
+            id_wide,
+            &[(shadow_wide.clone(), base_wide + addr_off, range_len)],
+            true,
+        );
+        let written_seq = copy_back_all_with(
+            id_seq,
+            &[(shadow_seq.clone(), base_seq + addr_off, range_len)],
+            false,
+        );
+        assert_eq!(written_wide, written_seq);
+        assert_eq!(title(base_wide, total_len), title(base_seq, total_len));
+        assert_eq!(
+            shadow_wide.host_bytes(base_wide, total_len),
+            shadow_seq.host_bytes(base_seq, total_len)
+        );
+    }
+
+    #[test]
+    fn wide_copy_back_dense_run_exceeding_run_matches_sequential() {
+        let test = "shadow::tests::wide_copy_back_dense_run_exceeding_run_matches_sequential";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = 24 * PAGE;
+        let buf_wide = crate::testgpu::TitleBuffer::new(total_len);
+        let buf_seq = crate::testgpu::TitleBuffer::new(total_len);
+        let pattern = |i: usize| (i as u32).wrapping_mul(0x27d4_eb2d) ^ 0x1122_3344;
+        buf_wide.set_words(pattern);
+        buf_seq.set_words(pattern);
+        let shadow_wide = buf_wide.shadow();
+        let shadow_seq = buf_seq.shadow();
+        let base_wide = buf_wide.address() as usize;
+        let base_seq = buf_seq.address() as usize;
+        assert_eq!(shadow_wide.update(base_wide, total_len), total_len);
+        assert_eq!(shadow_seq.update(base_seq, total_len), total_len);
+
+        let addr_off = 333usize;
+        let range_len = 22 * PAGE + 777;
+        let id_wide = submission();
+        let id_seq = submission();
+        shadow_wide.writing(id_wide, base_wide + addr_off, range_len);
+        shadow_seq.writing(id_seq, base_seq + addr_off, range_len);
+
+        // 20 consecutive dirty pieces (> RUN = 16 * PIECE).
+        for p in 0..20 {
+            let off = addr_off + p * PAGE + 64;
+            let byte = (0x80 + p) as u8;
+            shadow_wide.set_host(base_wide + off, 32, byte);
+            shadow_seq.set_host(base_seq + off, 32, byte);
+        }
+        set_title(base_wide + addr_off + 17 * PAGE + 72, 8, 0xef);
+        set_title(base_seq + addr_off + 17 * PAGE + 72, 8, 0xef);
+
+        let written_wide = copy_back_all_with(
+            id_wide,
+            &[(shadow_wide.clone(), base_wide + addr_off, range_len)],
+            true,
+        );
+        let written_seq = copy_back_all_with(
+            id_seq,
+            &[(shadow_seq.clone(), base_seq + addr_off, range_len)],
+            false,
+        );
+        assert_eq!(written_wide, written_seq);
+        assert_eq!(title(base_wide, total_len), title(base_seq, total_len));
+        assert_eq!(
+            shadow_wide.host_bytes(base_wide, total_len),
+            shadow_seq.host_bytes(base_seq, total_len)
+        );
     }
 }
