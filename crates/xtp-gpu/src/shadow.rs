@@ -998,10 +998,18 @@ impl Shadow {
             .iter()
             .find(|&&(b_from, b_to, _)| b_from < piece_end && address < b_to)
             .map_or(0, |&(_, _, w)| w);
-        let written = self
-            .publish_piece(address, writer, gpu, Some(before))
-            .unwrap_or_else(|| self.put_back(from, from + gpu.len(), gpu, before, synced).0);
-        before.copy_from_slice(gpu);
+        if let Some(written) = self.publish_piece(address, writer, gpu, Some(before)) {
+            before.copy_from_slice(gpu);
+            return written;
+        }
+        let (written, read) = self.put_back(from, from + gpu.len(), gpu, before, synced);
+        // put_back advanced the readable parts. Unmapped gaps keep the GPU bytes.
+        let mut end = 0;
+        for (a, b) in read {
+            before[end..a].copy_from_slice(&gpu[end..a]);
+            end = b;
+        }
+        before[end..].copy_from_slice(&gpu[end..]);
         written
     }
 
@@ -1158,8 +1166,6 @@ impl Shadow {
                         &title[piece..end],
                     );
                     written += self.write_gpu_runs(at + piece, host, old, title);
-                    // Put back: the copy's bytes are the snapshot's now.
-                    old.copy_from_slice(host);
                     synced.push((at + piece) / PAGE);
                     piece = end;
                 }
@@ -1172,16 +1178,41 @@ impl Shadow {
     /// in a piece of the copy (`host`; `old`, its bytes before the
     /// submission; `title`, title memory as just read) where the title
     /// left them alone; the copy takes the title's bytes everywhere else.
-    /// Returns the bytes written.
+    /// Updates the preimage to match the merged copy and returns the bytes written.
     ///
     /// A three-way merge (ported from simnJS/AnyPS5 (65a1b01db4), its
     /// `CompareWriteBack`): a byte both changed, the GPU in the copy and the
     /// title in title memory since the snapshot, keeps the title's. Before,
     /// the GPU's went over it; title memory is the title's records first,
     /// and the copy-back comes late (once the submission has finished).
-    fn write_gpu_runs(&self, at: usize, host: &mut [u8], old: &[u8], title: &[u8]) -> usize {
+    fn write_gpu_runs(&self, at: usize, host: &mut [u8], old: &mut [u8], title: &[u8]) -> usize {
         let (mut written, mut opened) = (0, false);
         let piece_len = host.len();
+        thread_local! {
+            static RUNS: std::cell::RefCell<Vec<(usize, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let wide = once() && crate::workers::wide();
+        if wide && !crate::compare::differ(title, old) {
+            RUNS.with_borrow_mut(|runs| {
+                crate::compare::byte_runs(host, old, runs);
+                if let (Some(&(first, _)), Some(&(last, len))) = (runs.first(), runs.last()) {
+                    // The piece's guard, once.
+                    crate::watch::writing(at, piece_len);
+                    for &(from, len) in runs.iter() {
+                        write_title(at + from, host[from..].as_ptr(), len);
+                        written += len;
+                        #[cfg(any(test, feature = "diagnostics"))]
+                        census::wrote(at + from, len);
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::BackRuns, 1);
+                    }
+                    // Outside the changed span the mirror already matches.
+                    old[first..last + len].copy_from_slice(&host[first..last + len]);
+                }
+            });
+            return written;
+        }
         let merge_span =
             |from: usize, end: usize, host: &mut [u8], written: &mut usize, opened: &mut bool| {
                 let mut i = from;
@@ -1218,50 +1249,21 @@ impl Shadow {
                     }
                 }
             };
-        if once() && crate::workers::wide() {
-            thread_local! {
-                static RUNS: std::cell::RefCell<Vec<(usize, usize)>> =
-                    const { std::cell::RefCell::new(Vec::new()) };
-            }
-            let title_unchanged = !crate::compare::differ(title, old);
+        if wide {
             RUNS.with_borrow_mut(|runs| {
                 crate::compare::word_runs(at, host, old, runs);
-                if title_unchanged {
-                    for &(from, len) in runs.iter() {
-                        let end = from + len;
-                        let mut i = from;
-                        while i < end {
-                            let run = first_change(&host[..end], &old[..end], i);
-                            if run == end {
-                                break;
-                            }
-                            i = first_same(&host[..end], &old[..end], run);
-                            if !opened {
-                                // The piece's guard, once.
-                                crate::watch::writing(at, piece_len);
-                                opened = true;
-                            }
-                            write_title(at + run, host[run..].as_ptr(), i - run);
-                            written += i - run;
-                            #[cfg(any(test, feature = "diagnostics"))]
-                            census::wrote(at + run, i - run);
-                            #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::BackRuns, 1);
-                        }
-                    }
-                } else {
-                    let mut cursor = 0;
-                    for &(from, len) in runs.iter() {
-                        host[cursor..from].copy_from_slice(&title[cursor..from]);
-                        merge_span(from, from + len, host, &mut written, &mut opened);
-                        cursor = from + len;
-                    }
-                    host[cursor..].copy_from_slice(&title[cursor..]);
+                let mut cursor = 0;
+                for &(from, len) in runs.iter() {
+                    host[cursor..from].copy_from_slice(&title[cursor..from]);
+                    merge_span(from, from + len, host, &mut written, &mut opened);
+                    cursor = from + len;
                 }
+                host[cursor..].copy_from_slice(&title[cursor..]);
             });
         } else {
             merge_span(0, piece_len, host, &mut written, &mut opened);
         }
+        old.copy_from_slice(host);
         written
     }
 
@@ -7338,15 +7340,20 @@ mod tests {
         shadow.writing(gpu, window, 2 * PAGE);
         shadow.set_host(window + 0x10, 8, 0xb1);
         shadow.set_host(second + 0x10, 8, 0xb2);
+        shadow.set_host(second + 0x41, 1, 0xb3);
+        shadow.set_host(second + 0x43, 1, 0xb3);
         READS.set(0);
         AFTER_READING.set(Some(Box::new(move |at| {
             if at == second {
                 set_title(second + 0x100, 8, 0x5d);
+                // A late write between two changed bytes in the same dword.
+                set_title(second + 0x42, 1, 0x6e);
             }
         })));
         let written = shadow.copy_back(gpu, window, 2 * PAGE);
         AFTER_READING.set(None);
-        assert_eq!(written, 16, "only the GPU's bytes");
+        assert_eq!(written, 18, "only the GPU's bytes");
+        assert_eq!(title(second + 0x41, 3), [0xb3, 0x6e, 0xb3]);
         assert_eq!(READS.get(), 1, "the run read at once");
         assert!(title(window + 0x10, 8).iter().all(|&b| b == 0xb1));
         assert!(title(second + 0x10, 8).iter().all(|&b| b == 0xb2));
@@ -8051,8 +8058,14 @@ mod tests {
                 host_slow[k] ^= 0x33;
             }
         }
-        let written_fast = shadow_fast.write_gpu_runs(w_fast, &mut host_fast, &old, &title_fast);
-        let written_slow = shadow_slow.write_gpu_runs(w_slow, &mut host_slow, &old, &title_slow);
+        let mut before_fast = old.clone();
+        let written_fast =
+            shadow_fast.write_gpu_runs(w_fast, &mut host_fast, &mut before_fast, &title_fast);
+        let mut before_slow = old;
+        let written_slow =
+            shadow_slow.write_gpu_runs(w_slow, &mut host_slow, &mut before_slow, &title_slow);
+        assert_eq!(before_fast, host_fast);
+        assert_eq!(before_slow, host_slow);
         assert_eq!(written_fast, written_slow);
         assert_eq!(host_fast[64..], host_slow[64..]);
         // SAFETY: both title windows remain mapped until unregister below.

@@ -164,6 +164,62 @@ unsafe fn word_runs_avx2_into(at: usize, a: &[u8], b: &[u8], runs: &mut Vec<(usi
     }
 }
 
+/// Maximal runs of differing bytes. Equal bytes inside a changed dword
+/// must stay out of the stores, even if the title matched at read time.
+pub(crate) fn byte_runs(a: &[u8], b: &[u8], runs: &mut Vec<(usize, usize)>) {
+    assert_eq!(a.len(), b.len());
+    runs.clear();
+    let mut at = 0;
+    #[cfg(target_arch = "x86_64")]
+    if a.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 was checked and the slices have equal lengths.
+        at = unsafe { byte_runs_avx2(a, b, runs) };
+    }
+    while at < a.len() {
+        let from = first_change_scalar(a, b, at);
+        if from == a.len() {
+            break;
+        }
+        at = first_same_scalar(a, b, from);
+        push_run(runs, from, at - from);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn byte_runs_avx2(a: &[u8], b: &[u8], runs: &mut Vec<(usize, usize)>) -> usize {
+    use std::arch::x86_64::{_mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+
+    let mut at = 0;
+    while at + 64 <= a.len() {
+        let mask_at = |offset: usize| {
+            // SAFETY: the two unaligned 32-byte loads per slice fit in this block.
+            let same = unsafe {
+                _mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(a.as_ptr().add(offset).cast()),
+                    _mm256_loadu_si256(b.as_ptr().add(offset).cast()),
+                )
+            };
+            u64::from(!_mm256_movemask_epi8(same) as u32)
+        };
+        let mut mask = mask_at(at) | (mask_at(at + 32) << 32);
+        if mask == u64::MAX {
+            push_run(runs, at, 64);
+            at += 64;
+            continue;
+        }
+        while mask != 0 {
+            let first = mask.trailing_zeros();
+            let count = (mask >> first).trailing_ones();
+            push_run(runs, at + first as usize, count as usize);
+            // Adding the lowest set bit carries through the whole run.
+            mask &= mask.wrapping_add(1u64 << first);
+        }
+        at += 64;
+    }
+    at
+}
+
 /// First offset from `at` where `a` and `b` differ (`a.len()` if equal).
 pub(crate) fn first_change(a: &[u8], b: &[u8], at: usize) -> usize {
     assert_eq!(a.len(), b.len());
@@ -294,6 +350,90 @@ mod tests {
         // SAFETY: the test checks AVX2 at runtime and passes equal-length slices.
         unsafe { word_runs_avx2_into(at, a, b, &mut runs) };
         runs
+    }
+
+    #[test]
+    fn byte_runs_preserve_gaps_and_join_across_vectors_and_tail() {
+        let old = [0u8; 131];
+        let mut host = old;
+        let mut runs = vec![(0, 1)];
+        for mask in 0..256u16 {
+            for (i, byte) in host.iter_mut().enumerate() {
+                *byte = ((mask >> (i % 8)) & 1) as u8;
+            }
+            host[30..67].fill(1);
+            host[126..].fill(1);
+            for start in 0..4 {
+                for end in [start, 31, 32, 33, 128, 131] {
+                    let mut expected = Vec::new();
+                    for (i, &byte) in host[start..end].iter().enumerate() {
+                        if byte != 0 {
+                            push_run(&mut expected, i, 1);
+                        }
+                    }
+                    byte_runs(&host[start..end], &old[start..end], &mut runs);
+                    assert_eq!(runs, expected);
+                }
+            }
+        }
+    }
+
+    /// Run optimized with --ignored --nocapture. Time exact run discovery
+    /// and consumption on a 64 KiB piece, excluding title stores and faults.
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn copy_back_byte_runs_cost() {
+        use std::{hint::black_box, time::Instant};
+
+        let old = vec![0u8; 64 << 10];
+        for (label, stride, width) in [
+            ("clean", 1, 0),
+            ("sparse", 4096, 13),
+            ("fragmented", 20, 13),
+            ("dense", 256, 256),
+        ] {
+            let mut host = old.clone();
+            for span in host.chunks_mut(stride) {
+                let len = width.min(span.len());
+                span[..len].fill(1);
+            }
+            let mut runs = Vec::new();
+            for exact in [false, true] {
+                let mut sample = || {
+                    let (a, b) = (black_box(&host[..]), black_box(&old[..]));
+                    if exact {
+                        byte_runs(a, b, &mut runs);
+                        for &run in &runs {
+                            black_box(run);
+                        }
+                    } else {
+                        word_runs(0, a, b, &mut runs);
+                        for &(from, len) in &runs {
+                            let end = from + len;
+                            let mut at = from;
+                            while at < end {
+                                let run = first_change(&a[..end], &b[..end], at);
+                                if run == end {
+                                    break;
+                                }
+                                at = first_same(&a[..end], &b[..end], run);
+                                black_box((run, at - run));
+                            }
+                        }
+                    }
+                };
+                sample();
+                let now = Instant::now();
+                for _ in 0..2048 {
+                    sample();
+                }
+                let path = if exact { "after" } else { "before" };
+                println!(
+                    "{label} {path}: {} ns/piece",
+                    now.elapsed().as_nanos() / 2048
+                );
+            }
+        }
     }
 
     struct Random(u64);
