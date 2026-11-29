@@ -663,6 +663,16 @@ mod tests {
     }
 
     #[test]
+    fn spare_room_counts_the_kept_widths_not_their_pointers() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(spare_room(64 * MIB, &[]), 64 * MIB);
+        assert_eq!(spare_room(64 * MIB, &[4 * MIB; 15]), 4 * MIB);
+        assert_eq!(spare_room(64 * MIB, &[4 * MIB; 16]), 0);
+        // Kept widths past the budget: nothing more, and no underflow.
+        assert_eq!(spare_room(64 * MIB, &[100 * MIB]), 0);
+    }
+
+    #[test]
     fn submission_callbacks_run_after_the_heap_sync_join() {
         let Some(gpu) = crate::testgpu::device(
             "host::tests::submission_callbacks_run_after_the_heap_sync_join",
@@ -1545,6 +1555,12 @@ fn spare_scratch_bytes() -> u64 {
     })
 }
 
+/// The bytes of spare scratch chunks the budget still keeps, past the widths
+/// `kept` of those already in the pool.
+fn spare_room(budget: u64, kept: &[u64]) -> u64 {
+    budget.saturating_sub(kept.iter().copied().sum())
+}
+
 /// Recordings of lists ended (by a reset) since the last memory line, by the
 /// scratch memory they used: up to 256 KiB, 1 MiB, 4 MiB, past 4 MiB; then
 /// the chunks those lists held and the bytes they used.
@@ -1608,8 +1624,14 @@ impl Retired {
             }
         }
         let mut spare = pool(&SPARE_SCRATCH);
-        let mut room = spare_scratch_bytes()
-            .saturating_sub(spare.iter().map(|(_, len, _)| *len as u64).sum::<u64>());
+        // The tuple's second word is a mapped pointer, not a size: a spare
+        // chunk's bytes come from its own description.
+        let kept: Vec<u64> = spare
+            .iter()
+            // SAFETY: a plain query.
+            .map(|(buffer, _, _)| unsafe { buffer.GetDesc() }.Width)
+            .collect();
+        let mut room = spare_room(spare_scratch_bytes(), &kept);
         for (buffer, data, gpu) in self.scratch.chunks {
             // SAFETY: a plain query.
             let len = unsafe { buffer.GetDesc() }.Width;
