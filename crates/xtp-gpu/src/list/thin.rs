@@ -185,7 +185,10 @@ pub(crate) fn wait_all(lists: &[This]) {
             if !f.closed {
                 f.close();
             }
-            f.recording.clone()
+            f.recording
+                .as_ref()
+                .filter(|r| !r.done.load(Acquire))
+                .cloned()
         })
         .collect();
     for recording in recordings {
@@ -212,8 +215,8 @@ struct Recording {
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<Vec<u64>>,
+    /// True from the first enqueue until the worker finishes the final chunk.
     scheduled: bool,
-    translating: bool,
     back: usize,
 }
 
@@ -239,26 +242,28 @@ impl Recording {
 
     fn wait_idle(&self) {
         let mut inner = held(&self.inner);
-        while !inner.chunks.is_empty() || inner.scheduled || inner.translating {
+        while inner.scheduled {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
     }
 
     fn run(&self) {
+        let mut closed = false;
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
-                    inner.translating = false;
+                    if closed {
+                        self.done.store(true, Release);
+                    }
                     self.moved.notify_all();
                     return;
                 };
-                inner.translating = true;
                 (chunk, inner.back as This)
             };
-            let closed = self.translate_on(back, &chunk);
-            self.translated(chunk, closed);
+            closed |= self.translate_on(back, &chunk);
+            give_back(chunk);
         }
     }
 
@@ -268,16 +273,6 @@ impl Recording {
         #[cfg(test)]
         let (_, closed) = tests::translate_or_record(back, stream, || self.abandoned.load(Acquire));
         closed
-    }
-
-    fn translated(&self, chunk: Vec<u64>, closed: bool) {
-        give_back(chunk);
-        let mut inner = held(&self.inner);
-        inner.translating = false;
-        if closed {
-            self.done.store(true, Release);
-        }
-        self.moved.notify_all();
     }
 }
 
@@ -415,14 +410,6 @@ plain! {
     TOPOLOGY topology = state::topology, (v: u32);
     STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
     DEPTH_BOUNDS depth_bounds = super::depth_bounds, (min: f32, max: f32);
-    COMPUTE_SIGNATURE compute_signature = state::compute_signature, (signature: This);
-    GRAPHICS_SIGNATURE graphics_signature = state::graphics_signature, (signature: This);
-    COMPUTE_TABLE compute_table = state::compute_table, (slot: u32, handle: u64);
-    GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
-    COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
-    GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
-    COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
-    GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
     SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
@@ -455,8 +442,6 @@ const VIEWPORTS: u64 = after(3);
 const SCISSORS: u64 = after(4);
 const BLEND_FACTOR: u64 = after(5);
 const HEAPS: u64 = after(6);
-const COMPUTE_CONSTANTS: u64 = after(7);
-const GRAPHICS_CONSTANTS: u64 = after(8);
 const INDEX_BUFFER: u64 = after(9);
 const VERTEX_BUFFERS: u64 = after(10);
 const TARGETS: u64 = after(11);
@@ -466,6 +451,59 @@ const CLEAR_UAV_UINT: u64 = after(14);
 const CLEAR_UAV_FLOAT: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const EXTERNAL: u64 = after(17);
+
+// Consecutive root setters only update the list's draw state. Translate a
+// run under one state lock, releasing it before any other command.
+const GRAPHICS_SIGNATURE: u64 = after(18);
+const COMPUTE_SIGNATURE: u64 = after(19);
+const GRAPHICS_TABLE: u64 = after(20);
+const COMPUTE_TABLE: u64 = after(21);
+const GRAPHICS_VIEW: u64 = after(22);
+const COMPUTE_VIEW: u64 = after(23);
+const GRAPHICS_CONSTANT: u64 = after(24);
+const COMPUTE_CONSTANT: u64 = after(25);
+const GRAPHICS_CONSTANTS: u64 = after(26);
+const COMPUTE_CONSTANTS: u64 = after(27);
+
+macro_rules! root_setters {
+    ($($name:ident($($arg:ident: $ty:ty),*) = $op:ident;)*) => {
+        $(extern "system" fn $name(this: This, $($arg: $ty),*) {
+            front(this).put($op, &[$($arg.word()),*]);
+        })*
+    };
+}
+
+root_setters! {
+    graphics_signature(signature: This) = GRAPHICS_SIGNATURE;
+    compute_signature(signature: This) = COMPUTE_SIGNATURE;
+    graphics_table(slot: u32, handle: u64) = GRAPHICS_TABLE;
+    compute_table(slot: u32, handle: u64) = COMPUTE_TABLE;
+    graphics_view(slot: u32, address: u64) = GRAPHICS_VIEW;
+    compute_view(slot: u32, address: u64) = COMPUTE_VIEW;
+    graphics_constant(slot: u32, value: u32, offset: u32) = GRAPHICS_CONSTANT;
+    compute_constant(slot: u32, value: u32, offset: u32) = COMPUTE_CONSTANT;
+}
+
+fn apply_root(state: &mut crate::draw::State, op: u64, w: &[u64]) {
+    let slot = w[0] as u32;
+    match op {
+        GRAPHICS_SIGNATURE | COMPUTE_SIGNATURE => {
+            state.set_root_signature(op == COMPUTE_SIGNATURE, w[0] as This)
+        }
+        GRAPHICS_TABLE | COMPUTE_TABLE => state.set_table(op == COMPUTE_TABLE, slot, w[1]),
+        GRAPHICS_VIEW | COMPUTE_VIEW => state.set_view(op == COMPUTE_VIEW, slot, w[1]),
+        GRAPHICS_CONSTANT | COMPUTE_CONSTANT => {
+            state.set_constants(op == COMPUTE_CONSTANT, slot, &[w[1] as u32], w[2] as u32)
+        }
+        GRAPHICS_CONSTANTS | COMPUTE_CONSTANTS => {
+            // SAFETY: constants() copied this count of u32s into aligned words.
+            let values =
+                unsafe { std::slice::from_raw_parts(w[2..].as_ptr().cast(), w[1] as usize) };
+            state.set_constants(op == COMPUTE_CONSTANTS, slot, values, (w[0] >> 32) as u32);
+        }
+        _ => unreachable!(),
+    }
+}
 
 /// Queues `work` inline in `this`'s thin command stream; returns `Err(work)` if
 /// `this` is not recording onto a thin stream.
@@ -861,6 +899,22 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip {
             continue;
         }
+        if (GRAPHICS_SIGNATURE..=COMPUTE_CONSTANTS).contains(&op) {
+            with_state(list, |_, state| {
+                apply_root(state, op, w);
+                while let Some(&header) = stream.get(i) {
+                    let op = header & 0xffff;
+                    if calls % 64 == 63 || !(GRAPHICS_SIGNATURE..=COMPUTE_CONSTANTS).contains(&op) {
+                        break;
+                    }
+                    let end = i + 1 + (header >> 16) as usize;
+                    apply_root(state, op, &stream[i + 1..end]);
+                    i = end;
+                    calls += 1;
+                }
+            });
+            continue;
+        }
         if run_plain(op, list, w) {
             continue;
         }
@@ -878,20 +932,6 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
             HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => state::compute_constants(
-                list,
-                w[0] as u32,
-                w[1] as u32,
-                at(w, 2, w[1] as usize),
-                (w[0] >> 32) as u32,
-            ),
-            GRAPHICS_CONSTANTS => state::graphics_constants(
-                list,
-                w[0] as u32,
-                w[1] as u32,
-                at(w, 2, w[1] as usize),
-                (w[0] >> 32) as u32,
-            ),
             INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
             VERTEX_BUFFERS => {
                 let views = if w[1] != 0 {
@@ -1160,6 +1200,32 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "microbenchmark, run with XTP_THIN=1 and XTP_TEST_ADAPTER=warp"]
+    fn root_run_translation_cost() {
+        assert!(on());
+        let list = crate::testgpu::TitleList::new();
+        let this = list.this();
+        for slot in 0..8 {
+            graphics_constant(this, slot, 100 + slot, 0);
+        }
+        let stream = std::mem::take(&mut front(this).words);
+        assert_eq!(translate(this, &stream, || false), (8, false));
+        let mut samples = [0; 9];
+        for sample in &mut samples {
+            let start = std::time::Instant::now();
+            for _ in 0..100_000 {
+                std::hint::black_box(translate(this, std::hint::black_box(&stream), || false));
+            }
+            *sample = start.elapsed().as_nanos() / 100_000;
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "eight thin root setters: {} ns/run (median of nine samples)",
+            samples[4]
+        );
+    }
+
+    #[test]
     fn a_target_is_the_one_at_the_call() {
         let mut slot = [
             0x5256_5476u64,
@@ -1183,6 +1249,42 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn root_runs_stop_at_external_work_and_abandon_checks() {
+        let Some(_gpu) = crate::testgpu::device("root_runs") else {
+            return;
+        };
+        let list = crate::testgpu::TitleList::new();
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        for value in 0..60 {
+            f.put(GRAPHICS_CONSTANT, &[2, value, 1]);
+        }
+        f.put_with(
+            COMPUTE_CONSTANTS,
+            &[2, 3],
+            &[bytes_of([3u32, 5, 7].as_ptr(), 3)],
+        );
+        let work: super::super::External = Box::new(|_, state| {
+            let read = crate::draw::tests::root_constant;
+            assert_eq!(read(state, false, 2, 1), 59);
+            assert_eq!(read(state, true, 2, 2), 7);
+            true
+        });
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+        f.put(GRAPHICS_CONSTANT, &[2, 61, 1]);
+        f.put(GRAPHICS_CONSTANT, &[2, 62, 1]);
+        let stream = std::mem::take(&mut f.words);
+        let checked = std::cell::Cell::new(false);
+        assert_eq!(
+            translate(list.this(), &stream, || checked.replace(true)),
+            (64, false)
+        );
+        with_state(list.this(), |_, state| {
+            assert_eq!(crate::draw::tests::root_constant(state, false, 2, 1), 61);
+        });
     }
 
     #[test]
@@ -1212,11 +1314,14 @@ mod tests {
         let mut a = Front::default();
         let rec_a = Arc::new(Recording::new(0));
         a.recording = Some(rec_a.clone());
-        a.put(Plain::TOPOLOGY as u64, &[4]);
-        a.put(Plain::TOPOLOGY as u64, &[7]);
+        let expected: Vec<_> = (0..(CHUNK as u64 * 2)).collect();
+        for &value in &expected {
+            a.put(Plain::TOPOLOGY as u64, &[value]);
+        }
         a.close();
         rec_a.wait();
-        assert_eq!(*held(&LOG), [4, 7]);
+        assert_eq!(*held(&LOG), expected);
+        assert!(!held(&rec_a.inner).scheduled);
 
         // Unsubmitted words cleared cleanly when abandoned before close.
         let mut b = Front::default();
@@ -1224,7 +1329,7 @@ mod tests {
         b.put(Plain::TOPOLOGY as u64, &[9]);
         b.abandon();
         assert!(b.words.is_empty());
-        assert_eq!(*held(&LOG), [4, 7]);
+        assert_eq!(*held(&LOG), expected);
         INTERCEPT.store(false, Release);
     }
 

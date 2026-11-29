@@ -8,7 +8,6 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -173,6 +172,38 @@ enum NewDescriptor {
     Table((u64, u64)),
     RootSrv((usize, u64, usize, u64)),
     RootUav((usize, usize, u64, u64)),
+}
+
+/// Root slots are bytes. Iterate occupied slots in title-slot order, even
+/// when several resources name the same table.
+#[derive(Default)]
+struct TableSlots([u64; 4]);
+
+impl TableSlots {
+    fn insert(&mut self, slot: u8) {
+        self.0[usize::from(slot / 64)] |= 1 << (slot % 64);
+    }
+
+    fn contains(&self, slot: u8) -> bool {
+        self.0[usize::from(slot / 64)] & (1 << (slot % 64)) != 0
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u8> + '_ {
+        self.0
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(|(i, mut bits)| {
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let bit = bits.trailing_zeros() as u8;
+                    bits &= bits - 1;
+                    Some(i as u8 * 64 + bit)
+                })
+            })
+    }
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -1309,12 +1340,12 @@ impl State {
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        let mut count = 0;
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
-            }
-            count = slot + 1;
+        let count = (u32::BITS - p.slots.leading_zeros()) as usize;
+        let mut slots = p.slots;
+        while slots != 0 {
+            let slot = slots.trailing_zeros() as usize;
+            slots &= slots - 1;
+            let v = self.vertex[slot];
             if v.address == 0 || v.size == 0 {
                 continue;
             }
@@ -1329,7 +1360,7 @@ impl State {
                 v.address,
                 u64::from(v.size),
             );
-            *view = D3D12_VERTEX_BUFFER_VIEW {
+            views[slot] = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size,
                 StrideInBytes: v.stride,
@@ -1492,6 +1523,24 @@ impl State {
             pending.push((param, value));
         } else {
             value.set(list, param);
+        }
+    }
+
+    fn host_constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
+        if compute && let Some(pending) = &mut self.pending_compute {
+            pending.push((param, ComputeRoot::Constants(values.to_vec())));
+            return;
+        }
+        let len = values.len() as u32;
+        // SAFETY: the open list copies the values into the bound root parameter.
+        unsafe {
+            if compute {
+                list.list
+                    .SetComputeRoot32BitConstants(param, len, values.as_ptr().cast(), 0);
+            } else {
+                list.list
+                    .SetGraphicsRoot32BitConstants(param, len, values.as_ptr().cast(), 0);
+            }
         }
     }
 
@@ -1677,11 +1726,11 @@ impl State {
                 crate::frameprobe::stage(list, &stage.shader.hash, tables);
             }
             if let Some((param, dwords)) = stage.user_data {
-                let mut values = vec![0u32; dwords as usize];
+                let mut storage = [0u32; D3D12_MAX_ROOT_COST as usize];
+                let values = storage
+                    .get_mut(..dwords as usize)
+                    .ok_or("oversized root constants")?;
                 for u in &t.host.user_data {
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     if u.root == xtp_shader::emit::DISPATCH_THREADS {
                         values[u.index as usize] = *limits
                             .get(u.dword as usize)
@@ -1740,19 +1789,15 @@ impl State {
                         };
                         continue;
                     }
+                    let fresh = (u.root == RootType::Table)
+                        .then(|| made.iter().find(|m| m.0 == u.slot))
+                        .flatten();
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        self.compute_root(list, param, ComputeRoot::Constants(values));
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    }
-                }
+                self.host_constants(list, compute, param, values);
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
@@ -3460,13 +3505,9 @@ impl State {
                 .map_err(|_| "no mesh dispatch on the host list")?;
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {groups:?}"), false));
-            let _timed = crate::timestamps::command(
-                list,
-                crate::timestamps::What::Mesh,
-                crate::pipeline::host_pipeline(self.pipeline as This),
-            );
             let p =
                 crate::pipeline::host_pipeline(self.pipeline as This).ok_or(Unready::NoPipeline)?;
+            let _timed = crate::timestamps::command(list, crate::timestamps::What::Mesh, Some(p));
             // SAFETY: la liste est ouverte et le pipeline mesh est lié.
             crate::indirect::direct(list, groups, p.group_base(), true, |[x, y, z]| unsafe {
                 l6.DispatchMesh(x, y, z)
@@ -3531,6 +3572,9 @@ impl State {
         table_slots: &[(u8, u32)],
         compute: bool,
     ) -> Result<Vec<(u8, u32)>, &'static str> {
+        if used.is_empty() && table_slots.is_empty() {
+            return Ok(Vec::new());
+        }
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         // Per table slot: the furthest dword of the table anything names —
         // a used-resource entry's range start, or a descriptor the program
@@ -3539,35 +3583,33 @@ impl State {
         // places it loads at too, it reads the copy of the title's own
         // slot, not whatever the next allocation puts in the one behind
         // the copied range (a face deformed for a frame).
-        let mut ends: BTreeMap<u8, u32> = BTreeMap::new();
+        let mut ends = [0u32; 256];
+        let mut slots = TableSlots::default();
+        let mut fresh = TableSlots::default();
         for u in used.iter().filter(tables) {
-            ends.entry(u.slot)
-                .and_modify(|d| *d = (*d).max(u.table_offset_dwords))
-                .or_insert(u.table_offset_dwords);
+            slots.insert(u.slot);
+            let end = &mut ends[usize::from(u.slot)];
+            *end = (*end).max(u.table_offset_dwords);
+            if u.kind == ResourceType::Cbv {
+                fresh.insert(u.slot);
+            }
         }
-        for (slot, slots) in table_slots {
-            let dword = slots.saturating_sub(1) * 8;
-            ends.entry(*slot)
-                .and_modify(|d| *d = (*d).max(dword))
-                .or_insert(dword);
+        for &(slot, count) in table_slots {
+            slots.insert(slot);
+            let end = &mut ends[usize::from(slot)];
+            *end = (*end).max(count.saturating_sub(1) * 8);
         }
-        let mut fresh: Vec<u8> = used
-            .iter()
-            .filter(tables)
-            .filter(|u| u.kind == ResourceType::Cbv)
-            .map(|u| u.slot)
-            .collect();
         // Tables reaching past a host heap smaller than the title's (the
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
         // title's slots there have no host slot of their own.
-        for (&slot, &dword) in &ends {
-            if fresh.contains(&slot) {
+        for slot in slots.iter() {
+            if fresh.contains(slot) {
                 continue;
             }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
-            let end = table + u64::from(dword) * 4;
+            let end = table + u64::from(ends[usize::from(slot)]) * 4;
             let Some(heap) = self.heap_of(table) else {
                 continue;
             };
@@ -3575,33 +3617,37 @@ impl State {
                 continue;
             };
             if index >= host.count() {
-                fresh.push(slot);
+                fresh.insert(slot);
             }
         }
-        fresh.sort_unstable();
-        fresh.dedup();
         for u in used.iter().filter(tables) {
-            if !fresh.contains(&u.slot) {
+            if !fresh.contains(u.slot) {
                 self.table_entry(list, u, compute);
             }
         }
         let mut made = Vec::new();
-        for slot in fresh {
+        for slot in fresh.iter() {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
-            let entries: Vec<&UsedResource> = used
-                .iter()
-                .filter(tables)
-                .filter(|u| u.slot == slot)
-                .collect();
+            let entries = used.iter().filter(tables).filter(|u| u.slot == slot);
             let Some(heap) = self.heap_of(table) else {
                 continue;
             };
             let Some(host) = heap.host() else {
                 continue;
             };
-            let n = ends.get(&slot).map_or(1, |&d| d / 8 + 1);
+            let n = ends[usize::from(slot)] / 8 + 1;
+            // Tell the shader when this dynamic slot belongs to a view heap
+            // with a stride table. We already resolved that heap above.
+            let offset = |first| {
+                let flag = if host.stride_table().is_some() {
+                    xtp_shader::emit::REMAPPED_SLOT << 5
+                } else {
+                    0
+                };
+                (first * 32) | flag
+            };
             // The table and what its entries hold (record words).
             let key = {
                 use std::hash::{Hash, Hasher};
@@ -3619,13 +3665,13 @@ impl State {
                 })
             {
                 let first = cached.first;
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                for u in entries.filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u, &view);
                     }
                 }
-                made.push((slot, first * 32));
+                made.push((slot, offset(first)));
                 continue;
             }
             let Some(first) = host.dynamic(n) else {
@@ -3641,6 +3687,7 @@ impl State {
                 );
                 return Err("no dynamic slots for its tables");
             };
+            let entries: Vec<_> = entries.collect();
             let mut constants = Vec::new();
             // Held until the recording goes (after its submission, if the
             // list is reset while it runs).
@@ -3689,22 +3736,7 @@ impl State {
             self.fresh_tables
                 .insert(key, FreshTable { first, constants });
             self.new_descriptors.push(NewDescriptor::Table(key));
-            made.push((slot, first * 32));
-        }
-        // A table made afresh in the dynamic slots of a view heap with a
-        // stride table says so in its user data, for the shader to tell
-        // it from a title table there (`emit::REMAPPED_SLOT`).
-        for (slot, offset) in &mut made {
-            let remapped = match self.roots_ref(compute).get(usize::from(*slot)) {
-                Some(&Root::Table(table)) => self
-                    .heap_of(table)
-                    .and_then(|heap| heap.host())
-                    .is_some_and(|host| host.stride_table().is_some()),
-                _ => false,
-            };
-            if remapped {
-                *offset |= xtp_shader::emit::REMAPPED_SLOT << 5;
-            }
+            made.push((slot, offset(first)));
         }
         Ok(made)
     }
@@ -3869,11 +3901,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            let _timed = crate::timestamps::command(
-                list,
-                crate::timestamps::What::Draw,
-                crate::pipeline::host_pipeline(self.pipeline as This),
-            );
+            let _timed = self.time_draw(list, crate::timestamps::What::Draw);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -4001,11 +4029,7 @@ impl State {
             Ok(()) => {
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
-                let _timed = crate::timestamps::command(
-                    list,
-                    crate::timestamps::What::Indexed,
-                    crate::pipeline::host_pipeline(self.pipeline as This),
-                );
+                let _timed = self.time_draw(list, crate::timestamps::What::Indexed);
                 // SAFETY: an open list with everything set.
                 unsafe {
                     list.list
@@ -4277,11 +4301,8 @@ impl State {
         if kind == DISPATCH {
             self.dump_at_submission(list, Some(arguments));
         }
-        let _timed = crate::timestamps::command(
-            list,
-            crate::timestamps::What::Indirect(kind),
-            crate::pipeline::host_pipeline(self.pipeline as This),
-        );
+        let _timed =
+            crate::timestamps::command(list, crate::timestamps::What::Indirect(kind), Some(p));
         let command = out.offset
             + if output == Output::Expanded && p.group_base().is_none() {
                 16
@@ -4430,11 +4451,7 @@ impl State {
                 };
                 self.op_text(text, false)
             });
-            let _timed = crate::timestamps::command(
-                list,
-                crate::timestamps::What::Rectangles,
-                crate::pipeline::host_pipeline(self.pipeline as This),
-            );
+            let _timed = self.time_draw(list, crate::timestamps::What::Rectangles);
             // SAFETY: an open list with everything set; the arguments and their
             // count are the list's own, in the indirect argument state (records
             // past the title's count do not run); the signature is cached.
@@ -4451,6 +4468,20 @@ impl State {
             first += prepared.max;
         }
         Ok(())
+    }
+
+    fn time_draw<'a>(
+        &self,
+        list: &'a HostList,
+        what: crate::timestamps::What,
+    ) -> Option<crate::timestamps::Command<'a>> {
+        crate::timestamps::on().then(|| {
+            crate::timestamps::command(
+                list,
+                what,
+                crate::pipeline::host_pipeline(self.pipeline as This),
+            )
+        })
     }
 
     /// Records the passes that expand an indirect rectangle draw into the
@@ -4728,6 +4759,40 @@ pub(crate) mod tests {
 
     /// Words a [`Reader`] dispatch reads.
     const WORDS: usize = 128;
+
+    #[test]
+    fn table_slots_are_unique_and_ordered_across_words() {
+        let mut slots = TableSlots::default();
+        for slot in [255, 64, 193, 0, 127, 64, 192, 63, 128] {
+            slots.insert(slot);
+        }
+        let expected = [0, 63, 64, 127, 128, 192, 193, 255];
+        assert!(slots.iter().eq(expected));
+        for slot in 0..=255 {
+            assert_eq!(slots.contains(slot), expected.contains(&slot));
+        }
+    }
+
+    pub(crate) fn root_constant(state: &State, compute: bool, slot: u8, offset: u32) -> u32 {
+        state.user_value(compute, slot, RootType::Constants, offset)
+    }
+
+    #[test]
+    fn deferred_compute_constants_keep_each_stages_values() {
+        let Some(_gpu) = crate::testgpu::device("deferred_compute_constants") else {
+            return;
+        };
+        let list = TitleList::new();
+        let mut state = State::default();
+        state.pending_compute = Some(Vec::new());
+        let mut values = [3, 5, 7];
+        state.host_constants(list.host(), true, 2, &values);
+        values[0] = 11;
+        state.host_constants(list.host(), true, 4, &values[..1]);
+        assert!(matches!(state.pending_compute.as_deref(),
+            Some([(2, ComputeRoot::Constants(a)), (4, ComputeRoot::Constants(b))])
+                if a == &[3, 5, 7] && b == &[11]));
+    }
 
     /// How a [`Reader`] dispatch gets its view.
     enum Bind {
