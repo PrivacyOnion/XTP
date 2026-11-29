@@ -1509,6 +1509,23 @@ static SPARE_SCRATCH: Mutex<Vec<(ID3D12Resource, usize, u64)>> = Mutex::new(Vec:
 /// Spares kept of each kind at most.
 const SPARES: usize = 256;
 
+/// The bytes of spare scratch chunks kept at most, once per process
+/// (`XTP_SPARE_SCRATCH_MIB`, 64 by default; `0` keeps none). The world's
+/// lists recycle a few chunks a frame; a spare for every list ever reset
+/// held a GiB of mapped upload the next submission could not use
+/// (`SPARES` chunks of 4 MiB). A chunk past the budget drops, which its
+/// lease gives back to the upload pool, whose reserve thread frees the
+/// heaps left empty.
+fn spare_scratch_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("XTP_SPARE_SCRATCH_MIB")
+            .ok()
+            .and_then(|asked| asked.parse::<u64>().ok())
+            .map_or(64 << 20, |mib| mib.min(4096) << 20)
+    })
+}
+
 /// Recordings of lists ended (by a reset) since the last memory line, by the
 /// scratch memory they used: up to 256 KiB, 1 MiB, 4 MiB, past 4 MiB; then
 /// the chunks those lists held and the bytes they used.
@@ -1572,8 +1589,16 @@ impl Retired {
             }
         }
         let mut spare = pool(&SPARE_SCRATCH);
-        let room = SPARES.saturating_sub(spare.len());
-        spare.extend(self.scratch.chunks.into_iter().take(room));
+        let mut room = spare_scratch_bytes()
+            .saturating_sub(spare.iter().map(|(_, len, _)| *len as u64).sum::<u64>());
+        for (buffer, data, gpu) in self.scratch.chunks {
+            // SAFETY: a plain query.
+            let len = unsafe { buffer.GetDesc() }.Width;
+            if spare.len() < SPARES && len <= room {
+                room -= len;
+                spare.push((buffer, data, gpu));
+            }
+        }
         drop((self.deferred, self.states, self.budget));
     }
 }
