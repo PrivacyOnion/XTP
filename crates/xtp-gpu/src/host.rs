@@ -663,6 +663,17 @@ mod tests {
         assert_eq!(chunk_for(Some("18446744073709551615"), true), SCRATCH_CHUNK);
     }
 
+    /// Held scratch is counted by the scratch's actual chunk size, not the
+    /// 4 MiB of a high-memory host: with 256 KiB chunks, three full chunks
+    /// and 100 bytes are 768 KiB held, not 12 MiB.
+    #[test]
+    fn scratch_use_counts_chunks_at_their_actual_size() {
+        assert_eq!(scratch_held(0, 0, 0, 256 << 10), 0);
+        assert_eq!(scratch_held(1, 0, 100, 256 << 10), 100);
+        assert_eq!(scratch_held(4, 3, 100, 256 << 10), 3 * (256 << 10) + 100);
+        assert_ne!(scratch_held(4, 3, 100, 256 << 10), 3 * SCRATCH_CHUNK + 100);
+    }
+
     #[test]
     fn submission_callbacks_run_after_the_heap_sync_join() {
         let Some(gpu) = crate::testgpu::device(
@@ -1650,13 +1661,22 @@ static SCRATCH_USE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// in a buffer of its own: how many, and their bytes.
 static SCRATCH_OWN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Counts the scratch memory of a recording that ends ([`SCRATCH_USE`]).
-fn note_scratch_use(s: &Scratch) {
-    let used = if s.chunks.is_empty() {
+/// The scratch bytes a recording that ended held: the chunks before the
+/// current one are full, `used` is what the current one holds. The chunk
+/// size is the scratch's own ([`scratch_chunk`]), not a fixed 4 MiB: with
+/// 256 KiB chunks, counting full chunks at 4 MiB overstates held memory
+/// sixteen-fold.
+fn scratch_held(chunks: usize, current: usize, used: u64, chunk: u64) -> u64 {
+    if chunks == 0 {
         0
     } else {
-        s.current as u64 * SCRATCH_CHUNK + s.used
-    };
+        current as u64 * chunk + used
+    }
+}
+
+/// Counts the scratch memory of a recording that ends ([`SCRATCH_USE`]).
+fn note_scratch_use(s: &Scratch) {
+    let used = scratch_held(s.chunks.len(), s.current, s.used, scratch_chunk());
     let class = match used {
         0..=0x4_0000 => 0,
         0x4_0001..=0x10_0000 => 1,
