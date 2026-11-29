@@ -20,10 +20,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
     MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
-    VirtualQueryEx,
+    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -1201,7 +1201,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         return 0;
     }
     // SAFETY: the title passes `n` page numbers.
-    let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
+    let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
     let freed: Vec<Slice> = {
         let mut table = page_table_mut();
         numbers
@@ -1211,9 +1211,51 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     };
     let bytes = (freed.len() * PAGE) as u64;
     ledger::note(|l| l.freed(ledger::Kind::PhysicalPages, bytes));
+    // Let Windows reclaim the freed pages' RAM at once, without pagefile
+    // write-back I/O (ported from vix0e0e/VIctory-LITE, GPL-3.0, which does
+    // this in `XMemFreePhysicalPages` too): `MEM_RESET` through our view of
+    // the page marks its contents as no longer wanted, and the next commit
+    // or write fills it again. Only pages the title shows through no view
+    // any more, under no heap of the GPU side, and committed: a page still
+    // shown keeps its bytes (see below), and a heap's or an uncommitted
+    // page's RAM the reset does not serve. Not under Wine, whose sections
+    // and resets differ (see `Section::new`).
+    if !freed.is_empty() && !on_wine() {
+        // Out of the aliases' lock, which nothing else holds here (taken
+        // last, after `VIEWS` and the GPU side's guards).
+        let heaped: Vec<bool> = freed
+            .iter()
+            .map(|slice| uma::lookup(slice.section.at(slice.index) as usize, PAGE).is_some())
+            .collect();
+        let aliases = aliases();
+        for (slice, heaped) in freed.iter().zip(heaped) {
+            let key = (Arc::as_ptr(&slice.section) as usize, slice.index);
+            if resettable(slice, aliases.by_page.contains_key(&key), heaped) {
+                // SAFETY: our own view of the section's page, mapped for the
+                // section's whole life (`Section::base`); `MEM_RESET` only
+                // marks its contents as discarded.
+                unsafe {
+                    VirtualAlloc(
+                        slice.section.at(slice.index).cast(),
+                        PAGE,
+                        MEM_RESET,
+                        PAGE_READWRITE,
+                    );
+                }
+            }
+        }
+    }
     // Out of the lock: the last page of an allocation unmaps our view.
     drop(freed);
     1
+}
+
+/// Whether a freed page's RAM may be marked as no longer wanted
+/// (`MEM_RESET` in [`XMemFreePhysicalPages`]): the title shows it through
+/// no view any more (`shown`), no heap of the GPU side sits over it
+/// (`heaped`), and it is committed.
+fn resettable(slice: &Slice, shown: bool, heaped: bool) -> bool {
+    !shown && !heaped && slice.section.is_committed(slice.index)
 }
 
 /// `pages` as runs of consecutive slices of one section (each run's first
@@ -2570,6 +2612,58 @@ mod tests {
         assert_eq!(query(a).host.State, MEM_COMMIT);
         assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// Only a freed page the title shows through no view any more, under no
+    /// heap of the GPU side, and committed, has its RAM marked as no longer
+    /// wanted (`resettable`, for `MEM_RESET`; ported from
+    /// vix0e0e/VIctory-LITE, GPL-3.0).
+    #[test]
+    fn only_hidden_committed_unheaped_pages_are_reset() {
+        let pages = allocate(2);
+        let hidden = slice(pages[0]);
+        let shown = slice(pages[1]);
+        assert!(hidden.section.commit(hidden.index, 1));
+        assert!(resettable(&hidden, false, false));
+        assert!(!resettable(&shown, true, false));
+        assert!(!resettable(&hidden, false, true));
+        assert!(!resettable(&shown, true, true));
+        // An uncommitted page's RAM the reset does not serve.
+        assert!(!resettable(&shown, false, false));
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// Freed pages the title still shows somewhere keep their bytes, while
+    /// the hidden ones' RAM is marked as no longer wanted (`MEM_RESET`),
+    /// and both may be given out again.
+    #[test]
+    fn freed_pages_keep_their_bytes_while_shown_and_the_hidden_one_gives_its_up() {
+        let pages = allocate(3);
+        // Commit all three by writing through our view of their allocation.
+        for &page in &pages {
+            let s = slice(page);
+            assert!(s.section.commit(s.index, 1));
+        }
+        let (first, second) = (slice(pages[0]), slice(pages[2]));
+        // SAFETY: committed pages of our view.
+        unsafe {
+            first.section.at(first.index).write_bytes(7, PAGE);
+            second.section.at(second.index).write_bytes(9, PAGE);
+        }
+        // The title shows the first two pages; the third is shown nowhere.
+        let view = reserve(2);
+        assert_eq!(XMemMapPhysicalPages(view, 2, pages.as_ptr()), view);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        // The shown page's bytes survive through the title's view.
+        // SAFETY: still mapped.
+        assert_eq!(unsafe { view.cast::<u8>().read() }, 7);
+        assert_eq!(XMemMapPhysicalPages(view, 1, std::ptr::null()), view);
+        assert_eq!(
+            XMemMapPhysicalPages(view.wrapping_byte_add(PAGE), 1, std::ptr::null()),
+            view.wrapping_byte_add(PAGE)
+        );
+        // SAFETY: our own reservation.
+        assert_eq!(title_virtual_free(view, 0, MEM_RELEASE), 1);
     }
 
     /// `n` pages of one new allocation.
