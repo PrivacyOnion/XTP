@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 use xtp_shader::emit::{RawWindow, StrideEntry};
 
+use super::buffer_cache::{self, Null, Shape};
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 use crate::shadow::Shadow;
@@ -673,8 +674,8 @@ impl Strides {
                 self.unname(a, index);
                 return Noted::Refused;
             };
-            raw_view(
-                buffer,
+            cached_raw_view(
+                &v.copy,
                 window,
                 v.unordered,
                 self.cpu(self.alias_base + pool),
@@ -4478,6 +4479,38 @@ fn raw_view(
     }
 }
 
+fn cached_raw_view(
+    copy: &Arc<Shadow>,
+    w: RawWindow,
+    unordered: bool,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let Some(host) = host() else { return };
+    let format = DXGI_FORMAT_R32_TYPELESS.0;
+    let shape = if unordered {
+        Shape::Unordered {
+            first: w.first,
+            count: w.dwords,
+            stride: 0,
+            flags: D3D12_BUFFER_UAV_FLAG_RAW.0,
+            format,
+            counter: 0,
+        }
+    } else {
+        Shape::Shader {
+            first: w.first,
+            count: w.dwords,
+            stride: 0,
+            flags: D3D12_BUFFER_SRV_FLAG_RAW.0,
+            format,
+            mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        }
+    };
+    buffer_cache::write(&host.device, copy, shape, at, |slot| {
+        raw_view(&copy.buffer, w, unordered, slot)
+    });
+}
+
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
 
@@ -4578,8 +4611,8 @@ fn off_element_view(
         off_element(unordered, start, element);
         return None;
     };
-    raw_view(
-        &copy.buffer,
+    cached_raw_view(
+        copy,
         RawWindow {
             first,
             dwords,
@@ -4786,11 +4819,33 @@ fn buffer_srv(
         }
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+    let create = |slot| {
+        // SAFETY: a live buffer and a slot of our heap.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(&shadow.buffer, Some(&desc), slot)
+        };
     };
+    if desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
+        // SAFETY: the dimension selects the buffer member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        buffer_cache::write(
+            &host.device,
+            &shadow,
+            Shape::Shader {
+                first: b.FirstElement,
+                count: b.NumElements,
+                stride: b.StructureByteStride,
+                flags: b.Flags.0,
+                format: desc.Format.0,
+                mapping: desc.Shader4ComponentMapping,
+            },
+            at,
+            create,
+        );
+    } else {
+        create(at);
+    }
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -4910,15 +4965,37 @@ fn buffer_uav(
         }
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device.CreateUnorderedAccessView(
-            &shadow.buffer,
-            None::<&ID3D12Resource>,
-            Some(&desc),
-            at,
-        )
+    let create = |slot| {
+        // SAFETY: a live buffer and a slot of our heap.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                &shadow.buffer,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                slot,
+            )
+        };
     };
+    if desc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
+        // SAFETY: the dimension selects the buffer member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        buffer_cache::write(
+            &host.device,
+            &shadow,
+            Shape::Unordered {
+                first: b.FirstElement,
+                count: b.NumElements,
+                stride: b.StructureByteStride,
+                flags: b.Flags.0,
+                format: desc.Format.0,
+                counter: b.CounterOffsetInBytes,
+            },
+            at,
+            create,
+        );
+    } else {
+        create(at);
+    }
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -5110,8 +5187,16 @@ fn make_with(
                 BufferLocation: gpu,
                 SizeInBytes: constant_bytes(size),
             };
-            // SAFETY: a slot of our heap; the range lies in the host copy.
-            unsafe { device.CreateConstantBufferView(Some(&desc), at) };
+            buffer_cache::write(
+                device,
+                &shadow,
+                Shape::Constant(gpu, desc.SizeInBytes),
+                at,
+                |slot| {
+                    // SAFETY: a slot of our heap and a range in the host copy.
+                    unsafe { device.CreateConstantBufferView(Some(&desc), slot) };
+                },
+            );
             Some(Some(shadow.buffer.clone()))
         }
         View::Shader(resource, desc) => {
@@ -5315,15 +5400,23 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     } else {
         null_uav_desc(dimension)
     };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device.CreateUnorderedAccessView(
-            None::<&ID3D12Resource>,
-            None::<&ID3D12Resource>,
-            Some(&desc),
-            at,
-        )
+    let create = |slot| {
+        // SAFETY: a CPU descriptor slot and a fully specified null resource view.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                slot,
+            )
+        };
     };
+    if buffer {
+        static NULL: Null = Null::new();
+        NULL.write(&host.device, at, create);
+    } else {
+        create(at);
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -5382,11 +5475,14 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             },
         },
     };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    static NULL: Null = Null::new();
+    NULL.write(&host.device, at, |slot| {
+        // SAFETY: a CPU descriptor slot and a fully specified null buffer view.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), slot)
+        };
+    });
 }
 
 /// A raw unordered access buffer view that reads zeros and drops writes.
