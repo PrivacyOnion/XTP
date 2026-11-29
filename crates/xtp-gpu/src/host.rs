@@ -649,6 +649,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spare_scratch_mib_reads_its_setting() {
+        assert_eq!(spare_scratch_mib(None), 64);
+        assert_eq!(spare_scratch_mib(Some("")), 64);
+        assert_eq!(spare_scratch_mib(Some("  ")), 64);
+        assert_eq!(spare_scratch_mib(Some("not a number")), 64);
+        assert_eq!(spare_scratch_mib(Some("0")), 0);
+        assert_eq!(spare_scratch_mib(Some(" 8 ")), 8);
+        assert_eq!(spare_scratch_mib(Some("64")), 64);
+        assert_eq!(spare_scratch_mib(Some("4096")), 4096);
+        assert_eq!(spare_scratch_mib(Some("8192")), 4096);
+        assert_eq!(spare_scratch_mib(Some("-1")), 64);
+    }
+
+    #[test]
     fn submission_callbacks_run_after_the_heap_sync_join() {
         let Some(gpu) = crate::testgpu::device(
             "host::tests::submission_callbacks_run_after_the_heap_sync_join",
@@ -1509,6 +1523,14 @@ static SPARE_SCRATCH: Mutex<Vec<(ID3D12Resource, usize, u64)>> = Mutex::new(Vec:
 /// Spares kept of each kind at most.
 const SPARES: usize = 256;
 
+/// MiB of spare scratch chunks kept at most, from the setting's text: 64
+/// when unset or not a number, else the asked count up to 4096 (`0` keeps
+/// none).
+fn spare_scratch_mib(text: Option<&str>) -> u64 {
+    text.and_then(|t| t.trim().parse::<u64>().ok())
+        .map_or(64, |mib| mib.min(4096))
+}
+
 /// The bytes of spare scratch chunks kept at most, once per process
 /// (`XTP_SPARE_SCRATCH_MIB`, 64 by default; `0` keeps none). The world's
 /// lists recycle a few chunks a frame; a spare for every list ever reset
@@ -1519,10 +1541,7 @@ const SPARES: usize = 256;
 fn spare_scratch_bytes() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("XTP_SPARE_SCRATCH_MIB")
-            .ok()
-            .and_then(|asked| asked.parse::<u64>().ok())
-            .map_or(64 << 20, |mib| mib.min(4096) << 20)
+        spare_scratch_mib(std::env::var("XTP_SPARE_SCRATCH_MIB").ok().as_deref()) << 20
     })
 }
 
