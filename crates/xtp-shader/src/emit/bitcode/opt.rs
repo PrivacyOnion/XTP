@@ -14,7 +14,12 @@
 //! - [`FOLD`]: integer arithmetic on constants is done here, and identities
 //!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
 //!   and back, a join of one value) give their operand. Float arithmetic is
-//!   left alone: `x + 0.0` and `x * 1.0` are not `x` for every `x`.
+//!   left alone unless [`FAST`] is also on: `x + 0.0` and `x * 1.0` are not
+//!   `x` for every `x`.
+//! - [`FAST`]: opt-in fast-math pass (not in [`ALL`]); folds finite
+//!   non-subnormal float constant arithmetic and algebraic float identities
+//!   (`x + 0.0`, `0.0 + x`, `x - 0.0`, `x * 1.0`, `1.0 * x`, `x * 0.0`,
+//!   `0.0 * x`, `x / 1.0`).
 //! - [`REUSE`]: an instruction without an effect whose operands are those
 //!   of an earlier one that every path to it has run gives that one's
 //!   result (a descriptor handle made again in each block, an index clamped
@@ -83,15 +88,18 @@ pub const REUSE: u32 = 4;
 pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
-/// Every pass.
+/// Opt-in fast-math float folding and algebraic identities (not in [`ALL`]).
+pub const FAST: u32 = 32;
+/// Every exact pass.
 pub const ALL: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 
 /// The passes `XTP_DXIL_OPT` turns on, read once: none unless it says so.
 ///
 /// - unset, empty or `0`: none, the module as the lowering made it;
-/// - `1` or `all`: every pass ([`ALL`]);
-/// - pass names joined by commas (`dead,fold,reuse,facts,loads`): those
-///   alone, to tell which pass a fault comes from;
+/// - `1` or `all`: every exact pass ([`ALL`]);
+/// - pass names joined by commas (`dead,fold,reuse,facts,loads,fast`, or
+///   `all,fast`): those alone, to tell which pass a fault comes from (or to
+///   opt in to [`FAST`]);
 /// - anything else: none.
 ///
 /// Part of the translation: the shader cache keys on it (`xtp-gpu`'s does).
@@ -109,11 +117,13 @@ fn parse_dxil_opt(value: Option<&str>) -> u32 {
             .split(',')
             .try_fold(0, |passes, name| {
                 let pass = match name.trim() {
+                    "all" => ALL,
                     "dead" => DEAD,
                     "fold" => FOLD,
                     "reuse" => REUSE,
                     "facts" => FACTS,
                     "loads" => LOADS,
+                    "fast" => FAST,
                     _ => return None,
                 };
                 Some(passes | pass)
@@ -350,9 +360,9 @@ impl Module {
         }
     }
 
-    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    /// Runs the clean-up passes named in `passes` ([`ALL`]: every exact one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FAST) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -548,15 +558,66 @@ impl Module {
         matches!(v, V::Const(c) if self.consts[c as usize].1 == Const::Undef)
     }
 
+    /// A float constant's value.
+    fn float_k(&self, v: V) -> Option<f32> {
+        let V::Const(i) = v else { return None };
+        let (ty, Const::Float(bits)) = &self.consts[i as usize] else {
+            return None;
+        };
+        (self.types[ty.0 as usize] == TypeDef::Float).then(|| f32::from_bits(*bits))
+    }
+
+    /// [`FAST`]: finite non-subnormal float constant folding and algebraic
+    /// identities.
+    fn simplify_float_bin(&mut self, op: Bin, a: V, b: V) -> Option<V> {
+        let (fa, fb) = (self.float_k(a), self.float_k(b));
+        if let (Some(x), Some(y)) = (fa, fb) {
+            if !x.is_finite() || x.is_subnormal() || !y.is_finite() || y.is_subnormal() {
+                return None;
+            }
+            let r = match op {
+                Bin::Add => x + y,
+                Bin::Sub => x - y,
+                Bin::Mul => x * y,
+                Bin::SDiv if y != 0.0 => x / y,
+                _ => return None,
+            };
+            if !r.is_finite() || r.is_subnormal() {
+                return None;
+            }
+            let bits = if r == 0.0 { 0 } else { r.to_bits() };
+            return Some(self.f32(bits));
+        }
+        let is_zero = |k: Option<f32>| k.is_some_and(|v| v == 0.0);
+        let is_one = |k: Option<f32>| k.is_some_and(|v| v == 1.0);
+        match (op, is_zero(fa), is_zero(fb), is_one(fa), is_one(fb)) {
+            (Bin::Add | Bin::Sub, _, true, _, _) => Some(a),
+            (Bin::Add, true, _, _, _) => Some(b),
+            (Bin::Mul | Bin::SDiv, _, _, _, true) => Some(a),
+            (Bin::Mul, _, _, true, _) => Some(b),
+            (Bin::Mul, _, true, _, _) | (Bin::Mul, true, _, _, _) => Some(self.f32(0)),
+            _ => None,
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, passes: u32, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
-                // every `x` (a negative zero, a signalling NaN).
+                // every `x` (a negative zero, a signalling NaN), unless `FAST`
+                // opts in.
+                if self.types[ty.0 as usize] == TypeDef::Float {
+                    return (passes & FAST != 0)
+                        .then(|| self.simplify_float_bin(op, a, b))
+                        .flatten();
+                }
+                if passes & FOLD == 0 {
+                    return None;
+                }
                 let bits = self.int_bits(ty)?;
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
                 let all = mask(bits);
@@ -599,6 +660,7 @@ impl Module {
                     _ => None,
                 }
             }
+            _ if passes & FOLD == 0 => None,
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
@@ -964,8 +1026,8 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                if passes & (FOLD | FAST) != 0
+                    && let Some(v) = self.simplify(i, passes, &mut changed)
                     && !self.is_undef(v)
                 {
                     repl[i as usize] = Some(v);
@@ -2322,11 +2384,16 @@ mod tests {
 
     #[test]
     fn the_switch_turns_on_every_pass_or_those_it_names() {
+        assert_eq!(ALL & FAST, 0);
+        assert_eq!(FAST, 32);
         assert_eq!(parse_dxil_opt(None), 0);
         assert_eq!(parse_dxil_opt(Some("")), 0);
         assert_eq!(parse_dxil_opt(Some("0")), 0);
         assert_eq!(parse_dxil_opt(Some(" 1 ")), ALL);
         assert_eq!(parse_dxil_opt(Some("all")), ALL);
+        assert_eq!(parse_dxil_opt(Some("fast")), FAST);
+        assert_eq!(parse_dxil_opt(Some("all,fast")), ALL | FAST);
+        assert_eq!(parse_dxil_opt(Some("fast, fold")), FAST | FOLD);
         assert_eq!(parse_dxil_opt(Some("dead, loads")), DEAD | LOADS);
         assert_eq!(
             parse_dxil_opt(Some("fold,reuse,facts")),
@@ -2335,6 +2402,7 @@ mod tests {
         // A name it does not know, or the fork's bit numbers: nothing.
         assert_eq!(parse_dxil_opt(Some("dead,lods")), 0);
         assert_eq!(parse_dxil_opt(Some("31")), 0);
+        assert_eq!(parse_dxil_opt(Some("32")), 0);
     }
 
     #[test]
@@ -2620,5 +2688,131 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("\twritten.total=3\t"), "{line}");
+    }
+
+    #[test]
+    fn fast_folds_finite_non_subnormal_float_constants() {
+        let Kit {
+            mut m, b, writes, ..
+        } = kit();
+        let zero = m.f32(0);
+        let neg_zero = m.f32(0x8000_0000);
+        let neg_one = m.f32((-1.0f32).to_bits());
+        let two = m.f32(2.0f32.to_bits());
+        let three = m.f32(3.0f32.to_bits());
+        let five = m.f32(5.0f32.to_bits());
+        let six = m.f32(6.0f32.to_bits());
+        let half = m.f32(0.5f32.to_bits());
+        let tiny = m.f32(1);
+        let min_norm = m.f32(f32::MIN_POSITIVE.to_bits());
+        let max_norm = m.f32(f32::MAX.to_bits());
+        let inf = m.f32(f32::INFINITY.to_bits());
+        let nan = m.f32(f32::NAN.to_bits());
+
+        // Finite non-subnormal constant operations that fold under FAST.
+        let add = m.bin(b, Bin::Add, two, three);
+        let sub = m.bin(b, Bin::Sub, five, two);
+        let mul = m.bin(b, Bin::Mul, two, three);
+        let div = m.bin(b, Bin::SDiv, six, two);
+        let nz_add = m.bin(b, Bin::Add, neg_zero, neg_zero);
+        let nz_mul = m.bin(b, Bin::Mul, neg_one, zero);
+        m.call(b, writes, vec![add, sub]);
+        m.call(b, writes, vec![mul, div]);
+        m.call(b, writes, vec![nz_add, nz_mul]);
+
+        // Operations left alone even under FAST: non-finite/subnormal inputs or outputs, / 0.
+        let inf_add = m.bin(b, Bin::Add, inf, two);
+        let nan_mul = m.bin(b, Bin::Mul, nan, two);
+        let sub_add = m.bin(b, Bin::Add, tiny, two);
+        let div_zero = m.bin(b, Bin::SDiv, two, zero);
+        let ovf_mul = m.bin(b, Bin::Mul, max_norm, two);
+        let unf_mul = m.bin(b, Bin::Mul, min_norm, half);
+        m.call(b, writes, vec![inf_add, nan_mul]);
+        m.call(b, writes, vec![sub_add, div_zero]);
+        m.call(b, writes, vec![ovf_mul, unf_mul]);
+        m.terminate(b, Term::Ret);
+
+        // Exact ALL without FAST leaves all float arithmetic intact.
+        let exact = m.cleaned(ALL).expect("nothing declared changes");
+        assert_eq!(body(&exact, b), 18);
+
+        // FAST folds the 6 finite non-subnormal ops and keeps the 6 guarded ones.
+        let fast = m.cleaned(ALL | FAST).expect("nothing declared changes");
+        assert_eq!(body(&fast, b), 12);
+        assert_eq!(
+            stores(&fast, b),
+            [
+                vec![five, three],
+                vec![six, three],
+                vec![zero, zero],
+                vec![inf_add, nan_mul],
+                vec![sub_add, div_zero],
+                vec![ovf_mul, unf_mul],
+            ]
+        );
+        fast.encode();
+
+        // Standalone FAST (without FOLD or DEAD) also folds float constants.
+        let only_fast = m.cleaned(FAST).expect("nothing declared changes");
+        assert_eq!(
+            stores(&only_fast, b)[..3],
+            [vec![five, three], vec![six, three], vec![zero, zero]]
+        );
+    }
+
+    #[test]
+    fn fast_simplifies_float_algebraic_identities() {
+        let Kit {
+            mut m, b, writes, ..
+        } = kit();
+        let f32t = m.float();
+        let fty = m.func_ty(f32t, vec![f32t, f32t]);
+        let input = m.function("dx.op.loadInput.f32", fty, Some(Attr::ReadNone), false);
+        let zero = m.f32(0);
+        let neg_zero = m.f32(0x8000_0000);
+        let one = m.f32(1.0f32.to_bits());
+        let x = m.call(b, input, vec![zero, zero]);
+
+        let add_r = m.bin(b, Bin::Add, x, zero);
+        let add_l = m.bin(b, Bin::Add, zero, x);
+        let sub_r = m.bin(b, Bin::Sub, x, zero);
+        let mul_1r = m.bin(b, Bin::Mul, x, one);
+        let mul_1l = m.bin(b, Bin::Mul, one, x);
+        let mul_0r = m.bin(b, Bin::Mul, x, neg_zero);
+        let mul_0l = m.bin(b, Bin::Mul, zero, x);
+        let div_1r = m.bin(b, Bin::SDiv, x, one);
+        m.call(b, writes, vec![add_r, add_l]);
+        m.call(b, writes, vec![sub_r, mul_1r]);
+        m.call(b, writes, vec![mul_1l, mul_0r]);
+        m.call(b, writes, vec![mul_0l, div_1r]);
+
+        // Non-identities must stay untouched.
+        let neg = m.bin(b, Bin::Sub, neg_zero, x);
+        let sub_l = m.bin(b, Bin::Sub, zero, x);
+        let recip = m.bin(b, Bin::SDiv, one, x);
+        let div_0 = m.bin(b, Bin::SDiv, x, zero);
+        m.call(b, writes, vec![neg, sub_l]);
+        m.call(b, writes, vec![recip, div_0]);
+        m.terminate(b, Term::Ret);
+
+        // Exact ALL without FAST leaves all float arithmetic intact.
+        let exact = m.cleaned(ALL).expect("nothing declared changes");
+        assert_eq!(body(&exact, b), 19);
+
+        let fast = m.cleaned(ALL | FAST).expect("nothing declared changes");
+        // input + 4 non-identities + 6 stores = 11 instructions.
+        assert_eq!(body(&fast, b), 11);
+        assert_eq!(
+            stores(&fast, b),
+            [
+                vec![x, x],
+                vec![x, x],
+                vec![x, zero],
+                vec![zero, x],
+                vec![neg, sub_l],
+                vec![recip, div_0],
+            ]
+        );
+        fast.encode();
     }
 }
