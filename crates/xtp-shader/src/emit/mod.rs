@@ -167,10 +167,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::opt::dxil_opt;
 pub(crate) use lower::geometry::GsShape;
 /// The root SRV register of an inline ray query's acceleration structure.
-pub use lower::rayquery::TLAS_REGISTER;
-/// Where a spliced program's dispatch finds the title's descriptor of its
-/// structure.
-pub use lower::rayquery::{TlasDescriptor, container_tlas_descriptor, tlas_descriptor};
+pub use lower::rayquery::{TLAS_REGISTER, is_tlas_register};
+/// Where a spliced program's dispatch finds the title's descriptors of its
+/// structures.
+pub use lower::rayquery::{
+    TlasDescriptor, container_tlas_descriptor, container_tlas_descriptors, tlas_descriptor,
+    tlas_descriptors,
+};
 pub use sampler::StaticSampler;
 pub use shader::LOOP_COUNTER_SPACE;
 pub use shader::{

@@ -14,7 +14,7 @@ mod p32ed072b;
 
 /// The walks to splice, by the fingerprint of their program's code
 /// ([`super::fingerprint`]).
-pub(super) const SITES: &[(u64, Site)] = &[
+pub(super) const SITES: &[(u64, &[Site])] = &[
     // `32ed072b9f845048`: the local lights' tiled traced shadows.
-    p32ed072b::SITE,
+    p32ed072b::SITES,
 ];

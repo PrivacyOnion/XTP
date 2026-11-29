@@ -61,9 +61,16 @@ pub(super) trait Env {
     /// boxes sorted, triangles' i and j) for `ray` in the structure whose
     /// nodes start at `base`.
     fn intersect(&mut self, lane: usize, base: u64, ray: &BvhRay) -> Result<[u32; 4], Why>;
-    /// What the host's query answers for lane `lane`: whether it committed
-    /// a triangle hit, and the committed t (the ray's t-max on a miss).
-    fn query(&mut self, lane: usize, ray: &QueryRay) -> Result<(bool, f32), Why>;
+    /// What the host's query answers for lane `lane` at walk `site_offset`
+    /// querying TLAS `tlas`: whether it committed a triangle hit, and the
+    /// committed t (the ray's t-max on a miss).
+    fn query(
+        &mut self,
+        lane: usize,
+        site_offset: usize,
+        tlas: u8,
+        ray: &QueryRay,
+    ) -> Result<(bool, f32), Why>;
 }
 
 /// A wave's registers and LDS.
@@ -121,6 +128,7 @@ enum Op {
     /// `s_*_saveexec_b32`: (source, EXEC) to the new EXEC.
     SaveExec(fn(u32, u32) -> u32),
     ScalarLoad,
+    ScalarBufferLoad,
     Buffer {
         store: bool,
         format: bool,
@@ -129,7 +137,9 @@ enum Op {
         store: bool,
     },
     Lds(Lds),
-    Bvh,
+    Bvh {
+        bits64: bool,
+    },
     Query,
     Int1(Int1),
     Int2(Int2),
@@ -272,6 +282,11 @@ fn op(inst: &Inst) -> Result<Op, Why> {
         Fields::Smem { .. } => match name {
             "s_load_dword" | "s_load_dwordx2" | "s_load_dwordx4" | "s_load_dwordx8"
             | "s_load_dwordx16" => Op::ScalarLoad,
+            "s_buffer_load_dword"
+            | "s_buffer_load_dwordx2"
+            | "s_buffer_load_dwordx4"
+            | "s_buffer_load_dwordx8"
+            | "s_buffer_load_dwordx16" => Op::ScalarBufferLoad,
             _ => return Err(none),
         },
         Fields::Buffer { .. } => match name {
@@ -292,6 +307,13 @@ fn op(inst: &Inst) -> Result<Op, Why> {
             | "buffer_store_dwordx4" => Op::Buffer {
                 store: true,
                 format: false,
+            },
+            "buffer_store_format_x"
+            | "buffer_store_format_xy"
+            | "buffer_store_format_xyz"
+            | "buffer_store_format_xyzw" => Op::Buffer {
+                store: true,
+                format: true,
             },
             _ => return Err(none),
         },
@@ -314,7 +336,8 @@ fn op(inst: &Inst) -> Result<Op, Why> {
             "ds_wrxchg_rtn_b32" => Lds::Exchange,
             _ => return Err(none),
         }),
-        Fields::Image { .. } if name == "image_bvh_intersect_ray" => Op::Bvh,
+        Fields::Image { .. } if name == "image_bvh_intersect_ray" => Op::Bvh { bits64: false },
+        Fields::Image { .. } if name == "image_bvh64_intersect_ray" => Op::Bvh { bits64: true },
         Fields::Valu(_) => vector_op(name).ok_or(none)?,
         _ => return Err(none),
     };
@@ -365,6 +388,7 @@ fn scalar_op(name: &str) -> Option<Op> {
             (r as u32, Some(o))
         }),
         "s_mul_i32" => two(|a, b, _| (a.wrapping_mul(b), None)),
+        "s_mul_hi_u32" => two(|a, b, _| (((u64::from(a) * u64::from(b)) >> 32) as u32, None)),
         "s_min_i32" => two(|a, b, _| {
             let lt = (a as i32) < (b as i32);
             (if lt { a } else { b }, Some(lt))
@@ -492,7 +516,7 @@ fn vector_op(name: &str) -> Option<Op> {
         "v_alignbit_b32" => {
             Op::Int3(|a, b, c| ((u64::from(a) << 32 | u64::from(b)) >> (c & 31)) as u32)
         }
-        "v_rcp_f32" => Op::Float1(|a| 1.0 / a),
+        "v_rcp_f32" | "v_rcp_iflag_f32" => Op::Float1(|a| 1.0 / a),
         "v_rsq_f32" => Op::Float1(|a| (1.0 / f64::from(a).sqrt()) as f32),
         "v_sqrt_f32" => Op::Float1(f32::sqrt),
         "v_floor_f32" => Op::Float1(f32::floor),
@@ -792,6 +816,43 @@ impl<'a> Machine<'a> {
                 }
                 Ok(())
             }
+            (
+                Fields::Smem {
+                    data,
+                    base,
+                    offset,
+                    soffset,
+                    ..
+                },
+                Op::ScalarBufferLoad,
+            ) => {
+                let (Some(Operand::Scalar { code, dwords }), Operand::Scalar { code: rsrc, .. }) =
+                    (*data, *base)
+                else {
+                    return Err("a scalar buffer load without its operands");
+                };
+                let d: [u32; 4] = std::array::from_fn(|k| w.s[usize::from(rsrc) + k]);
+                let buf_base = u64::from(d[0]) | u64::from(d[1] & 0xFFFF) << 32;
+                let stride = u64::from(d[1] >> 16 & 0x3FFF);
+                let limit = if stride == 0 {
+                    u64::from(d[2])
+                } else {
+                    u64::from(d[2]).saturating_mul(stride)
+                };
+                let byte_off = (i64::from(*offset) as u64)
+                    .wrapping_add(u64::from(self.scalar(w, soffset)?))
+                    & !3;
+                for k in 0..dwords {
+                    let off = byte_off.wrapping_add(4 * u64::from(k));
+                    let x = if off.saturating_add(4) <= limit {
+                        env.load(inst, buf_base.wrapping_add(off))?
+                    } else {
+                        0
+                    };
+                    w.s[usize::from(code + k)] = x;
+                }
+                Ok(())
+            }
             (Fields::Buffer { .. }, Op::Buffer { store, format }) => {
                 self.buffer(w, env, inst, store, format)
             }
@@ -841,7 +902,7 @@ impl<'a> Machine<'a> {
                 Ok(())
             }
             (Fields::Ds { .. }, Op::Lds(kind)) => self.lds(w, inst, kind),
-            (Fields::Image { .. }, Op::Bvh) => self.bvh(w, env, inst),
+            (Fields::Image { .. }, Op::Bvh { bits64 }) => self.bvh(w, env, inst, bits64),
             _ => Err("an instruction the proof by play has no model of"),
         }
     }
@@ -1173,7 +1234,12 @@ impl<'a> Machine<'a> {
                 offset + 4 * u64::from(dwords) <= records
             };
             if !inside {
-                return Err("an out-of-bounds buffer access in the play");
+                if !store {
+                    for k in 0..dwords {
+                        w.v[usize::from(reg + k)][l] = 0;
+                    }
+                }
+                continue;
             }
             let at = base + index * stride + offset;
             if !at.is_multiple_of(4) {
@@ -1251,7 +1317,7 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    fn bvh(&self, w: &mut Wave, env: &mut impl Env, inst: &Inst) -> Result<(), Why> {
+    fn bvh(&self, w: &mut Wave, env: &mut impl Env, inst: &Inst, bits64: bool) -> Result<(), Why> {
         let Fields::Image {
             data: Operand::Vector { reg: d, .. },
             ref addr,
@@ -1267,9 +1333,10 @@ impl<'a> Machine<'a> {
         else {
             return Err("a BVH intersection the play has no model of");
         };
+        let want = if bits64 { 12 } else { 11 };
         let regs: Vec<usize> = match addr[..] {
-            [Operand::Vector { reg, dwords: 11 }] => {
-                (0..11).map(|k| usize::from(reg) + k).collect()
+            [Operand::Vector { reg, dwords }] if usize::from(dwords) == want => {
+                (0..want).map(|k| usize::from(reg) + k).collect()
             }
             _ => addr
                 .iter()
@@ -1279,7 +1346,7 @@ impl<'a> Machine<'a> {
                 })
                 .collect::<Result<_, _>>()?,
         };
-        if regs.len() != 11 {
+        if regs.len() != want {
             return Err("a BVH address the play has no model of");
         }
         let r: [u32; 4] = std::array::from_fn(|k| w.s[usize::from(code) + k]);
@@ -1287,15 +1354,32 @@ impl<'a> Machine<'a> {
         if r[3] >> 28 != 8 || r[3] >> 24 & 1 == 0 || r[1] >> 31 == 0 {
             return Err("a BVH descriptor the play has no model of");
         }
-        let base = (u64::from(r[0]) | u64::from(r[1] & 0xFF) << 32) << 8;
+        let base32 = (u64::from(r[0]) | u64::from(r[1] & 0xFF) << 32) << 8;
         for l in lanes(w.exec()) {
             let f = |k: usize| f32::from_bits(w.v[regs[k]][l]);
-            let ray = BvhRay {
-                node: w.v[regs[0]][l],
-                t_max: f(1),
-                origin: [f(2), f(3), f(4)],
-                direction: [f(5), f(6), f(7)],
-                inverse: [f(8), f(9), f(10)],
+            let (base, ray) = if bits64 {
+                let addr64 = u64::from(w.v[regs[0]][l]) | u64::from(w.v[regs[1]][l]) << 32;
+                (
+                    (addr64 & !7) << 3,
+                    BvhRay {
+                        node: (addr64 & 7) as u32,
+                        t_max: f(2),
+                        origin: [f(3), f(4), f(5)],
+                        direction: [f(6), f(7), f(8)],
+                        inverse: [f(9), f(10), f(11)],
+                    },
+                )
+            } else {
+                (
+                    base32,
+                    BvhRay {
+                        node: w.v[regs[0]][l],
+                        t_max: f(1),
+                        origin: [f(2), f(3), f(4)],
+                        direction: [f(5), f(6), f(7)],
+                        inverse: [f(8), f(9), f(10)],
+                    },
+                )
             };
             let out = env.intersect(l, base, &ray)?;
             for (k, x) in out.into_iter().enumerate() {
@@ -1320,7 +1404,7 @@ impl<'a> Machine<'a> {
                 mask: q.mask,
                 flags: q.flags,
             };
-            let (hit, t) = env.query(l, &ray)?;
+            let (hit, t) = env.query(l, inst.machine.offset, q.tlas_index, &ray)?;
             for &(r, kind) in &q.results {
                 w.v[usize::from(r)][l] = match kind {
                     Kind::Hit => u32::from(hit),
@@ -1371,7 +1455,7 @@ mod tests {
         fn intersect(&mut self, _: usize, _: u64, _: &BvhRay) -> Result<[u32; 4], Why> {
             Err("no structure")
         }
-        fn query(&mut self, _: usize, _: &QueryRay) -> Result<(bool, f32), Why> {
+        fn query(&mut self, _: usize, _: usize, _: u8, _: &QueryRay) -> Result<(bool, f32), Why> {
             Err("no structure")
         }
     }
@@ -1386,15 +1470,19 @@ mod tests {
     }
 
     /// Runs `src`, straight-line code, on `w` with MODE float bits `mode`.
-    fn run(w: &mut Wave, src: &str, mode: u8) -> Result<(), Why> {
+    fn run_with(w: &mut Wave, env: &mut impl Env, src: &str, mode: u8) -> Result<(), Why> {
         let (words, _) = super::super::asm::assemble(&format!("{src}\ns_endpgm"));
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = crate::ir::build(&code, false, 64).map_err(|_| "no IR")?;
         let m = Machine::new(&p, mode)?;
         let mut budget = 1000;
-        m.run(w, &mut NoEnv, 0, |_| false, &mut budget)
+        m.run(w, env, 0, |_| false, &mut budget)
             .map(|_| ())
             .map_err(|f| f.why)
+    }
+
+    fn run(w: &mut Wave, src: &str, mode: u8) -> Result<(), Why> {
+        run_with(w, &mut NoEnv, src, mode)
     }
 
     #[test]
@@ -1528,5 +1616,84 @@ mod tests {
         assert_eq!(f16_to_f32(0x0001, true), 2f32.powi(-24));
         assert_eq!(f16_to_f32(0x0001, false), 0.0);
         assert!(f16_to_f32(0x7C00, true).is_infinite());
+    }
+
+    #[test]
+    fn rayquery_play_bvh64_and_buffer_ops() {
+        struct MemEnv {
+            stores: Vec<(usize, u64, u32)>,
+            seen: Option<(u64, BvhRay)>,
+        }
+        impl Env for MemEnv {
+            fn load(&mut self, _: &Inst, at: u64) -> Result<u32, Why> {
+                Ok((at as u32) ^ 0xA5A5)
+            }
+            fn store(&mut self, _: &Inst, lane: usize, at: u64, v: u32) -> Result<(), Why> {
+                self.stores.push((lane, at, v));
+                Ok(())
+            }
+            fn intersect(&mut self, _: usize, base: u64, ray: &BvhRay) -> Result<[u32; 4], Why> {
+                self.seen = Some((base, *ray));
+                Ok([11, 22, 33, 44])
+            }
+            fn query(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: u8,
+                _: &QueryRay,
+            ) -> Result<(bool, f32), Why> {
+                Err("unused")
+            }
+        }
+        let mut w = wave();
+        w.s[usize::from(EXEC)] = 1;
+        w.s[0] = 0x8000_0001;
+        w.s[1] = 3;
+        w.v[0][0] = 4.0f32.to_bits();
+        run(&mut w, "s_mul_hi_u32 s2, s0, s1\nv_rcp_iflag_f32 v1, v0", 0).unwrap();
+        assert_eq!((w.s[2], f32::from_bits(w.v[1][0])), (1, 0.25));
+
+        // s_buffer_load_dword s0, s[12:15], 0x14; buffer_store_format_xyzw v[2:5], v0, s[8:11], 0 idxen; image_bvh64_intersect_ray; s_endpgm
+        let words: &[u32] = &[
+            0xF420_0006,
+            0xFA00_0014,
+            0xE01C_2000,
+            0x8002_0200,
+            0xF19C_9F07,
+            0x0000_2323,
+            0x0706_0504,
+            0x0A09_0804,
+            0x000D_0C0B,
+            0xBF81_0000,
+        ];
+        w.s[8..12].copy_from_slice(&[0x1000, 32 << 16, 2, 22 << 12 | 4]);
+        w.s[12..16].copy_from_slice(&[0x2000, 0, 0x40, 22 << 12 | 4]);
+        w.s[1] = 0x8000_0000;
+        w.s[3] = 0x8900_03FF;
+        w.v[0][0] = 5; // OOB index >= 2 -> store skipped cleanly
+        w.v[2][0] = 1;
+        w.v[35][0] = 0x0100_0005;
+        w.v[36][0] = 0;
+        w.v[5][0] = 10.0f32.to_bits();
+        let code: Vec<u8> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 64).unwrap();
+        let mut env = MemEnv {
+            stores: Vec::new(),
+            seen: None,
+        };
+        let mut budget = 1000;
+        Machine::new(&p, 0)
+            .unwrap()
+            .run(&mut w, &mut env, 0, |_| false, &mut budget)
+            .unwrap();
+        assert_eq!(w.s[0], 0x2014 ^ 0xA5A5);
+        assert!(env.stores.is_empty());
+        assert_eq!(env.seen.unwrap().0, 0x0800_0000);
+        assert_eq!(
+            (env.seen.unwrap().1.node, env.seen.unwrap().1.t_max),
+            (5, 10.0)
+        );
+        assert_eq!(w.v[35][0], 11);
     }
 }

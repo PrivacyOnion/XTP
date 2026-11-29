@@ -21,9 +21,9 @@ use super::super::{Kind, Site, Source, ray_flags};
 use crate::ir::{EXEC, Reg};
 
 /// The site, by the fingerprint of the program's code.
-pub(super) const SITE: (u64, Site) = (
+pub(super) const SITES: (u64, &[Site]) = (
     0x0487_AF5C_D93B_33BD,
-    Site {
+    &[Site {
         header: 0x170,
         exit: 0xcc8,
         skip: Some(0xcc4),
@@ -40,5 +40,5 @@ pub(super) const SITE: (u64, Site) = (
             user_sgpr: 5,
             offset: 0x20,
         },
-    },
+    }],
 );

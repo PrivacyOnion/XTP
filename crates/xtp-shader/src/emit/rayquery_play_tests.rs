@@ -91,3 +91,101 @@ fn rayquery_proof_compares_the_lanes_that_leave_the_walk() {
         Err("a ray-tracing walk whose lanes at its exit are not the query's")
     );
 }
+
+/// Two walks in one compute shader reading two distinct TLAS descriptors
+/// (`0x20` and `0x30`), with a sentinel `ds_write_b32` outside both walks,
+/// prove together by play and lower to two DXR root SRVs (`t240`, `t241`).
+#[test]
+fn rayquery_proves_and_translates_two_sites_and_two_tlases() {
+    use crate::emit::lower::rayquery::{self, Kind, Site, Source, TLAS_REGISTER, ray_flags};
+    use crate::ir::{EXEC, Reg};
+
+    let t1 = super::family_a_text();
+    let t2: String = t1
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if let Some(lbl) = trimmed.strip_suffix(':') {
+                if lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return format!("{lbl}_2:");
+                }
+            } else if let Some((head, lbl)) = line.rsplit_once('@') {
+                return format!("{head}@{lbl}_2");
+            }
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(
+            "s_load_dwordx4 s[4:7], s[2:3], null",
+            "s_load_dwordx4 s[4:7], s[2:3], 0x000010",
+        )
+        .replace("0x000020", "0x000050")
+        .replace(
+            "buffer_store_dword v1, v2, s[8:11], 0 offen",
+            "buffer_store_dword v1, v2, s[8:11], 0 offen offset:128",
+        );
+    let combined = format!(
+        "    s_mov_b32 s72, s0\n{}\n    s_mov_b32 s0, s72\n    v_mov_b32 v40, 0\n    v_mov_b32 v41, 0\n{}",
+        t1.replace("    s_endpgm", "")
+            .replace("walk:\n", "    ds_write_b32 v13, v8\nwalk:\n"),
+        t2
+    );
+    let (words, labels) = crate::emit::lower::rayquery::asm::assemble(&combined);
+    let (_, base_site) = family_a();
+    let mut native = super::family_a().0;
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let site1 = Site {
+        header: labels["walk"],
+        exit: labels["after"],
+        skip: Some(labels["skip"]),
+        ..base_site
+    };
+    let site2 = Site {
+        header: labels["walk_2"],
+        exit: labels["after_2"],
+        skip: Some(labels["skip_2"]),
+        results: &[(8, Kind::Hit), (4, Kind::T), (9, Kind::Count)],
+        kept: &[Reg::S(EXEC)],
+        flags: ray_flags::FORCE_OPAQUE | ray_flags::CULL_BACK_FACING_TRIANGLES,
+        tlas: Source {
+            user_sgpr: 0,
+            offset: 0x50,
+        },
+        ..base_site
+    };
+    let sites = [site1, site2];
+    let p = ir(&native);
+    let (_, indices) = rayquery::site_tlas_indices(&sites).unwrap();
+    let report =
+        proof::prove_all(&p, &native, &sites, &indices).unwrap_or_else(|f| panic!("{f:?}"));
+    assert_eq!(report.worlds, proof::WORLDS);
+    let host_p = rayquery::spliced_all(p, &native, &sites).unwrap();
+    let c = crate::dxbc::Container {
+        digest: [0; 16],
+        version: (1, 0),
+        parts: vec![],
+    };
+    let st = crate::structure::structure(&host_p).unwrap();
+    let res = crate::resource::track_native(&host_p, &native, Some(&st)).unwrap();
+    let io = crate::io::raise(&host_p, &native).unwrap();
+    let cs = crate::emit::emit_for(
+        &c,
+        &native,
+        &host_p,
+        &st,
+        &io,
+        &res,
+        crate::emit::Target::ANY,
+    )
+    .unwrap();
+    assert_eq!(cs.root_srvs, [TLAS_REGISTER, TLAS_REGISTER + 1]);
+    let b = super::bindings(&cs.dxil);
+    assert!(b.contains(&[4, 1, 240, 240, 16, 0]), "{b:?}");
+    assert!(b.contains(&[4, 1, 241, 241, 16, 0]), "{b:?}");
+    if let Ok(mut v) = crate::emit::validator::Validator::load(
+        crate::emit::validator::Validator::default_path().as_deref(),
+    ) {
+        v.validate(&mut cs.dxil.clone()).expect("DXIL validation");
+    }
+}

@@ -56,6 +56,13 @@ use crate::native::{NativeProgram, RootType};
 /// [`ROOT_CBV_SPACE`], past every title root parameter (a root signature
 /// has at most 64).
 pub const TLAS_REGISTER: u8 = 240;
+/// Maximum acceleration-structure root SRVs (`t240..t248`).
+pub const MAX_TLAS_REGISTERS: u8 = 8;
+
+/// Whether `slot` is one of the reserved ray-query TLAS root SRVs.
+pub const fn is_tlas_register(slot: u8) -> bool {
+    slot >= TLAS_REGISTER && slot < TLAS_REGISTER + MAX_TLAS_REGISTERS
+}
 
 /// DXR ray flags (`RAY_FLAG_*`).
 pub(crate) mod ray_flags {
@@ -173,11 +180,44 @@ pub(crate) struct Source {
     pub offset: u16,
 }
 
-/// The site [`SITES`] (`rayquery/sites/`) names for a program's code, if
-/// any.
-pub(crate) fn site_of(code: &[u8]) -> Option<&'static Site> {
+/// The sites [`SITES`] (`rayquery/sites/`) names for a program's code.
+pub(crate) fn sites_of(code: &[u8]) -> &'static [Site] {
     let key = fingerprint(code);
-    SITES.iter().find(|(k, _)| *k == key).map(|(_, s)| s)
+    SITES
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or(&[], |(_, s)| *s)
+}
+
+/// The first site [`SITES`] (`rayquery/sites/`) names for a program's code,
+/// if any.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "legacy single-site helper for tests")
+)]
+pub(crate) fn site_of(code: &[u8]) -> Option<&'static Site> {
+    sites_of(code).first()
+}
+
+/// Deduplicates `sites`'s [`Source`] descriptors in first-seen order and
+/// returns `(sources, tlas_indices)` mapping each site to its root SRV index.
+pub(crate) fn site_tlas_indices(sites: &[Site]) -> Result<(Vec<Source>, Vec<u8>), Why> {
+    let mut sources = Vec::new();
+    let mut indices = Vec::with_capacity(sites.len());
+    for site in sites {
+        let idx = match sources.iter().position(|&s| s == site.tlas) {
+            Some(i) => i,
+            None => {
+                sources.push(site.tlas);
+                sources.len() - 1
+            }
+        };
+        if idx >= usize::from(MAX_TLAS_REGISTERS) {
+            return Err("a ray-tracing shader with too many acceleration structures");
+        }
+        indices.push(idx as u8);
+    }
+    Ok((sources, indices))
 }
 
 /// Where the dispatch of a spliced program finds the title's view of the
@@ -193,25 +233,43 @@ pub struct TlasDescriptor {
     pub offset: u32,
 }
 
-/// The [`TlasDescriptor`] of a program [`SITES`] names: the descriptor
-/// table whose address its site's user SGPR holds ([`Site::tlas`]). `None`
-/// for any other program, and for a site whose SGPR does not start a table
-/// of the program's root signature layout (no translation splices it then:
-/// [`prepared`] refuses it).
-pub fn tlas_descriptor(native: &NativeProgram) -> Option<TlasDescriptor> {
-    let site = site_of(&native.code)?;
-    table_of(native, &site.tlas)
+/// All unique [`TlasDescriptor`]s of a program [`SITES`] names, ordered by
+/// `t240 + idx`.
+pub fn tlas_descriptors(native: &NativeProgram) -> Vec<TlasDescriptor> {
+    let sites = sites_of(&native.code);
+    let Ok((sources, _)) = site_tlas_indices(sites) else {
+        return Vec::new();
+    };
+    sources.iter().filter_map(|s| table_of(native, s)).collect()
 }
 
-/// [`tlas_descriptor`] of the program of a container (the bytes the title
+/// The first [`TlasDescriptor`] of a program [`SITES`] names.
+pub fn tlas_descriptor(native: &NativeProgram) -> Option<TlasDescriptor> {
+    tlas_descriptors(native).into_iter().next()
+}
+
+/// [`tlas_descriptors`] of the program of a container (the bytes the title
 /// gives, as `translate` takes them).
-pub fn container_tlas_descriptor(container: &[u8]) -> Option<TlasDescriptor> {
-    let c = crate::dxbc::Container::parse(container).ok()?;
-    let part = c.part(crate::dxbc::FourCC::DXIL)?;
-    crate::native_programs(part.data)
-        .ok()?
+pub fn container_tlas_descriptors(container: &[u8]) -> Vec<TlasDescriptor> {
+    let Ok(c) = crate::dxbc::Container::parse(container) else {
+        return Vec::new();
+    };
+    let Some(part) = c.part(crate::dxbc::FourCC::DXIL) else {
+        return Vec::new();
+    };
+    let Ok(progs) = crate::native_programs(part.data) else {
+        return Vec::new();
+    };
+    progs
         .iter()
-        .find_map(tlas_descriptor)
+        .map(tlas_descriptors)
+        .find(|v| !v.is_empty())
+        .unwrap_or_default()
+}
+
+/// [`tlas_descriptor`] of the program of a container.
+pub fn container_tlas_descriptor(container: &[u8]) -> Option<TlasDescriptor> {
+    container_tlas_descriptors(container).into_iter().next()
 }
 
 /// The table [`Source`] reads in `native`'s root signature layout.
@@ -237,40 +295,63 @@ pub(crate) fn fingerprint(code: &[u8]) -> u64 {
     })
 }
 
-/// The program with the walk [`SITES`] names for it spliced, once proven
+/// The program with all walks [`SITES`] names for it spliced, once proven
 /// by play, or as it is. Runs on the IR before anything else reads it
 /// (after `geometry::prepared`): the resource tracker then never sees the
 /// walk's node reads. A walk the play does not prove is refused where the
 /// play stopped.
 pub(crate) fn prepared(p: Program, native: &NativeProgram) -> Result<Program, ShaderError> {
-    match site_of(&native.code) {
-        Some(site) => spliced(p, native, site),
-        None => Ok(p),
+    let sites = sites_of(&native.code);
+    if sites.is_empty() {
+        Ok(p)
+    } else {
+        spliced_all(p, native, sites)
     }
 }
 
 /// [`prepared`] for the walk at `site`: its structure's descriptor must be
 /// in a table the dispatch finds ([`tlas_descriptor`]), its walk proven by
 /// play, then spliced.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "single-site helper used by rayquery_tests")
+)]
 pub(crate) fn spliced(
     p: Program,
     native: &NativeProgram,
     site: &Site,
 ) -> Result<Program, ShaderError> {
-    if table_of(native, &site.tlas).is_none() {
-        return Err(ShaderError::Unsupported {
-            offset: site.header,
-            what: "a ray-tracing walk whose structure is not in one descriptor table",
-        });
+    spliced_all(p, native, std::slice::from_ref(site))
+}
+
+/// [`prepared`] for all `sites` of `native`: validates every table, proves
+/// all sites jointly by play, then splices each walk in turn.
+pub(crate) fn spliced_all(
+    p: Program,
+    native: &NativeProgram,
+    sites: &[Site],
+) -> Result<Program, ShaderError> {
+    let (sources, indices) = site_tlas_indices(sites).map_err(|what| ShaderError::Unsupported {
+        offset: sites.first().map_or(0, |s| s.header),
+        what,
+    })?;
+    for s in &sources {
+        if table_of(native, s).is_none() {
+            return Err(ShaderError::Unsupported {
+                offset: sites
+                    .iter()
+                    .find(|site| &site.tlas == s)
+                    .map_or(0, |site| site.header),
+                what: "a ray-tracing walk whose structure is not in one descriptor table",
+            });
+        }
     }
-    proof::prove(&p, native, site).map_err(|f| ShaderError::Unsupported {
+    proof::prove_all(&p, native, sites, &indices).map_err(|f| ShaderError::Unsupported {
         offset: f.offset,
         what: f.why,
     })?;
-    splice(p, site).map_err(|what| ShaderError::Unsupported {
-        offset: site.header,
-        what,
-    })
+    splice_all(p, sites, &indices)
+        .map_err(|(offset, what)| ShaderError::Unsupported { offset, what })
 }
 
 /// The value register `reg` holds at the end of block `b`.
@@ -337,7 +418,34 @@ fn next_value(p: &Program) -> u32 {
 ///   `site.kept` as they were where the walk started. Any other value of
 ///   the walk read after it refuses the splice;
 /// * then what only the walk read is removed ([`dead_code`]).
-pub(crate) fn splice(mut p: Program, site: &Site) -> Result<Program, Why> {
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "single-site helper used by rayquery_tests")
+)]
+pub(crate) fn splice(p: Program, site: &Site) -> Result<Program, Why> {
+    splice_inner(p, site, 0, &[])
+}
+
+pub(crate) fn splice_all(
+    mut p: Program,
+    sites: &[Site],
+    tlas_indices: &[u8],
+) -> Result<Program, (usize, Why)> {
+    for (idx, (site, &tlas_idx)) in sites.iter().zip(tlas_indices).enumerate() {
+        p = splice_inner(p, site, tlas_idx, &sites[idx + 1..]).map_err(|why| (site.header, why))?;
+    }
+    Ok(p)
+}
+
+fn splice_inner(
+    mut p: Program,
+    site: &Site,
+    tlas_index: u8,
+    remaining: &[Site],
+) -> Result<Program, Why> {
+    if tlas_index >= MAX_TLAS_REGISTERS {
+        return Err("a ray-tracing shader with too many acceleration structures");
+    }
     if p.wave64 {
         return Err("a ray-tracing walk in a wave64 program");
     }
@@ -382,12 +490,10 @@ pub(crate) fn splice(mut p: Program, site: &Site) -> Result<Program, Why> {
         return Err("a ray-tracing walk with a path that ends the program");
     }
     // What the walk does besides its registers must be what the query
-    // leaves out: reads, and LDS the code outside it never touches, through
-    // DS instructions, loads to LDS, or a VALU operand that reads it
-    // (`src_lds_direct`, an interpolation attribute: Codex review of
-    // eb7d7d8, point 4).
-    let lds = |i: &Inst| match &i.fields {
-        Fields::Ds { .. } => true,
+    // leaves out: reads, and LDS the code outside all spliced walks never
+    // reads (`ds_read*`, `LDS_DIRECT`, interpolation attrs, or LDS loads).
+    let lds_read = |i: &Inst| match &i.fields {
+        Fields::Ds { .. } => !i.name().starts_with("ds_write"),
         Fields::Buffer { lds, .. } | Fields::Flat { lds, .. } => *lds,
         Fields::Valu(v) => v
             .src
@@ -395,11 +501,16 @@ pub(crate) fn splice(mut p: Program, site: &Site) -> Result<Program, Why> {
             .any(|s| matches!(s, Operand::Const(LDS_DIRECT) | Operand::Attr { .. })),
         _ => false,
     };
+    let in_other_walk = |b: &Block| {
+        remaining
+            .iter()
+            .any(|s| (s.header..s.exit).contains(&b.offset))
+    };
     let lds_outside = p
         .blocks
         .iter()
         .zip(&walk)
-        .any(|(b, &w)| !w && b.insts.iter().any(lds));
+        .any(|(b, &w)| !w && !in_other_walk(b) && b.insts.iter().any(lds_read));
     for i in p
         .blocks
         .iter()
@@ -493,6 +604,7 @@ pub(crate) fn splice(mut p: Program, site: &Site) -> Result<Program, Why> {
         next += 1;
         Value(next - 1)
     };
+    let mut added_inputs: Vec<(Reg, Value)> = Vec::new();
     let results: Vec<(u8, Kind, Value)> =
         site.results.iter().map(|&(r, k)| (r, k, fresh())).collect();
     // A kept register reads its value from before the walk.
@@ -508,6 +620,21 @@ pub(crate) fn splice(mut p: Program, site: &Site) -> Result<Program, Why> {
             .find(|r| Reg::V(r.0) == reg)
             .map(|r| r.2)
             .or_else(|| kept.iter().find(|k| k.0 == reg).map(|k| k.1))
+    };
+    let mut preserve_vgpr = |reg: Reg, seeds: &[Value]| -> Option<Value> {
+        let Reg::V(r) = reg else { return None };
+        if !write_guard_only(&p, &walk, seeds, r) {
+            return None;
+        }
+        if let Some(v) = value_at_end(&p, pre, reg) {
+            return Some(v);
+        }
+        if let Some(&(_, v)) = added_inputs.iter().find(|i| i.0 == reg) {
+            return Some(v);
+        }
+        let v = fresh();
+        added_inputs.push((reg, v));
+        Some(v)
     };
     // The exit block's phis: what each register holds when the walk is
     // left. The new instruction's result, or the value from before the walk
@@ -530,11 +657,14 @@ pub(crate) fn splice(mut p: Program, site: &Site) -> Result<Program, Why> {
                 let before = value_at_end(&p, pre, phi.reg);
                 match before {
                     Some(v) if inside.iter().all(|&a| a == v) => v,
-                    _ => {
-                        return Err(
-                            "the code after a ray-tracing walk reads a register the walk changes",
-                        );
-                    }
+                    _ => match preserve_vgpr(phi.reg, &[phi.value]) {
+                        Some(v) => v,
+                        None => {
+                            return Err(
+                                "the code after a ray-tracing walk reads a register the walk changes",
+                            );
+                        }
+                    },
                 }
             }
         };
@@ -562,8 +692,11 @@ pub(crate) fn splice(mut p: Program, site: &Site) -> Result<Program, Why> {
             let Some(&reg) = defined.get(&v) else {
                 continue;
             };
-            let to = result_of(reg)
-                .ok_or("the code after a ray-tracing walk reads a register the walk changes")?;
+            let to = match result_of(reg) {
+                Some(v) => v,
+                None => preserve_vgpr(reg, &[v])
+                    .ok_or("the code after a ray-tracing walk reads a register the walk changes")?,
+            };
             subst.insert(v, to);
         }
     }
@@ -593,7 +726,7 @@ pub(crate) fn splice(mut p: Program, site: &Site) -> Result<Program, Why> {
     let mut words = vec![
         MAGIC,
         site.flags,
-        u32::from(site.mask),
+        u32::from(site.mask) | u32::from(tlas_index) << 8,
         site.t_min,
         pack(site.origin),
         pack(site.direction),
@@ -675,14 +808,93 @@ pub(crate) fn splice(mut p: Program, site: &Site) -> Result<Program, Why> {
             }
         }
     }
+    let mut inputs = p.inputs;
+    inputs.extend(added_inputs);
     let mut p = Program {
         wave64: p.wave64,
         vgprs: p.vgprs,
         blocks,
-        inputs: p.inputs,
+        inputs,
     };
     dead_code(&mut p);
     Ok(p)
+}
+
+fn operand_reads_vgpr(op: &Operand, r: u8) -> bool {
+    matches!(*op, Operand::Vector { reg, dwords } if reg <= r && r < reg.saturating_add(dwords))
+}
+
+fn explicit_vgpr_read(inst: &Inst, r: u8) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Valu(v) if inst.machine.opcode == RAY_QUERY => {
+            inst.reads.iter().any(|x| x.0 == Reg::V(r))
+        }
+        Fields::Valu(v) => {
+            v.src.iter().any(|o| operand_reads_vgpr(o, r))
+                || (v.dst.is_some_and(|d| operand_reads_vgpr(&d, r))
+                    && (name.contains("mac")
+                        || name == "v_writelane_b32"
+                        || v.sdwa.is_some_and(|s| s.dst_sel < 6 && s.dst_unused == 2)))
+        }
+        Fields::Buffer { data, addr, .. } => {
+            operand_reads_vgpr(addr, r)
+                || ((name.contains("_store") || name.contains("_atomic_"))
+                    && data.as_ref().is_some_and(|d| operand_reads_vgpr(d, r)))
+        }
+        Fields::Image { data, addr, .. } => {
+            addr.iter().any(|a| operand_reads_vgpr(a, r))
+                || ((name.contains("_store") || name.contains("_atomic_"))
+                    && operand_reads_vgpr(data, r))
+        }
+        Fields::Flat { addr, data, .. } => [addr, data]
+            .into_iter()
+            .flatten()
+            .any(|o| operand_reads_vgpr(o, r)),
+        Fields::Ds { addr, data, .. } => addr.iter().chain(data).any(|o| operand_reads_vgpr(o, r)),
+        Fields::Vintrp { src, .. } => operand_reads_vgpr(src, r),
+        Fields::Exp { src, .. } => src.iter().flatten().any(|o| operand_reads_vgpr(o, r)),
+        _ => true,
+    }
+}
+
+/// Whether `seeds` (and any non-walk `Phi` values derived from them) are
+/// only used outside `walk` as implicit old-lane guards when overwriting `v<r>`.
+fn write_guard_only(p: &Program, walk: &[bool], seeds: &[Value], r: u8) -> bool {
+    let mut tracked: HashSet<Value> = seeds.iter().copied().collect();
+    loop {
+        let mut grew = false;
+        for (b, block) in p.blocks.iter().enumerate() {
+            if walk[b] {
+                continue;
+            }
+            for phi in &block.phis {
+                if phi.args.iter().any(|a| tracked.contains(a)) && tracked.insert(phi.value) {
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        if walk[b] {
+            continue;
+        }
+        for inst in &block.insts {
+            for &(reg, v) in &inst.reads {
+                if tracked.contains(&v)
+                    && (reg != Reg::V(r)
+                        || inst.write(Reg::V(r)).is_none()
+                        || explicit_vgpr_read(inst, r))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Whether removing `i` changes nothing but its results: ALU instructions
@@ -751,18 +963,19 @@ fn dead_code(p: &mut Program) {
 }
 
 /// A spliced instruction's site, as its words hold it.
-struct Query {
-    flags: u32,
-    mask: u32,
-    t_min: u32,
-    origin: [u8; 3],
-    direction: [u8; 3],
-    t_max: u8,
-    results: Vec<(u8, Kind)>,
+pub(super) struct Query {
+    pub flags: u32,
+    pub mask: u32,
+    pub tlas_index: u8,
+    pub t_min: u32,
+    pub origin: [u8; 3],
+    pub direction: [u8; 3],
+    pub t_max: u8,
+    pub results: Vec<(u8, Kind)>,
 }
 
 impl Query {
-    fn of(inst: &Inst) -> Option<Query> {
+    pub(super) fn of(inst: &Inst) -> Option<Query> {
         let m = &inst.machine;
         if m.encoding != Encoding::Vop3 || m.opcode != RAY_QUERY || m.words.first() != Some(&MAGIC)
         {
@@ -770,9 +983,15 @@ impl Query {
         }
         let w = &m.words;
         let unpack = |x: u32| [x as u8, (x >> 8) as u8, (x >> 16) as u8];
+        let mask_word = *w.get(2)?;
+        let tlas_index = (mask_word >> 8) as u8;
+        if tlas_index >= MAX_TLAS_REGISTERS {
+            return None;
+        }
         Some(Query {
             flags: *w.get(1)?,
-            mask: *w.get(2)?,
+            mask: mask_word & 0xFF,
+            tlas_index,
             t_min: *w.get(3)?,
             origin: unpack(*w.get(4)?),
             direction: unpack(*w.get(5)?),
@@ -827,7 +1046,7 @@ impl<'a> Lower<'a> {
             olds.push(old);
         }
         let guard = self.guard(b, i)?;
-        let tlas = self.tlas_handle();
+        let tlas = self.tlas_handle(TLAS_REGISTER + q.tlas_index);
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
         let flags = self.s.m.i32(q.flags);
         let entry = self.s.entry;
@@ -963,14 +1182,14 @@ impl<'a> Lower<'a> {
         self.s.m.bin(at, Bin::And, ok, some)
     }
 
-    /// The acceleration structure's handle (`t`[`TLAS_REGISTER`] in
+    /// An acceleration structure's handle (`t<register>` in
     /// [`ROOT_CBV_SPACE`]), made in the entry block and listed among the
     /// root SRVs; the module then needs ray-tracing tier 1.1.
-    fn tlas_handle(&mut self) -> V {
-        if let Some(&(_, h)) = self.s.root_srvs.iter().find(|r| r.0 == TLAS_REGISTER) {
+    fn tlas_handle(&mut self, register: u8) -> V {
+        if let Some(&(_, h)) = self.s.root_srvs.iter().find(|r| r.0 == register) {
             return h;
         }
-        let r = self.s.m.i32(u32::from(TLAS_REGISTER));
+        let r = self.s.m.i32(u32::from(register));
         let space = self.s.m.i32(ROOT_CBV_SPACE);
         let srv = self.s.m.i8(0);
         let bind = self.s.m.aggregate(self.s.t.bind, &[r, r, space, srv]);
@@ -987,18 +1206,19 @@ impl<'a> Lower<'a> {
         );
         // RTAccelerationStructure.
         let h = self.s.annotate(entry, h, 16, 0);
-        self.s.root_srvs.push((TLAS_REGISTER, h));
-        self.s.tlas = Some(TLAS_REGISTER);
+        self.s.root_srvs.push((register, h));
+        if !self.s.tlases.contains(&register) {
+            self.s.tlases.push(register);
+        }
         self.s.flags |= flags::RAYTRACING_TIER_1_1;
         h
     }
 }
 
-/// The `dx.resources` entry of the acceleration structure, SRV `id`: a
-/// `struct.RaytracingAccelerationStructure` of resource kind 16 with an
-/// element type of i32 (tag 0, component type 4), as DXC 10.0.26100
-/// declares one.
-pub(in crate::emit) fn tlas_md(m: &mut Module, i32t: Ty, id: u32, empty: Md) -> Md {
+/// The `dx.resources` entry of an acceleration structure, SRV `id` at
+/// `register`: a `struct.RaytracingAccelerationStructure` of resource kind 16
+/// with an element type of i32 (tag 0, component type 4).
+pub(in crate::emit) fn tlas_md(m: &mut Module, i32t: Ty, id: u32, register: u8, empty: Md) -> Md {
     let ty = m.named_struct("struct.RaytracingAccelerationStructure", vec![i32t]);
     let p = m.ptr(ty);
     let u = m.undef(p);
@@ -1010,7 +1230,7 @@ pub(in crate::emit) fn tlas_md(m: &mut Module, i32t: Ty, id: u32, empty: Md) -> 
     let (id, space, register, count, kind, zero) = (
         c(id),
         c(ROOT_CBV_SPACE),
-        c(u32::from(TLAS_REGISTER)),
+        c(u32::from(register)),
         c(1),
         c(16),
         c(0),
@@ -1030,46 +1250,56 @@ pub(in crate::emit) fn tlas_md(m: &mut Module, i32t: Ty, id: u32, empty: Md) -> 
     ])
 }
 
-/// The acceleration structure's `PSV0` binding: a raw SRV (4) of resource
-/// kind 16.
-pub(in crate::emit) fn tlas_binding() -> Binding {
+/// The acceleration structure's `PSV0` binding at `register`: a raw SRV (4)
+/// of resource kind 16.
+pub(in crate::emit) fn tlas_binding(register: u8) -> Binding {
     Binding {
         kind: 4,
         space: ROOT_CBV_SPACE,
-        register: u32::from(TLAS_REGISTER),
+        register: u32::from(register),
         dxil_kind: 16,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, SITES, fingerprint};
+    use super::{Kind, SITES, fingerprint, site_tlas_indices};
 
-    /// Each site of `sites/` says what a walk can be: one program each, a
-    /// skip path inside the walk, a cap exactly when a count is read, and
-    /// registers that do not overlap where they must not.
+    /// Each site of `sites/` says what a walk can be: unique program keys,
+    /// non-overlapping walks within each program, a skip path inside the walk,
+    /// a cap exactly when a count is read, and disjoint ray/result registers.
     #[test]
     fn rayquery_sites_are_consistent() {
-        for (n, (key, site)) in SITES.iter().enumerate() {
+        for (n, (key, sites)) in SITES.iter().enumerate() {
             assert!(SITES[..n].iter().all(|(k, _)| k != key), "{key:#x}");
-            assert!(site.header < site.exit, "{key:#x}");
-            assert!(
-                site.skip
-                    .is_none_or(|s| (site.header..site.exit).contains(&s) && s != site.header),
-                "{key:#x}"
-            );
-            let counted = site.results.iter().any(|r| r.1 == Kind::Count);
-            assert_eq!(site.cap.is_some(), counted, "{key:#x}");
-            let mut ray: Vec<u8> = site.origin.into_iter().chain(site.direction).collect();
-            ray.push(site.t_max);
-            let mut distinct = ray.clone();
-            distinct.sort_unstable();
-            distinct.dedup();
-            assert_eq!(distinct.len(), ray.len(), "{key:#x}");
-            let mut results: Vec<u8> = site.results.iter().map(|r| r.0).collect();
-            results.sort_unstable();
-            results.dedup();
-            assert_eq!(results.len(), site.results.len(), "{key:#x}");
+            assert!(!sites.is_empty(), "{key:#x}");
+            assert!(site_tlas_indices(sites).is_ok(), "{key:#x}");
+            for (i, site) in sites.iter().enumerate() {
+                assert!(site.header < site.exit, "{key:#x} site {i}");
+                for prev in &sites[..i] {
+                    assert!(
+                        site.exit <= prev.header || prev.exit <= site.header,
+                        "{key:#x} overlapping walks"
+                    );
+                }
+                assert!(
+                    site.skip
+                        .is_none_or(|s| (site.header..site.exit).contains(&s) && s != site.header),
+                    "{key:#x} site {i}"
+                );
+                let counted = site.results.iter().any(|r| r.1 == Kind::Count);
+                assert_eq!(site.cap.is_some(), counted, "{key:#x} site {i}");
+                let mut ray: Vec<u8> = site.origin.into_iter().chain(site.direction).collect();
+                ray.push(site.t_max);
+                let mut distinct = ray.clone();
+                distinct.sort_unstable();
+                distinct.dedup();
+                assert_eq!(distinct.len(), ray.len(), "{key:#x} site {i}");
+                let mut results: Vec<u8> = site.results.iter().map(|r| r.0).collect();
+                results.sort_unstable();
+                results.dedup();
+                assert_eq!(results.len(), site.results.len(), "{key:#x} site {i}");
+            }
         }
     }
 

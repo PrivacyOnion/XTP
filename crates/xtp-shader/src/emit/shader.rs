@@ -226,10 +226,10 @@ pub(crate) struct Shader {
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     pub root_uavs: Vec<(u8, V)>,
-    /// The register of the root SRV of `root_srvs` that holds the
-    /// acceleration structure of inline ray queries (`lower/rayquery.rs`):
-    /// declared as one (resource kind 16), not as a raw buffer.
-    pub tlas: Option<u8>,
+    /// Registers of the root SRVs of `root_srvs` that hold the
+    /// acceleration structures of inline ray queries (`lower/rayquery.rs`):
+    /// declared as resource kind 16, not as raw buffers.
+    pub tlases: Vec<u8>,
     /// Handle of the runtime stride table (`t0` in [`STRIDE_SPACE`]), if
     /// read.
     pub stride_table: Option<V>,
@@ -316,7 +316,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
-            tlas: None,
+            tlases: Vec::new(),
             stride_table: None,
             loop_counter: false,
             denormals: None,
@@ -712,12 +712,20 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for (n, (space, register)) in specs.into_iter().enumerate() {
-                    if space == ROOT_CBV_SPACE && self.tlas.map(u32::from) == Some(register) {
+                    if space == ROOT_CBV_SPACE
+                        && let Ok(slot) = u8::try_from(register)
+                        && self.tlases.contains(&slot)
+                    {
                         let i32t = self.t.i32;
-                        let md =
-                            super::lower::rayquery::tlas_md(&mut self.m, i32t, n as u32, empty);
+                        let md = super::lower::rayquery::tlas_md(
+                            &mut self.m,
+                            i32t,
+                            n as u32,
+                            slot,
+                            empty,
+                        );
                         list.push(Some(md));
-                        bindings.push(super::lower::rayquery::tlas_binding());
+                        bindings.push(super::lower::rayquery::tlas_binding(slot));
                         continue;
                     }
                     let ops = vec![
