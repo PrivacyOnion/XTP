@@ -60,8 +60,8 @@
 //! shader writes are done; the debug layer may report the state.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -92,7 +92,7 @@ pub(crate) struct Shadow {
     /// Per submission not finished yet whose shaders write the copy: the
     /// copy's bytes before it ran, over the ranges they write. What the GPU
     /// wrote differs.
-    before: Mutex<Snapshots>,
+    before: RwLock<Snapshots>,
     // A completed mirror can serve as the next preimage until the host copy
     // changes. Track by title page, including the partial pages at its ends.
     versions: Vec<std::sync::atomic::AtomicU64>,
@@ -650,7 +650,7 @@ impl Shadow {
             }),
             watched: AtomicU8::new(0),
             busy: Mutex::default(),
-            before: Mutex::default(),
+            before: RwLock::default(),
             versions: if crate::readmap::enabled() {
                 (0..pages)
                     .map(|_| std::sync::atomic::AtomicU64::new(1))
@@ -813,7 +813,7 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        let mut snapshots = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snapshots = self.before.write().unwrap_or_else(|e| e.into_inner());
         let Snapshots { live, spare } = &mut *snapshots;
         let i = match live.iter().position(|b| b.submission == submission) {
             Some(i) => i,
@@ -976,7 +976,7 @@ impl Shadow {
         if let Some(card) = &self.card {
             return self.card_back(card, submission, address, len);
         }
-        let mut snapshots = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snapshots = self.before.write().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
@@ -2006,9 +2006,24 @@ fn word(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(w)
 }
 
+/// Whether the copy-back finds its changed pieces on the worker pool
+/// ([`find_pieces`]): on unless `XTP_SHADOW_SCAN=0`. The scan used to
+/// follow `XTP_WIDE` ([`crate::workers::wide`]); without that, the compare
+/// of every declared range ran on the completion thread, one 64 KiB piece
+/// at a time — hundreds of MB a world frame between a submission's fence
+/// and the bottom-of-pipe writes that tell the title it is done.
+fn scan_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("XTP_SHADOW_SCAN")
+            .ok()
+            .is_none_or(|v| v.trim() != "0")
+    })
+}
+
 /// Copies back shader-written ranges after their GPU fence has passed.
 pub(crate) fn copy_back_all(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> usize {
-    copy_back_all_with(submission, back, crate::workers::wide())
+    copy_back_all_with(submission, back, scan_wide())
 }
 
 pub(crate) fn copy_back_all_with(
@@ -2037,8 +2052,10 @@ pub(crate) fn copy_back_all_with(
     // comparison and use the same ordered landing loop.
     back.iter()
         .zip(found.ranges)
-        .map(|((shadow, address, len), range)| {
-            let changed = (!range.is_empty()).then(|| &found.words[range]);
+        .enumerate()
+        .map(|(i, ((shadow, address, len), range))| {
+            let changed = (!range.is_empty() && !found.serial[i].load(Ordering::Relaxed))
+                .then(|| &found.words[range]);
             shadow.copy_back_with(submission, *address, *len, changed)
         })
         .sum()
@@ -2047,11 +2064,23 @@ pub(crate) fn copy_back_all_with(
 struct ChangedPieces {
     ranges: Vec<std::ops::Range<usize>>,
     words: Vec<AtomicU64>,
+    /// Ranges a chunk could not scan (its submission's snapshot is gone or
+    /// lacks its bytes): they compare as they land, one piece at a time.
+    /// A chunk that only found the snapshot lock held for writing does not
+    /// mark its range: the scan retried it with a blocking read.
+    serial: Vec<AtomicBool>,
 }
 
 /// Finds changed 64 KiB pieces before landing as a packed bitset (one `u64`
 /// word per 64 pieces per range). Chunk jobs compare up to 4 words (256
-/// pieces) apiece. The caller holds the snapshot guards and workers read slices.
+/// pieces) apiece, each holding its range's snapshot lock as a shared read
+/// for its own compare: the compares of a copy run side by side, and a
+/// submission preparing on another thread takes the lock for writing
+/// between chunks, instead of behind the whole scan of every range. A
+/// chunk that finds the lock taken for writing retries with a blocking
+/// read once the workers are done (its range's compared chunks keep their
+/// bits); a chunk whose submission's snapshot is gone or lacks its bytes
+/// compares as it lands.
 fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> ChangedPieces {
     use std::sync::TryLockError;
     let mut indices: Vec<_> = (0..back.len()).collect();
@@ -2059,7 +2088,32 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
     if !indices.is_sorted_by_key(key) {
         indices.sort_unstable_by_key(key);
     }
-    let mut locked = Vec::new();
+
+    /// A chunk's compare, described without a snapshot lock held: its job
+    /// takes the lock, finds its submission's snapshot again, and compares
+    /// its pieces.
+    struct ScanChunk {
+        shadow: Arc<Shadow>,
+        /// The declared range's offsets in the copy, and this chunk's
+        /// piece-aligned byte window in it.
+        from: usize,
+        to: usize,
+        byte_from: usize,
+        byte_to: usize,
+        /// The title address of the chunk's first byte (piece alignment).
+        start_addr: usize,
+        piece_count: usize,
+        word_offset: usize,
+        /// The range's index in `back`, for the serial fallback.
+        index: usize,
+    }
+
+    const WORDS_PER_CHUNK: usize = 4;
+    const PIECES_PER_CHUNK: usize = WORDS_PER_CHUNK * 64;
+
+    let mut ranges = vec![0..0; back.len()];
+    let mut total_words = 0;
+    let mut chunks: Vec<ScanChunk> = Vec::new();
     for group in indices.chunk_by(|&a, &b| Arc::ptr_eq(&back[a].0, &back[b].0)) {
         let shadow = &back[group[0]].0;
         if shadow.carded()
@@ -2072,49 +2126,16 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
             // preimage. Compare those ranges as they land.
             continue;
         }
-        let snapshots = match shadow.before.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => continue,
-        };
-        locked.push((group, snapshots));
-    }
-
-    struct ScanChunk<'a> {
-        word_offset: usize,
-        piece_count: usize,
-        start_addr: usize,
-        host: &'a [u8],
-        before: &'a [u8],
-    }
-
-    const WORDS_PER_CHUNK: usize = 4;
-    const PIECES_PER_CHUNK: usize = WORDS_PER_CHUNK * 64;
-
-    let mut ranges = vec![0..0; back.len()];
-    let mut total_words = 0;
-    let mut chunks = Vec::new();
-    for (group, snapshots) in &locked {
-        let Some(snapshot) = snapshots.live.iter().find(|b| b.submission == submission) else {
-            continue;
-        };
-        for &i in *group {
+        for &i in group {
             let (shadow, address, len) = &back[i];
             let (from, to) = shadow.inside(*address, *len);
-            if from == to || !snapshot.has_bytes(from, to) {
+            if from == to {
                 continue;
             }
             let start = shadow.start as usize + from;
             let count = (shadow.start as usize + to).div_ceil(PIECE) - start / PIECE;
             let word_count = count.div_ceil(64);
             ranges[i] = total_words..total_words + word_count;
-            // SAFETY: the declaration covers this mapped range. Its GPU
-            // fence has passed, refreshes skip busy bytes, and the timeline
-            // excludes overlapping GPU writers and completions through this
-            // copy until the range lands. The Arc owns the mapping and the
-            // guard holds the preimage until all scoped jobs have finished.
-            let host = unsafe { std::slice::from_raw_parts(shadow.data.add(from), to - from) };
-            let before = &snapshot.mirror.bytes[from..to];
             let first_aligned = PIECE - start % PIECE;
             let mut piece_offset = 0;
             let mut byte_offset = 0;
@@ -2122,16 +2143,20 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
                 let chunk_pieces = (count - piece_offset).min(PIECES_PER_CHUNK);
                 let end_piece = piece_offset + chunk_pieces;
                 let byte_end = if end_piece == count {
-                    host.len()
+                    to - from
                 } else {
                     first_aligned + (end_piece - 1) * PIECE
                 };
                 chunks.push(ScanChunk {
-                    word_offset: total_words + piece_offset / 64,
-                    piece_count: chunk_pieces,
+                    shadow: Arc::clone(shadow),
+                    from,
+                    to,
+                    byte_from: byte_offset,
+                    byte_to: byte_end,
                     start_addr: start + byte_offset,
-                    host: &host[byte_offset..byte_end],
-                    before: &before[byte_offset..byte_end],
+                    piece_count: chunk_pieces,
+                    word_offset: total_words + piece_offset / 64,
+                    index: i,
                 });
                 piece_offset = end_piece;
                 byte_offset = byte_end;
@@ -2141,8 +2166,31 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
     }
 
     let words: Vec<_> = (0..total_words).map(|_| AtomicU64::new(0)).collect();
-    crate::workers::each_wide(chunks.len(), &|idx| {
-        let chunk = &chunks[idx];
+    let serial: Vec<_> = (0..back.len()).map(|_| AtomicBool::new(false)).collect();
+    // The chunks whose snapshot lock was held for writing: retried below,
+    // with a blocking read, once the workers are done.
+    let blocked: Vec<_> = (0..chunks.len()).map(|_| AtomicBool::new(false)).collect();
+    // One chunk's compare: the bits of its pieces that differ from its
+    // submission's snapshot, into `words`. False when the submission's
+    // snapshot is gone or lacks the chunk's bytes (the caller compares the
+    // range as it lands).
+    let compare = |chunk: &ScanChunk, snapshots: &Snapshots| -> bool {
+        let Some(snapshot) = snapshots.live.iter().find(|b| b.submission == submission) else {
+            return false;
+        };
+        if !snapshot.has_bytes(chunk.from, chunk.to) {
+            return false;
+        }
+        // SAFETY: the declaration covers this mapped range. Its GPU
+        // fence has passed, refreshes skip busy bytes, and the timeline
+        // excludes overlapping GPU writers and completions through this
+        // copy until the range lands. The Arc owns the mapping and the
+        // lock holds the preimage while this chunk's compares run.
+        let host = unsafe {
+            std::slice::from_raw_parts(chunk.shadow.data.add(chunk.from), chunk.to - chunk.from)
+        };
+        let before = &snapshot.mirror.bytes[chunk.from..chunk.to];
+        let span = chunk.byte_to - chunk.byte_from;
         let mut byte_at = 0;
         let mut rem = chunk.piece_count;
         let word_count = chunk.piece_count.div_ceil(64);
@@ -2150,12 +2198,11 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
             let bits = rem.min(64);
             let mut mask = 0u64;
             for bit in 0..bits {
-                let piece_end = byte_at
-                    + (PIECE - (chunk.start_addr + byte_at) % PIECE)
-                        .min(chunk.host.len() - byte_at);
+                let piece_end =
+                    byte_at + (PIECE - (chunk.start_addr + byte_at) % PIECE).min(span - byte_at);
                 if crate::compare::differ(
-                    &chunk.host[byte_at..piece_end],
-                    &chunk.before[byte_at..piece_end],
+                    &host[chunk.byte_from + byte_at..chunk.byte_from + piece_end],
+                    &before[chunk.byte_from + byte_at..chunk.byte_from + piece_end],
                 ) {
                     mask |= 1u64 << bit;
                 }
@@ -2164,9 +2211,53 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
             words[chunk.word_offset + w].store(mask, Ordering::Relaxed);
             rem -= bits;
         }
-        debug_assert_eq!(byte_at, chunk.host.len());
+        debug_assert_eq!(byte_at, span);
+        true
+    };
+    crate::workers::each_wide(chunks.len(), &|idx| {
+        let chunk = &chunks[idx];
+        // One snapshot lock per chunk (256 pieces at most). The snapshot
+        // lives until this submission's last range lands, which follows
+        // the scan, and its bytes, once taken, keep their value; the lock
+        // only keeps a concurrent `writing_by` from moving `live` or
+        // covering gaps while this chunk reads the mirror.
+        let snapshots = match chunk.shadow.before.try_read() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                // The lock is held for writing (a submission's snapshot
+                // being taken): retry this chunk after the workers, with
+                // a blocking read, instead of landing its whole range
+                // serially — the range's compared chunks keep their bits.
+                blocked[idx].store(true, Ordering::Relaxed);
+                return;
+            }
+        };
+        if !compare(chunk, &snapshots) {
+            serial[chunk.index].store(true, Ordering::Relaxed);
+        }
     });
-    ChangedPieces { ranges, words }
+    // The chunks that found the lock taken: their compares, waiting for
+    // the writer (a snapshot being taken) to let go.
+    for (idx, retry) in blocked.iter().enumerate() {
+        if !retry.load(Ordering::Relaxed) {
+            continue;
+        }
+        let chunk = &chunks[idx];
+        let snapshots = chunk
+            .shadow
+            .before
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !compare(chunk, &snapshots) {
+            serial[chunk.index].store(true, Ordering::Relaxed);
+        }
+    }
+    ChangedPieces {
+        ranges,
+        words,
+        serial,
+    }
 }
 
 /// The copy-back's unit: title memory is compared, read and written back
@@ -6457,7 +6548,7 @@ mod tests {
         /// The snapshot mirrors the copy holds, for submissions in flight
         /// or kept for the next.
         pub(crate) fn snapshots(&self) -> usize {
-            let snapshots = self.before.lock().unwrap();
+            let snapshots = self.before.read().unwrap();
             snapshots.live.len() + snapshots.spare.len()
         }
 
@@ -7456,21 +7547,21 @@ mod tests {
         let shadow = find(window as u64, (2 * PAGE) as u64).expect("a host copy");
         shadow.update(window, 2 * PAGE);
         let counts = |s: &Shadow| {
-            let snapshots = s.before.lock().unwrap();
+            let snapshots = s.before.read().unwrap();
             (snapshots.live.len(), snapshots.spare.len())
         };
         let (a, b) = (submission(), submission());
         shadow.writing(a, window, PAGE);
         shadow.writing(b, window + PAGE, PAGE);
         assert_eq!(counts(&shadow), (2, 0), "one mirror each");
-        let held = shadow.before.lock().unwrap().live[0].mirror.bytes.as_ptr();
+        let held = shadow.before.read().unwrap().live[0].mirror.bytes.as_ptr();
         shadow.set_host(window + 0x10, 4, 0x61);
         assert_eq!(shadow.copy_back(a, window, PAGE), 4);
         assert_eq!(counts(&shadow), (1, 1), "a's mirror kept");
         let next = submission();
         shadow.writing(next, window, PAGE);
         assert_eq!(counts(&shadow), (2, 0));
-        let snapshots = shadow.before.lock().unwrap();
+        let snapshots = shadow.before.read().unwrap();
         let taken = snapshots
             .live
             .iter()
@@ -8956,10 +9047,9 @@ mod tests {
     }
 
     #[test]
-    fn wide_scan_falls_back_for_overlapping_ranges_or_a_held_snapshot() {
-        let Some(_gpu) = crate::testgpu::device(
-            "wide_scan_falls_back_for_overlapping_ranges_or_a_held_snapshot",
-        ) else {
+    fn wide_scan_falls_back_for_overlapping_ranges() {
+        let Some(_gpu) = crate::testgpu::device("wide_scan_falls_back_for_overlapping_ranges")
+        else {
             return;
         };
         let buffer = crate::testgpu::TitleBuffer::new(2 * PAGE);
@@ -8970,11 +9060,8 @@ mod tests {
         shadow.writing(id, base, 2 * PAGE);
         shadow.set_host(base + PAGE - 1, 2, 0xb7);
         let whole = [(shadow.clone(), base, 2 * PAGE)];
-        {
-            let _held = lock(&shadow.before);
-            assert!(find_pieces(id, &whole).words.is_empty());
-        }
         let found = find_pieces(id, &whole);
+        assert!(!found.serial[0].load(Ordering::Relaxed));
         assert_eq!(found.words.len(), 1);
         assert_eq!(found.words[0].load(Ordering::Relaxed), 0b11);
 
@@ -8986,6 +9073,51 @@ mod tests {
         assert_eq!(copy_back_all_with(id, &overlapping, true), 2);
         assert_eq!(title(base + PAGE - 2, 4), [0, 0xb7, 0xb7, 0]);
         assert!(shadow.busy().iter().all(|b| b.submission != id));
+    }
+
+    /// A chunk that finds its copy's snapshot lock held for writing (a
+    /// submission's snapshot being taken) does not land its range serially:
+    /// the scan retries the chunk with a blocking read once the workers are
+    /// done, and the range's bits say what the GPU changed. (A serial
+    /// fallback would compare the range's chunks again, one piece at a
+    /// time, discarding the ones already compared.)
+    #[test]
+    fn a_chunk_blocked_by_a_held_snapshot_retries_with_a_blocking_read() {
+        let test = "shadow::tests::a_chunk_blocked_by_a_held_snapshot_retries_with_a_blocking_read";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let buffer = crate::testgpu::TitleBuffer::new(2 * PAGE);
+        let shadow = buffer.shadow();
+        let base = buffer.address() as usize;
+        let id = submission();
+        shadow.update(base, 2 * PAGE);
+        shadow.writing(id, base, 2 * PAGE);
+        shadow.set_host(base + PAGE - 1, 2, 0xb7);
+        let whole = [(shadow.clone(), base, 2 * PAGE)];
+        // The snapshot lock held for writing while the scan runs, from a
+        // thread of its own: the scan's chunks find it taken (WouldBlock),
+        // and the retry waits for it (blocking) after the workers are done.
+        let (held, is_holding) = std::sync::mpsc::channel();
+        let (let_go, waiting) = std::sync::mpsc::channel();
+        let locker = Arc::clone(&shadow);
+        let holder = std::thread::spawn(move || {
+            let _guard = locker.before.write().unwrap();
+            held.send(()).unwrap();
+            waiting.recv().unwrap();
+        });
+        is_holding.recv().unwrap();
+        let scan = std::thread::spawn(move || find_pieces(id, &whole));
+        // The workers run against the held lock; let go once they have.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let_go.send(()).unwrap();
+        let found = scan.join().unwrap();
+        holder.join().unwrap();
+        // The retry compared the chunk: no serial fallback, and the bits
+        // say which pieces the GPU changed.
+        assert!(!found.serial[0].load(Ordering::Relaxed));
+        assert_eq!(found.words.len(), 1);
+        assert_eq!(found.words[0].load(Ordering::Relaxed), 0b11);
     }
 
     /// A title write into a page GPU work in flight writes, which the GPU
@@ -9913,5 +10045,43 @@ mod tests {
         assert_eq!(bytes_wide, bytes_seq);
         assert!(bytes_wide > 0);
         assert_eq!(m_wide.bytes[..], m_seq.bytes[..]);
+    }
+
+    /// Two submissions in flight over the same copy: the later one's
+    /// copy-back uses its own snapshot, keeps the bytes the first one
+    /// landed (the title wins where it already moved) and does not land
+    /// the same pieces twice — the chunk scan has to find the copied
+    /// submission's entry among the snapshots still live.
+    #[test]
+    fn copy_back_of_a_later_submission_uses_its_own_snapshot() {
+        let test = "shadow::tests::copy_back_of_a_later_submission_uses_its_own_snapshot";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = 4 * PAGE;
+        let buf = crate::testgpu::TitleBuffer::new(total_len);
+        let shadow = buf.shadow();
+        let base = buf.address() as usize;
+        assert_eq!(shadow.update(base, total_len), total_len);
+        // Two submissions in flight, each with a live snapshot of the copy.
+        let first = submission();
+        shadow.writing(first, base, total_len);
+        let second = submission();
+        shadow.writing(second, base, total_len);
+        assert_eq!(shadow.snapshots(), 2);
+        // The first submission's shaders write a piece: the copy-back lands
+        // it from its own snapshot.
+        shadow.set_host(base + PAGE, 8, 0x11);
+        assert!(copy_back_all(first, &[(shadow.clone(), base, total_len)]) > 0);
+        assert_eq!(shadow.host_bytes(base + PAGE, 8), [0x11u8; 8]);
+        // The second's shaders write another piece. Its snapshot predates
+        // the first's landed bytes: those must not be written back again —
+        // the title wins where it already moved.
+        shadow.set_host(base + 2 * PAGE, 8, 0x22);
+        assert!(copy_back_all(second, &[(shadow.clone(), base, total_len)]) > 0);
+        assert_eq!(shadow.host_bytes(base + PAGE, 8), [0x11u8; 8]);
+        assert_eq!(shadow.host_bytes(base + 2 * PAGE, 8), [0x22u8; 8]);
+        assert_eq!(title(base + PAGE, 8), [0x11u8; 8]);
+        assert_eq!(title(base + 2 * PAGE, 8), [0x22u8; 8]);
     }
 }
