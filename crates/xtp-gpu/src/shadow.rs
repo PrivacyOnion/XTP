@@ -111,20 +111,39 @@ pub(crate) struct Shadow {
     looked: [std::sync::atomic::AtomicU64; 5],
 }
 
+/// The CPU side of a copy in the card's memory ([`Card`]): either a D3D12
+/// system-memory buffer the GPU reads uploads from, or a plain host heap
+/// (ported from vix0e0e/VIctory-LITE, GPL-3.0, `shadow.rs` `CardCpu`): a
+/// heap keeps the copy's CPU side out of WDDM's `NON_LOCAL` shared GPU
+/// memory, whose segment pressure a 16 GiB host runs into, and the
+/// uploaded ranges then go through one shared upload buffer at a time
+/// instead.
+enum CardCpu {
+    /// A D3D12 buffer in system memory, which `Shadow::data` maps.
+    Gpu(ID3D12Resource),
+    /// Plain host heap of the copy's bytes, which `Shadow::data` points
+    /// into. Uploads copy its uploaded ranges into one upload buffer on the
+    /// CPU first, so the same in-flight notes (`Card::uploading`) guard the
+    /// copying against a refresh overwriting the heap as guard a
+    /// [`CardCpu::Gpu`] side's staging against `CopyBufferRegion`.
+    Cpu(#[allow(dead_code)] Box<[u8]>),
+}
+
 /// What a copy in the card's memory ([`cards`]) has beside
 /// `Shadow::buffer`, which is in the card's memory then.
 ///
-/// Its CPU side (`staging`, which `Shadow::data` maps) holds title memory
-/// as refreshes took it and copy-backs merged it. The card side equals it
-/// but where shaders of a submission not copied back yet wrote, once
-/// `dirty` has gone up: a refresh leaves those ranges alone (as it leaves
-/// a system memory copy's), and so does every other write into the CPU
-/// side. So the CPU side over a range a submission declares is the card
-/// side's bytes from before its shaders ran, the "before" of the three-way
-/// merge, without a snapshot.
+/// Its CPU side (`staging`, which `Shadow::data` maps or points into)
+/// holds title memory as refreshes took it and copy-backs merged it. The
+/// card side equals it but where shaders of a submission not copied back
+/// yet wrote, once `dirty` has gone up: a refresh leaves those ranges
+/// alone (as it leaves a system memory copy's), and so does every other
+/// write into the CPU side. So the CPU side over a range a submission
+/// declares is the card side's bytes from before its shaders ran, the
+/// "before" of the three-way merge, without a snapshot.
 struct Card {
-    /// The CPU's side, in system memory.
-    staging: ID3D12Resource,
+    /// The CPU's side: a D3D12 buffer in system memory, or a plain host
+    /// heap ([`CardCpu`]).
+    staging: CardCpu,
     /// System memory, mapped at `after_data`, where the card copies what a
     /// submission's GPU work wrote, at its offsets in the copy: the pieces
     /// whose hash changed, and the destinations of its GPU copies.
@@ -134,8 +153,10 @@ struct Card {
     /// it goes up before the next submission's lists. Ranges refreshes
     /// copied, and the title's bytes a copy-back's merge kept.
     dirty: Mutex<Vec<(usize, usize)>>,
-    /// `CopyBufferRegion` uploads currently reading `staging` on the GPU, as
-    /// `(host_fence, from, to)` offsets in the copy.
+    /// Uploads currently reading the CPU side on the GPU (`CopyBufferRegion`
+    /// from a [`CardCpu::Gpu`] side) or on the CPU (the copying into an
+    /// upload buffer from a [`CardCpu::Cpu`] side's heap, until the list has
+    /// run), as `(host_fence, from, to)` offsets in the copy.
     uploading: Mutex<Vec<(u64, usize, usize)>>,
     /// The work of submissions not copied back yet on this copy.
     parts: Mutex<Vec<Part>>,
@@ -4412,16 +4433,30 @@ pub(crate) fn card_summary() -> Option<String> {
     ))
 }
 
-/// The card side of a copy of `size` bytes whose CPU side is `staging`,
-/// and the rest of its [`Card`], if the copy is to be in the card's memory:
-/// [`cards`] is on, `size` is within [`card_limits`] and below 4 GiB (the
-/// card's passes count in 32 bits), and the card's passes could be made
-/// ([`work`]).
-fn card_for(
-    host: &crate::host::Host,
-    size: u64,
-    staging: &ID3D12Resource,
-) -> Option<(ID3D12Resource, Card)> {
+/// Whether copies in the card's memory may keep their CPU side in plain
+/// host heap memory ([`CardCpu::Cpu`]) instead of a D3D12 system-memory
+/// buffer (ported from vix0e0e/VIctory-LITE, GPL-3.0, `card_cpu_heap_ok`):
+/// a heap stays out of WDDM's shared GPU memory, so the card buffers' CPU
+/// sides stop weighing on the shared segment the pressure guard
+/// ([`crate::host::pressure`]) watches.
+fn card_cpu_heap_ok() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| card_cpu_heap_for(std::env::var_os("XTP_CARD_CPU_HEAP").as_deref()))
+}
+
+/// [`card_cpu_heap_ok`] for `XTP_CARD_CPU_HEAP`'s value: on by default,
+/// off when the setting says `0`.
+fn card_cpu_heap_for(text: Option<&std::ffi::OsStr>) -> bool {
+    text.is_none_or(|v| v != "0")
+}
+
+/// The card side of a copy of `size` bytes, its CPU side's bytes' pointer,
+/// and the rest of its [`Card`], if the copy is to be in the card's
+/// memory: [`cards`] is on, `size` is within [`card_limits`] and below
+/// 4 GiB (the card's passes count in 32 bits), and the card's passes could
+/// be made ([`work`]). The CPU side is a plain heap when
+/// [`card_cpu_heap_ok`], else a D3D12 system-memory buffer.
+fn card_for(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8, Card)> {
     let (least, most) = card_limits();
     if !cards() || size < least || size > 0xFFFF_0000 {
         return None;
@@ -4456,8 +4491,23 @@ fn card_for(
         CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     };
+    let (staging, data) = if card_cpu_heap_ok() {
+        // The CPU side is a plain heap: bytes on the normal heap, not in
+        // WDDM's shared memory (ported from vix0e0e/VIctory-LITE, GPL-3.0).
+        let mut heap = vec![0u8; size as usize].into_boxed_slice();
+        let data = heap.as_mut_ptr();
+        (CardCpu::Cpu(heap), data)
+    } else {
+        match host.shared_buffer(size) {
+            Some((staging, data)) => (CardCpu::Gpu(staging), data),
+            None => {
+                CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+                return None;
+            }
+        }
+    };
     let card = Card {
-        staging: staging.clone(),
+        staging,
         after,
         after_data,
         // The card side's bytes are undefined until the CPU side's have
@@ -4467,7 +4517,7 @@ fn card_for(
         parts: Mutex::default(),
         bytes: size,
     };
-    Some((buffer, card))
+    Some((buffer, data, card))
 }
 
 impl Part {
@@ -5087,6 +5137,9 @@ struct Slot {
     /// `CopyBufferRegion` upload ranges awaiting `cards_submitted` so
     /// `Card::uploading` can record the submission's fence.
     uploads: Vec<SlotUpload>,
+    /// Upload buffers of heap-backed CPU sides ([`CardCpu::Cpu`]), which the
+    /// last plan's first list reads, kept until it has run.
+    kept: Vec<ID3D12Resource>,
     /// The copies its last plan's lists name, kept until they have run.
     keep: Vec<Arc<Shadow>>,
 }
@@ -5200,6 +5253,7 @@ impl CardWork {
         for i in 0..self.slots.len() {
             if self.free(i) {
                 self.slots[i].keep.clear();
+                self.slots[i].kept.clear();
             }
         }
     }
@@ -5334,18 +5388,15 @@ impl CardWork {
         let slot = &self.slots[i];
         let mut up = None;
         let mut back = None;
+        let mut kept = Vec::new();
         // SAFETY: the slot's lists are not running (it is free); live
         // buffers (kept until the lists have run), ranges inside them.
         unsafe {
             if first {
-                up = Some(self.record_first(
-                    &slot.lists[0],
-                    &jobs,
-                    records_at,
-                    pairs_at,
-                    2 * i,
-                    ticket,
-                )?);
+                let (list, mut buffers) =
+                    self.record_first(&slot.lists[0], &jobs, records_at, pairs_at, 2 * i, ticket)?;
+                kept.append(&mut buffers);
+                up = Some(list);
             }
             if last {
                 back =
@@ -5388,6 +5439,7 @@ impl CardWork {
             SlotFence::Unfenced
         };
         slot.uploads = uploads;
+        slot.kept = kept;
         slot.keep = jobs.into_iter().map(|j| j.shadow).collect();
         Ok(CardLists {
             first: up.and_then(|l| l.cast().ok()),
@@ -5416,6 +5468,7 @@ impl CardWork {
                     parts: 0,
                     fence: SlotFence::Unfenced,
                     uploads: Vec::new(),
+                    kept: Vec::new(),
                     keep: Vec::new(),
                 });
                 self.slots.len() - 1
@@ -5424,6 +5477,7 @@ impl CardWork {
         let slot = &mut self.slots[i];
         // Its lists have run: what they named may go.
         slot.keep.clear();
+        slot.kept.clear();
         slot.uploads.clear();
         if slot.records.as_ref().is_none_or(|r| r.2 < records) {
             let n = records.max(2048).next_power_of_two();
@@ -5470,7 +5524,10 @@ impl CardWork {
     /// [`SCATTER_PASS`] for short aligned runs), then the pieces are hashed.
     /// The card sides start in the common state (buffers decay to it between
     /// `ExecuteCommandLists`) and end in it, as the title's lists after it
-    /// take them.
+    /// take them. A heap-backed CPU side ([`CardCpu::Cpu`]) the GPU cannot
+    /// read: its uploaded ranges are copied on the CPU into one upload
+    /// buffer first, which comes back with the list to keep alive until it
+    /// has run.
     ///
     /// # Safety
     ///
@@ -5485,12 +5542,13 @@ impl CardWork {
         pairs: Option<u64>,
         mark: usize,
         ticket: u32,
-    ) -> windows::core::Result<ID3D12GraphicsCommandList> {
+    ) -> windows::core::Result<(ID3D12GraphicsCommandList, Vec<ID3D12Resource>)> {
         let (common, dest, uav) = (
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         );
+        let mut kept = Vec::new();
         // SAFETY: as the caller vouches.
         unsafe {
             allocator.Reset()?;
@@ -5500,9 +5558,46 @@ impl CardWork {
                 let Some(card) = &job.shadow.card else {
                     continue;
                 };
-                for &(a, b) in &job.uploads {
-                    let (at, n) = (a as u64, (b - a) as u64);
-                    list.CopyBufferRegion(&job.shadow.buffer, at, &card.staging, at, n);
+                match &card.staging {
+                    CardCpu::Gpu(staging) => {
+                        for &(a, b) in &job.uploads {
+                            let (at, n) = (a as u64, (b - a) as u64);
+                            list.CopyBufferRegion(&job.shadow.buffer, at, staging, at, n);
+                        }
+                    }
+                    CardCpu::Cpu(_) => {
+                        // The GPU cannot read a plain heap: the uploaded
+                        // ranges go into one upload buffer first
+                        // (ported from vix0e0e/VIctory-LITE, GPL-3.0, whose
+                        // sends take the CPU sides' bytes the same way). The
+                        // copy would leave the card side short of the title's
+                        // bytes: without the buffer the run ends.
+                        let bytes: u64 = job.uploads.iter().map(|&(a, b)| (b - a) as u64).sum();
+                        let Some((upload, data)) =
+                            crate::host::host().and_then(|h| h.upload_buffer(bytes))
+                        else {
+                            return Err(windows::core::Error::empty());
+                        };
+                        crate::host::name(&upload, || "card uploads from a heap CPU side".into());
+                        let mut at = 0usize;
+                        for &(a, b) in &job.uploads {
+                            let n = b - a;
+                            // SAFETY: inside the heap, which holds the copy's
+                            // whole size, and inside the upload buffer, which
+                            // holds every uploaded range.
+                            std::ptr::copy_nonoverlapping(job.shadow.data.add(a), data.add(at), n);
+                            // SAFETY: live buffers, ranges inside both.
+                            list.CopyBufferRegion(
+                                &job.shadow.buffer,
+                                a as u64,
+                                &upload,
+                                at as u64,
+                                n as u64,
+                            );
+                            at += n;
+                        }
+                        kept.push(upload);
+                    }
                 }
                 let then = if job.pair_count > 0 || !job.spans.is_empty() {
                     uav
@@ -5557,7 +5652,7 @@ impl CardWork {
             self.mark(list, mark, ticket);
             list.Close()?;
         }
-        Ok(list.clone())
+        Ok((list.clone(), kept))
     }
 
     /// The plan's last list, after the submission's: its shaders' writes
@@ -5821,16 +5916,20 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Shaders write some buffers (unordered access), so not upload memory.
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
-    let (staging, data) = host.shared_buffer(size)?;
-    crate::host::name(&staging, || format!("title buffer {:#x}+{len:#x}", key.0));
-    let (buffer, card) = match card_for(host, size, &staging) {
-        Some((buffer, card)) => {
+    // The copy's CPU side is a plain heap when a carded one is made
+    // ([`card_cpu_heap_ok`]), keeping it out of WDDM's shared GPU memory.
+    let (buffer, data, card) = match card_for(host, size) {
+        Some((buffer, data, card)) => {
             crate::host::name(&buffer, || {
                 format!("title buffer {:#x}+{len:#x} on the card", key.0)
             });
-            (buffer, Some(card))
+            (buffer, data, Some(card))
         }
-        None => (staging, None),
+        None => {
+            let (staging, data) = host.shared_buffer(size)?;
+            crate::host::name(&staging, || format!("title buffer {:#x}+{len:#x}", key.0));
+            (staging, data, None)
+        }
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -7075,7 +7174,7 @@ mod tests {
         // SAFETY: `buffer` is live on `host`.
         let gpu_addr = unsafe { buffer.GetGPUVirtualAddress() };
         let card = Card {
-            staging,
+            staging: CardCpu::Gpu(staging),
             after,
             after_data,
             dirty: Mutex::default(),
@@ -7125,6 +7224,90 @@ mod tests {
         let parts = lock(&card.parts);
         assert_eq!(parts.len(), 1);
         assert!(parts[0].spans.iter().all(|&(_, _, i)| !parts[0].changed(i)));
+    }
+
+    /// [`card_cpu_heap_for`], for `XTP_CARD_CPU_HEAP`'s text.
+    #[test]
+    fn card_cpu_heap_defaults_on_and_zero_turns_it_off() {
+        assert!(card_cpu_heap_for(None));
+        assert!(card_cpu_heap_for(Some(std::ffi::OsStr::new(""))));
+        assert!(card_cpu_heap_for(Some(std::ffi::OsStr::new("1"))));
+        assert!(!card_cpu_heap_for(Some(std::ffi::OsStr::new("0"))));
+    }
+
+    /// A copy in the card's memory with a plain heap CPU side
+    /// ([`CardCpu::Cpu`], ported from vix0e0e/VIctory-LITE, GPL-3.0):
+    /// uploads go through an upload buffer, and the card side's bytes land
+    /// as with a D3D12 system-memory CPU side.
+    #[test]
+    fn card_uploads_of_a_heap_cpu_side_go_through_an_upload_buffer() {
+        let test = "shadow::tests::card_uploads_of_a_heap_cpu_side_go_through_an_upload_buffer";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let mut work = CardWork::new(host).expect("card work");
+        const SIZE: u64 = 1 << 16;
+        let buffer = crate::host::buffers::card_buffer(&host.device, SIZE).expect("card buffer");
+        let (after, after_data) = host.shared_buffer(SIZE).expect("after buffer");
+        // SAFETY: `buffer` is live on `host`.
+        let gpu_addr = unsafe { buffer.GetGPUVirtualAddress() };
+        // The heap CPU side: bytes on the normal heap, not a D3D12 buffer.
+        let mut heap = vec![0u8; SIZE as usize].into_boxed_slice();
+        let data = heap.as_mut_ptr();
+        let card = Card {
+            staging: CardCpu::Cpu(heap),
+            after,
+            after_data,
+            dirty: Mutex::default(),
+            uploading: Mutex::default(),
+            parts: Mutex::default(),
+            bytes: SIZE,
+        };
+        let shadow = Arc::new(Shadow::new(
+            buffer,
+            data,
+            gpu_addr,
+            0x2_0000_0000,
+            SIZE,
+            Some(card),
+        ));
+        let uploads = vec![(0, 16), (128, 384), (512, 516), (1001, 1013), (2048, 2560)];
+        let mut expected = vec![0u8; 4096];
+        for (idx, &(a, b)) in uploads.iter().enumerate() {
+            for (off, byte) in (a..b).enumerate() {
+                let val = ((idx * 37 + off) % 251) as u8 + 1;
+                expected[byte] = val;
+                // SAFETY: `byte < 4096 <= SIZE` is inside the heap.
+                unsafe { data.add(byte).write(val) };
+            }
+        }
+        let job = Job {
+            shadow: shadow.clone(),
+            uploads,
+            spans: vec![(0, 64), (1000, 1024)],
+            fetches: vec![(0, 4096)],
+            first_span: 0,
+            first_fetch: 0,
+            first_pair: 0,
+            pair_count: 0,
+        };
+        let planned = work.plan(1, vec![job]);
+        let lists = [planned.first, planned.last];
+        // SAFETY: both lists are closed and keep their resources alive via `slot.keep`.
+        unsafe { host.queue().ExecuteCommandLists(&lists) };
+        host.submit(&[]);
+        host.drain();
+
+        // SAFETY: `after` finished copying before `drain()` returned.
+        let actual = unsafe { std::slice::from_raw_parts(after_data, 4096) };
+        assert_eq!(actual, &expected[..]);
+        let card = shadow.card.as_ref().expect("card state");
+        let parts = lock(&card.parts);
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].spans.iter().all(|&(_, _, i)| !parts[0].changed(i)));
+        // The CPU side stayed a plain heap.
+        assert!(matches!(card.staging, CardCpu::Cpu(_)));
     }
 
     /// An upload-only card plan (`parts == 0`) must stay pinned until the host
