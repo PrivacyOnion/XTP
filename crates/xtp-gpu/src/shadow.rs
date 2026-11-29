@@ -2064,8 +2064,10 @@ pub(crate) fn copy_back_all_with(
 struct ChangedPieces {
     ranges: Vec<std::ops::Range<usize>>,
     words: Vec<AtomicU64>,
-    /// Ranges a chunk could not scan (another thread held the snapshot
-    /// lock): they compare as they land, one piece at a time.
+    /// Ranges a chunk could not scan (its submission's snapshot is gone or
+    /// lacks its bytes): they compare as they land, one piece at a time.
+    /// A chunk that only found the snapshot lock held for writing does not
+    /// mark its range: the scan retried it with a blocking read.
     serial: Vec<AtomicBool>,
 }
 
@@ -2075,7 +2077,10 @@ struct ChangedPieces {
 /// for its own compare: the compares of a copy run side by side, and a
 /// submission preparing on another thread takes the lock for writing
 /// between chunks, instead of behind the whole scan of every range. A
-/// chunk that finds the lock taken for writing compares as it lands.
+/// chunk that finds the lock taken for writing retries with a blocking
+/// read once the workers are done (its range's compared chunks keep their
+/// bits); a chunk whose submission's snapshot is gone or lacks its bytes
+/// compares as it lands.
 fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> ChangedPieces {
     use std::sync::TryLockError;
     let mut indices: Vec<_> = (0..back.len()).collect();
@@ -2162,28 +2167,19 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
 
     let words: Vec<_> = (0..total_words).map(|_| AtomicU64::new(0)).collect();
     let serial: Vec<_> = (0..back.len()).map(|_| AtomicBool::new(false)).collect();
-    crate::workers::each_wide(chunks.len(), &|idx| {
-        let chunk = &chunks[idx];
-        // One snapshot lock per chunk (256 pieces at most). The snapshot
-        // lives until this submission's last range lands, which follows
-        // the scan, and its bytes, once taken, keep their value; the lock
-        // only keeps a concurrent `writing_by` from moving `live` or
-        // covering gaps while this chunk reads the mirror.
-        let snapshots = match chunk.shadow.before.try_read() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                serial[chunk.index].store(true, Ordering::Relaxed);
-                return;
-            }
-        };
+    // The chunks whose snapshot lock was held for writing: retried below,
+    // with a blocking read, once the workers are done.
+    let blocked: Vec<_> = (0..chunks.len()).map(|_| AtomicBool::new(false)).collect();
+    // One chunk's compare: the bits of its pieces that differ from its
+    // submission's snapshot, into `words`. False when the submission's
+    // snapshot is gone or lacks the chunk's bytes (the caller compares the
+    // range as it lands).
+    let compare = |chunk: &ScanChunk, snapshots: &Snapshots| -> bool {
         let Some(snapshot) = snapshots.live.iter().find(|b| b.submission == submission) else {
-            serial[chunk.index].store(true, Ordering::Relaxed);
-            return;
+            return false;
         };
         if !snapshot.has_bytes(chunk.from, chunk.to) {
-            serial[chunk.index].store(true, Ordering::Relaxed);
-            return;
+            return false;
         }
         // SAFETY: the declaration covers this mapped range. Its GPU
         // fence has passed, refreshes skip busy bytes, and the timeline
@@ -2216,7 +2212,47 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
             rem -= bits;
         }
         debug_assert_eq!(byte_at, span);
+        true
+    };
+    crate::workers::each_wide(chunks.len(), &|idx| {
+        let chunk = &chunks[idx];
+        // One snapshot lock per chunk (256 pieces at most). The snapshot
+        // lives until this submission's last range lands, which follows
+        // the scan, and its bytes, once taken, keep their value; the lock
+        // only keeps a concurrent `writing_by` from moving `live` or
+        // covering gaps while this chunk reads the mirror.
+        let snapshots = match chunk.shadow.before.try_read() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                // The lock is held for writing (a submission's snapshot
+                // being taken): retry this chunk after the workers, with
+                // a blocking read, instead of landing its whole range
+                // serially — the range's compared chunks keep their bits.
+                blocked[idx].store(true, Ordering::Relaxed);
+                return;
+            }
+        };
+        if !compare(chunk, &snapshots) {
+            serial[chunk.index].store(true, Ordering::Relaxed);
+        }
     });
+    // The chunks that found the lock taken: their compares, waiting for
+    // the writer (a snapshot being taken) to let go.
+    for (idx, retry) in blocked.iter().enumerate() {
+        if !retry.load(Ordering::Relaxed) {
+            continue;
+        }
+        let chunk = &chunks[idx];
+        let snapshots = chunk
+            .shadow
+            .before
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !compare(chunk, &snapshots) {
+            serial[chunk.index].store(true, Ordering::Relaxed);
+        }
+    }
     ChangedPieces {
         ranges,
         words,
@@ -9011,10 +9047,9 @@ mod tests {
     }
 
     #[test]
-    fn wide_scan_falls_back_for_overlapping_ranges_or_a_held_snapshot() {
-        let Some(_gpu) = crate::testgpu::device(
-            "wide_scan_falls_back_for_overlapping_ranges_or_a_held_snapshot",
-        ) else {
+    fn wide_scan_falls_back_for_overlapping_ranges() {
+        let Some(_gpu) = crate::testgpu::device("wide_scan_falls_back_for_overlapping_ranges")
+        else {
             return;
         };
         let buffer = crate::testgpu::TitleBuffer::new(2 * PAGE);
@@ -9025,14 +9060,6 @@ mod tests {
         shadow.writing(id, base, 2 * PAGE);
         shadow.set_host(base + PAGE - 1, 2, 0xb7);
         let whole = [(shadow.clone(), base, 2 * PAGE)];
-        {
-            let _held = shadow.before.write().unwrap();
-            let held = find_pieces(id, &whole);
-            // A chunk that finds the lock taken for writing leaves its bits
-            // unset: the range compares as it lands.
-            assert!(held.serial[0].load(Ordering::Relaxed));
-            assert!(held.words.iter().all(|w| w.load(Ordering::Relaxed) == 0));
-        }
         let found = find_pieces(id, &whole);
         assert!(!found.serial[0].load(Ordering::Relaxed));
         assert_eq!(found.words.len(), 1);
@@ -9046,6 +9073,51 @@ mod tests {
         assert_eq!(copy_back_all_with(id, &overlapping, true), 2);
         assert_eq!(title(base + PAGE - 2, 4), [0, 0xb7, 0xb7, 0]);
         assert!(shadow.busy().iter().all(|b| b.submission != id));
+    }
+
+    /// A chunk that finds its copy's snapshot lock held for writing (a
+    /// submission's snapshot being taken) does not land its range serially:
+    /// the scan retries the chunk with a blocking read once the workers are
+    /// done, and the range's bits say what the GPU changed. (A serial
+    /// fallback would compare the range's chunks again, one piece at a
+    /// time, discarding the ones already compared.)
+    #[test]
+    fn a_chunk_blocked_by_a_held_snapshot_retries_with_a_blocking_read() {
+        let test = "shadow::tests::a_chunk_blocked_by_a_held_snapshot_retries_with_a_blocking_read";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let buffer = crate::testgpu::TitleBuffer::new(2 * PAGE);
+        let shadow = buffer.shadow();
+        let base = buffer.address() as usize;
+        let id = submission();
+        shadow.update(base, 2 * PAGE);
+        shadow.writing(id, base, 2 * PAGE);
+        shadow.set_host(base + PAGE - 1, 2, 0xb7);
+        let whole = [(shadow.clone(), base, 2 * PAGE)];
+        // The snapshot lock held for writing while the scan runs, from a
+        // thread of its own: the scan's chunks find it taken (WouldBlock),
+        // and the retry waits for it (blocking) after the workers are done.
+        let (held, is_holding) = std::sync::mpsc::channel();
+        let (let_go, waiting) = std::sync::mpsc::channel();
+        let locker = Arc::clone(&shadow);
+        let holder = std::thread::spawn(move || {
+            let _guard = locker.before.write().unwrap();
+            held.send(()).unwrap();
+            waiting.recv().unwrap();
+        });
+        is_holding.recv().unwrap();
+        let scan = std::thread::spawn(move || find_pieces(id, &whole));
+        // The workers run against the held lock; let go once they have.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let_go.send(()).unwrap();
+        let found = scan.join().unwrap();
+        holder.join().unwrap();
+        // The retry compared the chunk: no serial fallback, and the bits
+        // say which pieces the GPU changed.
+        assert!(!found.serial[0].load(Ordering::Relaxed));
+        assert_eq!(found.words.len(), 1);
+        assert_eq!(found.words[0].load(Ordering::Relaxed), 0b11);
     }
 
     /// A title write into a page GPU work in flight writes, which the GPU
