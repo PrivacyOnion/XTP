@@ -1826,16 +1826,17 @@ pub(crate) fn emergency_reclaim() {
     {
         return;
     }
-    let dropped = (
-        pool(&SPARE_ALLOCATORS).drain(..).count(),
-        pool(&SPARE_PRELUDES).drain(..).count(),
-        pool(&SPARE_SCRATCH).drain(..).count(),
-    );
-    if dropped != (0, 0, 0) {
+    // One pool at a time: three guards held together would work (all
+    // leaf locks, always taken in this order) and interlock the first
+    // future taker of another order.
+    let dropped = pool(&SPARE_ALLOCATORS).drain(..).count();
+    let preludes = pool(&SPARE_PRELUDES).drain(..).count();
+    let chunks = pool(&SPARE_SCRATCH).drain(..).count();
+    if (dropped, preludes, chunks) != (0, 0, 0) {
         tracing::info!(
-            allocators = dropped.0,
-            preludes = dropped.1,
-            scratch_chunks = dropped.2,
+            allocators = dropped,
+            preludes,
+            scratch_chunks = chunks,
             "parked host memory reclaimed under memory pressure"
         );
     }
