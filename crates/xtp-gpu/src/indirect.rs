@@ -723,7 +723,7 @@ fn bound_with(
                 (count.map(|(b, _)| b), writes.revisions[1]),
             ] {
                 if let Some(b) = b
-                    && runs.ordered.insert(b.as_raw() as usize, revision) != Some(revision)
+                    && barrier_due(&mut runs.ordered, b.as_raw() as usize, revision)
                 {
                     barriers.push(uav_barrier(b));
                 }
@@ -887,6 +887,23 @@ fn uav_barrier(buffer: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Whether the opening unordered access barrier of a clamp run on buffer
+/// `id` is due for write revision `revision`: a revision the list has not
+/// ordered yet. A buffer's first revision 0 orders nothing — nothing in
+/// this list wrote it (the queue already orders earlier lists' writes, and
+/// the CPU ordered the submission's before), so no barrier; later, a
+/// revision different from the last ordered one asks for one.
+fn barrier_due(
+    ordered: &mut std::collections::HashMap<usize, u64>,
+    id: usize,
+    revision: u64,
+) -> bool {
+    match ordered.insert(id, revision) {
+        Some(previous) => previous != revision,
+        None => revision != 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,6 +944,27 @@ mod tests {
         assert!(!rest_from(Some(OsStr::new("0"))));
         assert!(!rest_from(Some(OsStr::new("true"))));
         assert!(rest_from(Some(OsStr::new("1"))));
+    }
+
+    /// A list's first run orders a buffer with no recorded write without a
+    /// barrier; a written buffer, and a revision changed after the fact,
+    /// ask for one (`bound_with`).
+    #[test]
+    fn the_first_run_of_an_unwritten_buffer_needs_no_barrier() {
+        let mut ordered = std::collections::HashMap::new();
+        // Nothing wrote the arguments in this list: no barrier.
+        assert!(!super::barrier_due(&mut ordered, 1, 0));
+        // A write recorded since: a barrier, then nothing while the
+        // revision stays.
+        assert!(super::barrier_due(&mut ordered, 1, 1));
+        assert!(!super::barrier_due(&mut ordered, 1, 1));
+        assert!(super::barrier_due(&mut ordered, 1, 2));
+        assert!(!super::barrier_due(&mut ordered, 1, 2));
+        // A second buffer of the same run decides on its own revision.
+        assert!(!super::barrier_due(&mut ordered, 2, 0));
+        assert!(super::barrier_due(&mut ordered, 2, 1));
+        // A revision backwards (a recycled list, fresh counters): barrier.
+        assert!(super::barrier_due(&mut ordered, 2, 0));
     }
 
     /// Clamps `records` records of `kind`, filled by repeating `words`,
