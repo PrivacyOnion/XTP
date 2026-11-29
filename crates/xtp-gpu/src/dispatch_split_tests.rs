@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 use xtp_shader::native::{ComputeIo, StageIo};
 
-fn counting(axis: usize) -> HostPipeline {
+pub(crate) fn counting(axis: usize) -> HostPipeline {
     let (container, template) = crate::shader_cache::wave64_program(false);
     // s0 désigne la table UAV, s1 contient l’unique composante de GroupID demandée.
     // Chaque groupe écrit son identifiant, puis incrémente son compteur de passages.
