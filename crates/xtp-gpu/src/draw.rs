@@ -9159,36 +9159,46 @@ float4 ps(V v) : SV_Target { return v.color; }
         let list = TitleList::new();
         let l = list.host();
         let mut state = State::default();
-        // A constant: set and recorded, then the same: nothing more.
-        state.host_constants(l, false, 2, &[3, 5, 7]);
+        // The made-up arguments go to a list no root signature was ever
+        // set on (the tracker is what the test checks): the layer's
+        // errors about them are expected.
+        crate::testgpu::expect_layer_errors(|| state.host_constants(l, false, 2, &[3, 5, 7]));
         assert_eq!(
             state.host_root_args[0],
             [(2, ComputeRoot::Constants(vec![3, 5, 7]))]
         );
-        state.host_constants(l, false, 2, &[3, 5, 7]);
+        crate::testgpu::expect_layer_errors(|| state.host_constants(l, false, 2, &[3, 5, 7]));
         assert_eq!(
             state.host_root_args[0],
             [(2, ComputeRoot::Constants(vec![3, 5, 7]))],
             "the same constants: nothing more"
         );
         // Another value: set and recorded.
-        state.host_constants(l, false, 2, &[3, 5, 8]);
+        crate::testgpu::expect_layer_errors(|| state.host_constants(l, false, 2, &[3, 5, 8]));
         assert_eq!(
             state.host_root_args[0],
             [(2, ComputeRoot::Constants(vec![3, 5, 8]))]
         );
         // A root view: set and recorded; the same: nothing more; another: set.
-        state.bind_root(l, false, 3, ComputeRoot::Cbv(0x1000));
-        state.bind_root(l, false, 3, ComputeRoot::Cbv(0x1000));
+        crate::testgpu::expect_layer_errors(|| {
+            state.bind_root(l, false, 3, ComputeRoot::Cbv(0x1000))
+        });
+        crate::testgpu::expect_layer_errors(|| {
+            state.bind_root(l, false, 3, ComputeRoot::Cbv(0x1000))
+        });
         assert_eq!(
             state.host_root_args[0].len(),
             2,
             "the identical view: nothing more"
         );
-        state.bind_root(l, false, 3, ComputeRoot::Cbv(0x2000));
+        crate::testgpu::expect_layer_errors(|| {
+            state.bind_root(l, false, 3, ComputeRoot::Cbv(0x2000))
+        });
         assert_eq!(state.host_root_args[0][1], (3, ComputeRoot::Cbv(0x2000)));
         // The compute slot keeps its own apart.
-        state.bind_root(l, true, 3, ComputeRoot::Cbv(0x1000));
+        crate::testgpu::expect_layer_errors(|| {
+            state.bind_root(l, true, 3, ComputeRoot::Cbv(0x1000))
+        });
         assert_eq!(state.host_root_args[1], [(3, ComputeRoot::Cbv(0x1000))]);
         assert_eq!(state.host_root_args[0].len(), 2);
     }
@@ -9260,7 +9270,12 @@ float4 ps(V v) : SV_Target { return v.color; }
             "signature set again: stale arguments forgotten"
         );
         // The series goes on, the signature holds: the recorded arguments hold.
-        state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40));
+        // The made-up view names parameter 1, which the probe signature
+        // does not declare, at an address no view may take: the layer's
+        // errors about it are expected (the tracker is what the test checks).
+        crate::testgpu::expect_layer_errors(|| {
+            state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40))
+        });
         state.bind_pipeline(l, p, false);
         assert_eq!(
             state.host_root_args[0],
@@ -9283,14 +9298,21 @@ float4 ps(V v) : SV_Target { return v.color; }
         let list = TitleList::new();
         let l = list.host();
         let mut state = State::default();
-        state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40));
-        state.bind_root(l, true, 2, ComputeRoot::Srv(0x80));
+        // The made-up views go to a list no root signature was ever set
+        // on (the tracker is what the test checks): the layer's errors
+        // about them are expected.
+        crate::testgpu::expect_layer_errors(|| {
+            state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40))
+        });
+        crate::testgpu::expect_layer_errors(|| state.bind_root(l, true, 2, ComputeRoot::Srv(0x80)));
         state.forget_host();
         assert!(
             state.host_root_args[0].is_empty() && state.host_root_args[1].is_empty(),
             "the pass replaced everything"
         );
-        state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40));
+        crate::testgpu::expect_layer_errors(|| {
+            state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40))
+        });
         assert_eq!(state.host_root_args[0], [(1, ComputeRoot::Cbv(0x40))]);
     }
 
@@ -9306,13 +9328,20 @@ float4 ps(V v) : SV_Target { return v.color; }
         let list = TitleList::new();
         let l = list.host();
         let mut state = state(heap.0);
-        state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40));
+        // The made-up view goes to a list no root signature was ever set
+        // on (the tracker is what the test checks): the layer's errors
+        // about it are expected.
+        crate::testgpu::expect_layer_errors(|| {
+            state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40))
+        });
         heaps(&mut state, l);
         assert!(
             state.host_root_args[0].is_empty(),
             "heaps set: arguments forgotten"
         );
-        state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40));
+        crate::testgpu::expect_layer_errors(|| {
+            state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40))
+        });
         heaps(&mut state, l);
         assert_eq!(
             state.host_root_args[0],
