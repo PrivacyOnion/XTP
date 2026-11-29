@@ -157,6 +157,41 @@ pub(crate) fn video_memory(device: &ID3D12Device) -> Option<(u64, u64)> {
     video_memory_in(device, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
 }
 
+/// The percent of the local video memory budget past which the run is
+/// under pressure (`pressure`): the pool gives its empty heaps back, no
+/// new heap is made and a pass's eviction wakes, instead of waiting for
+/// the budget's change event past 100 %. `XTP_VIDEO_PRESSURE_PCT` (80)
+/// overrides.
+pub(crate) const VIDEO_PRESSURE_PCT: u64 = 80;
+
+/// [`VIDEO_PRESSURE_PCT`], or `XTP_VIDEO_PRESSURE_PCT` (a percent, 1 to
+/// 100). Read once.
+pub(crate) fn pressure_pct() -> u64 {
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| pressure_pct_of(std::env::var("XTP_VIDEO_PRESSURE_PCT").ok().as_deref()))
+}
+
+/// [`pressure_pct`] for the switch's value.
+fn pressure_pct_of(value: Option<&str>) -> u64 {
+    match value.map(str::trim).map(str::parse::<u64>) {
+        Some(Ok(pct)) if (1..=100).contains(&pct) => pct,
+        Some(_) => {
+            tracing::warn!(
+                "XTP_VIDEO_PRESSURE_PCT is not a percent of the budget: the default {VIDEO_PRESSURE_PCT}"
+            );
+            VIDEO_PRESSURE_PCT
+        }
+        None => VIDEO_PRESSURE_PCT,
+    }
+}
+
+/// Whether a process's `usage` of its local video memory is past `pct`
+/// percent of `budget`: under pressure. A budget of none (`0`) is never
+/// under it. Pure, so tests.
+pub(crate) fn under_pressure(budget: u64, usage: u64, pct: u64) -> bool {
+    budget > 0 && usage > budget / 100 * pct
+}
+
 /// As [`video_memory`], for the non-local segment: the system memory the
 /// adapter maps for this process (upload and readback heaps, custom heaps
 /// in system memory, and card memory the driver moved out).
@@ -209,6 +244,28 @@ mod tests {
         let (budget, usage) = video_memory(&host.device).expect("a budget");
         assert!(budget > 0, "{budget}");
         assert!(usage <= 1 << 40, "{usage}");
+    }
+
+    #[test]
+    fn pressure_is_a_percent_of_the_budget() {
+        let budget = 100 << 20;
+        assert!(!under_pressure(budget, 80 << 20, 80));
+        assert!(under_pressure(budget, (80 << 20) + 1, 80));
+        assert!(under_pressure(budget, 100 << 20, 80), "past the budget too");
+        assert!(!under_pressure(0, 0, 80), "no budget, no pressure");
+        assert!(!under_pressure(budget, budget, 100));
+        assert!(under_pressure(budget, budget + 1, 100));
+        assert_eq!(pressure_pct_of(None), VIDEO_PRESSURE_PCT);
+        assert_eq!(pressure_pct_of(Some(" 85 ")), 85);
+        assert_eq!(pressure_pct_of(Some("1")), 1);
+        assert_eq!(
+            pressure_pct_of(Some("0")),
+            VIDEO_PRESSURE_PCT,
+            "a percent of none is not a switch"
+        );
+        assert_eq!(pressure_pct_of(Some("101")), VIDEO_PRESSURE_PCT);
+        assert_eq!(pressure_pct_of(Some("soon")), VIDEO_PRESSURE_PCT);
+        assert_eq!(pressure_pct_of(Some("")), VIDEO_PRESSURE_PCT);
     }
 
     fn adapter(name: &str, software: bool, usable: bool) -> Adapter {

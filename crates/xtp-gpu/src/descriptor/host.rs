@@ -4205,10 +4205,16 @@ impl HostHeap {
     /// `heap_textures`); `None` for the others, and in sampler heaps. A
     /// pass first releases the staging buffers no list holds any more
     /// (`texture::release_staging`): the staging limit is on those that
-    /// live.
+    /// live. The pass asks the video memory once
+    /// (`texture::pressure`): under it, the idle textures' tiles go too,
+    /// their idle divided and the looks widened, LRU first.
     pub(crate) fn texture_pass(&self) -> Option<TexturePass> {
         let pass = self.texture_pass_at(pass_frame(), std::time::Instant::now())?;
-        crate::texture::release_staging(RELEASE_IDLE, RELEASE_LOOKS);
+        crate::texture::release_staging(
+            RELEASE_IDLE,
+            RELEASE_LOOKS,
+            crate::texture::pressure(RELEASE_LOOKS),
+        );
         Some(pass)
     }
 
@@ -4216,7 +4222,11 @@ impl HostHeap {
     /// regular per-frame pass has already run on this frame.
     pub(crate) fn texture_pass_for_bake(&self) -> Option<TexturePass> {
         let pass = self.texture_pass_for_bake_at(pass_frame())?;
-        crate::texture::release_staging(RELEASE_IDLE, RELEASE_LOOKS);
+        crate::texture::release_staging(
+            RELEASE_IDLE,
+            RELEASE_LOOKS,
+            crate::texture::pressure(RELEASE_LOOKS),
+        );
         Some(pass)
     }
 

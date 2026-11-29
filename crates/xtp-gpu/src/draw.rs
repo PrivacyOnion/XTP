@@ -2091,7 +2091,11 @@ impl State {
                     bake_list.close();
                     gpu.execute_sync(&[bake_list]);
                     bake_list.reset();
-                    crate::texture::release_staging(0, usize::MAX);
+                    crate::texture::release_staging(
+                        0,
+                        usize::MAX,
+                        crate::texture::pressure(usize::MAX),
+                    );
                     pending_flush = false;
                 }
                 let Some(counts) = counts else {

@@ -318,6 +318,69 @@ fn evict_after_of(value: Option<&str>) -> Option<u64> {
     }
 }
 
+/// How many times finer a pressure eviction's idle is, and as much wider
+/// its looks ([`Pressure`]).
+const EVICT_PRESSURE: u64 = 8;
+
+/// What video memory pressure makes of a pass's eviction (`release_staging`
+/// asks [`crate::dxgi::video_memory`] once a pass): its idle in passes,
+/// the configured one divided ([`evict_after`]; an `XTP_TEXTURE_EVICT` of
+/// `off` stays off: the operator's word), and its looks,
+/// [`EVICT_PRESSURE`] times as many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pressure {
+    idle: u64,
+    looks: usize,
+}
+
+/// The pass's [`Pressure`], if the process's local video memory `(budget,
+/// usage)` is past `pct` percent of its budget
+/// ([`crate::dxgi::under_pressure`]); `idle` is the eviction's configured
+/// one (`None`: off), `looks` its looks. Pure, so tests.
+fn pressure_of(
+    memory: Option<(u64, u64)>,
+    pct: u64,
+    looks: usize,
+    idle: Option<u64>,
+) -> Option<Pressure> {
+    let (budget, usage) = memory?;
+    if !crate::dxgi::under_pressure(budget, usage, pct) {
+        return None;
+    }
+    Some(Pressure {
+        idle: pressure_idle_of(idle)?,
+        looks: looks.saturating_mul(EVICT_PRESSURE as usize),
+    })
+}
+
+/// The eviction's idle under pressure: `idle` divided by
+/// [`EVICT_PRESSURE`], one pass at the fewest; `None` (off) stays off.
+/// Pure, so tests.
+fn pressure_idle_of(idle: Option<u64>) -> Option<u64> {
+    idle.map(|idle| (idle / EVICT_PRESSURE).max(1))
+}
+
+/// The pass's [`Pressure`]: the host device's local video memory past
+/// [`crate::dxgi::pressure_pct`] percent of its budget.
+pub(crate) fn pressure(looks: usize) -> Option<Pressure> {
+    pressure_of(
+        host().and_then(|h| crate::dxgi::video_memory(&h.device)),
+        crate::dxgi::pressure_pct(),
+        looks,
+        evict_after(),
+    )
+}
+
+/// The candidates' eviction order, `candidates` being their position among
+/// those found and their last use ([`Staging::last_used`]), in the order
+/// found: used longest ago first, ties by position. Returns the positions
+/// in the order to evict them in. Pure, so tests.
+fn lru_order(candidates: &[(usize, u64)]) -> Vec<usize> {
+    let mut order: Vec<(u64, usize)> = candidates.iter().map(|&(at, last)| (last, at)).collect();
+    order.sort();
+    order.into_iter().map(|(_, at)| at).collect()
+}
+
 /// The resource [`release_staging`] looked at last: the next call goes on
 /// after it.
 static RELEASE_CURSOR: Mutex<usize> = Mutex::new(0);
@@ -1281,7 +1344,7 @@ pub(crate) fn released_total() -> (u64, u64) {
 /// 4 frames (a world loading leaves gigabytes waiting for room); a call
 /// looks at `looks` textures in turns, and the buffers are destroyed out
 /// of the map's lock.
-pub(crate) fn release_staging(idle: u64, looks: usize) -> (u64, u64) {
+pub(crate) fn release_staging(idle: u64, looks: usize, pressure: Option<Pressure>) -> (u64, u64) {
     #[cfg(test)]
     let alone = SWEPT_ALONE
         .lock()
@@ -1294,8 +1357,16 @@ pub(crate) fn release_staging(idle: u64, looks: usize) -> (u64, u64) {
     let _ = LAP.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |lap| {
         Some(lap - lap / 128)
     });
-    if let Some(after) = evict_after() {
-        evict_idle(now, after, looks, |r| !alone.contains(&r));
+    // Under pressure, the eviction wakes: its idle is divided and its
+    // looks widened (`pressure`), and its candidates come in LRU order.
+    let (after, looks, lru) = match pressure {
+        Some(p) => (Some(p.idle), p.looks, true),
+        None => (evict_after(), looks, false),
+    };
+    if let Some(after) = after {
+        evict_idle_at(now, ASKS.load(Ordering::Relaxed), after, looks, lru, |r| {
+            !alone.contains(&r)
+        });
     }
     #[cfg(feature = "diagnostics")]
     census::due();
@@ -1308,23 +1379,20 @@ pub(crate) fn release_staging(idle: u64, looks: usize) -> (u64, u64) {
 /// laps of the pass's looks ([`LAP`]: a texture a shader may pick by index
 /// is looked at once a lap): the title's streaming left them, or they wait in a view
 /// heap's slot no pass serves. Looks at up to `looks` textures from where
-/// the last call stopped, those `of` takes (tests). The texture stays: its
+/// the last call stopped, those `of` takes (tests); `lru` orders the
+/// candidates by their last use, the oldest first (a pressure call). The
+/// texture stays: its
 /// views read zero until its next upload (a draw reading it through a
 /// table, a pass serving its slot) maps its tiles again and copies its
 /// texels in, from title memory. GPU-written textures (whose contents are
 /// the host's) are not in the map. Returns the host copies and the bytes
 /// of tiles given back.
-fn evict_idle(now: u64, idle: u64, looks: usize, of: impl Fn(usize) -> bool) -> (u64, u64) {
-    evict_idle_at(now, ASKS.load(Ordering::Relaxed), idle, looks, of)
-}
-
-/// [`evict_idle`] at time `now` of [`SWEEPS`] and `asks` of [`ASKS`]
-/// (tests: later times than other tests' passes see).
 fn evict_idle_at(
     now: u64,
     asks: u64,
     idle: u64,
     looks: usize,
+    lru: bool,
     of: impl Fn(usize) -> bool,
 ) -> (u64, u64) {
     use std::ops::Bound::{Excluded, Unbounded};
@@ -1343,6 +1411,7 @@ fn evict_idle_at(
         let after = map.range((Excluded(*cursor), Unbounded));
         let before = map.range(..=*cursor);
         let mut due = Vec::new();
+        let mut used: Vec<(usize, u64)> = Vec::new();
         for (&resource, s) in after.chain(before).take(looks.min(map.len())) {
             *cursor = resource;
             // Under the map's lock: one held by the map alone is held by no
@@ -1352,8 +1421,18 @@ fn evict_idle_at(
                 && s.idle(now, idle, asks, lap)
                 && s.tiles().is_some_and(|t| t.any())
             {
+                if lru {
+                    used.push((due.len(), s.last_used()));
+                }
                 due.push(s.clone());
             }
+        }
+        // LRU: what was used longest ago gives its tiles back first.
+        if lru && !used.is_empty() {
+            due = lru_order(&used)
+                .into_iter()
+                .map(|at| due[at].clone())
+                .collect();
         }
         (due, lap)
     };
@@ -2076,6 +2155,15 @@ impl Staging {
         since(&self.recorded) >= idle
             && since(&self.asked) >= idle
             && asks.saturating_sub(self.asked_at.load(Ordering::Relaxed)) >= lap
+    }
+
+    /// The pass its last use was in: the later of its upload recorded and
+    /// its last look ([`SWEEPS`]'s time). A pressure eviction's candidates
+    /// come in this's order, the oldest first.
+    fn last_used(&self) -> u64 {
+        self.recorded
+            .load(Ordering::Relaxed)
+            .max(self.asked.load(Ordering::Relaxed))
     }
 
     /// [`evict_idle`] for this texture, found idle and held by no list:
@@ -5408,9 +5496,14 @@ pub(crate) mod tests {
     fn evict_later(key: usize, idle: u64, passes: u64, looks: u64) -> (u64, u64) {
         let now = SWEEPS.load(Ordering::Relaxed) + passes;
         let asked = state_of(key as This).map_or(0, |s| s.asked_at.load(Ordering::Relaxed));
-        evict_idle_at(now, asked.saturating_add(looks), idle, usize::MAX, |r| {
-            r == key
-        })
+        evict_idle_at(
+            now,
+            asked.saturating_add(looks),
+            idle,
+            usize::MAX,
+            false,
+            |r| r == key,
+        )
     }
 
     /// A reserved host copy no list holds, without an upload recorded nor
@@ -5671,6 +5764,40 @@ pub(crate) mod tests {
         assert_eq!(evict_after_of(Some("off")), None);
         assert_eq!(evict_after_of(Some("0")), None);
         assert_eq!(evict_after_of(Some("soon")), Some(EVICT_IDLE));
+    }
+
+    #[test]
+    fn the_pressure_divides_the_idle_and_widens_the_looks() {
+        let memory = Some((100 << 20, (80 << 20) + 1));
+        let p = pressure_of(memory, 80, 4096, Some(120)).expect("past the threshold");
+        assert_eq!(p.idle, EVICT_IDLE / EVICT_PRESSURE, "the idle, divided");
+        assert_eq!(p.looks, 4096 * EVICT_PRESSURE as usize, "the looks, wider");
+        // At the threshold, not past it: nothing.
+        assert_eq!(
+            pressure_of(Some((100 << 20, 80 << 20)), 80, 4096, Some(120)),
+            None
+        );
+        // No memory to ask (DXGI cannot tell): nothing.
+        assert_eq!(pressure_of(None, 80, 4096, Some(120)), None);
+        // No budget at all: never under pressure.
+        assert_eq!(pressure_of(Some((0, 1)), 80, 4096, Some(120)), None);
+        // The eviction switched off stays off.
+        assert_eq!(pressure_of(memory, 80, 4096, None), None);
+        // One pass at the fewest.
+        assert_eq!(pressure_idle_of(Some(EVICT_PRESSURE)), Some(1));
+        assert_eq!(pressure_idle_of(Some(0)), Some(1));
+    }
+
+    #[test]
+    fn the_pressure_eviction_takes_the_longest_unused_first() {
+        // (position, last use): the later of the upload recorded and the
+        // pass's look. The oldest first, ties in the order found.
+        assert_eq!(
+            lru_order(&[(0, 10), (1, 3), (2, 10), (3, 1)]),
+            vec![3, 1, 0, 2]
+        );
+        assert_eq!(lru_order(&[(7, 5), (2, 5)]), vec![2, 7], "ties by position");
+        assert!(lru_order(&[]).is_empty());
     }
 
     /// A list reset while its submission runs hands what it holds to the
