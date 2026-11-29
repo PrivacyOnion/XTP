@@ -277,7 +277,7 @@ cargo build --profile diag -p xtp --features diagnostics   # target\diag\xtp.exe
 | `XTP_SHADOW_COLD_FRAMES=<n>` | every Windows build: a loose window copy nothing has looked up for `n` submissions is freed once no submission in flight holds it (default 600, about 10 s of frames; `0` keeps every copy for ever, as before) |
 | `XTP_PLACED_NORMAL=0` | every Windows build: keeps the resource descriptions of views of placed memory word for word instead of zeroing their two padding words before records are deduplicated (default normalizes them; the title leaves what was in its memory there, and distinct padding alone made distinct records — thousands of descriptor and host slots on a long world session) |
 | `XTP_BAKE_TEXTURES_MS=<ms>` | every Windows build: per-frame time budget in milliseconds for uploading waiting bindless heap textures ahead of registered one-shot bake draws (`1500` by default; `0` disables) |
-| `XTP_FAST_CORES=<0..3>` | every build: prefers performance CPU cores (`SetThreadSelectedCpuSets`) on hybrid processors; `0` off, `1` wait/completion threads, `2` (default) also buffer reserve helpers, `3` also pipeline and parallel submission worker pools |
+| `XTP_SCRATCH_CHUNK_KIB=<kib>` | every Windows build: upload scratch chunk size per command list in KiB, rounded up to 64 KiB and capped at 4096 (4 MiB). When unset, `0`, or invalid, defaults to 256 KiB on hosts with less than 32 GiB of RAM and 4 MiB otherwise |
 
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder. The loader also prints the first 16 title C++ throws
