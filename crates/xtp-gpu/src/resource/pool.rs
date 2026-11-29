@@ -26,6 +26,12 @@
 //!   notification) no heap is made: the texture is made as a committed one
 //!   (asked to become resident within the budget, retried) and the refusal
 //!   is logged;
+//! - under the pressure, before the budget (a percent of it,
+//!   `XTP_VIDEO_PRESSURE_PCT`, 80), the same a turn of the thread sooner:
+//!   the empty heaps go, no heap is made (the eviction catches up first,
+//!   the reserve refills when the pressure clears), and a pass gives the
+//!   idle textures' tiles back with the idle divided and the looks
+//!   widened, the longest unused first (`texture::pressure`);
 //! - a texture's range goes back when its host copy is dropped (lists hold
 //!   it until their submission has run); an empty heap is released unless
 //!   the reserve needs it, and all empty ones go when usage passes the
@@ -389,6 +395,9 @@ struct State {
     /// Whether heaps are held back by the budget now (logged once each
     /// time it starts).
     over_budget: bool,
+    /// Whether the video memory is under pressure now (logged once each
+    /// time it starts).
+    pressured: bool,
     /// Hold off new `CreateHeap` calls until this instant after a refusal.
     backoff_until: Option<Instant>,
     /// Driver `CreateHeap` refusals since the pool was made (rate-limits logs).
@@ -429,6 +438,10 @@ pub(crate) struct Stats {
     pub(crate) early: u64,
     /// Heaps not made because of the budget.
     pub(crate) over_budget: u64,
+    /// Heaps not made because of the video memory pressure (past
+    /// [`crate::dxgi::pressure_pct`] percent of the budget): the
+    /// eviction gives back first, the reserve refills when it clears.
+    pub(crate) pressured: u64,
     /// Textures reserved ([`Tiles`]); units of them mapped, unmapped, and
     /// left unmapped for want of room in a resident heap; tile mapping
     /// calls queued.
@@ -956,6 +969,7 @@ impl Pool {
                 woken: true,
                 next_id: 1,
                 over_budget: false,
+                pressured: false,
                 backoff_until: None,
                 refusals: 0,
                 stats: Stats::default(),
@@ -1098,7 +1112,8 @@ impl Pool {
              ({} reserved textures, {} MiB of their tiles mapped, {} MiB given back waiting for \
              the fence); so far {} heaps made ({} by the title's thread), {} released, {} textures \
              not placed, {} handed out before their heap was resident, {} heaps held back by the \
-             budget, {} textures reserved, tile units {} mapped, {} unmapped, {} left for want of \
+             budget, {} not made under the pressure, {} textures reserved, tile units {} mapped, \
+             {} unmapped, {} left for want of \
              room, {} tile mapping calls",
             h.heaps,
             h.pending,
@@ -1114,6 +1129,7 @@ impl Pool {
             s.not_placed,
             s.early,
             s.over_budget,
+            s.pressured,
             s.reserved,
             s.units_mapped,
             s.units_unmapped,
@@ -1439,22 +1455,41 @@ impl Inner {
                 .map(|h| h.size)
                 .sum()
         };
-        if let Some((budget, usage)) = (self.budget)(&self.device)
-            && usage.saturating_add(pending).saturating_add(size) > budget
-        {
-            let mut s = self.lock();
-            s.stats.over_budget += 1;
-            if !std::mem::replace(&mut s.over_budget, true) {
-                tracing::warn!(
-                    class = class.name(),
-                    mib = size / MIB,
-                    budget_mib = budget / MIB,
-                    usage_mib = usage / MIB,
-                    pending_mib = pending / MIB,
-                    "no texture heap: past the video memory budget (textures made committed meanwhile, within the budget)"
-                );
+        if let Some((budget, usage)) = (self.budget)(&self.device) {
+            if usage.saturating_add(pending).saturating_add(size) > budget {
+                let mut s = self.lock();
+                s.stats.over_budget += 1;
+                if !std::mem::replace(&mut s.over_budget, true) {
+                    tracing::warn!(
+                        class = class.name(),
+                        mib = size / MIB,
+                        budget_mib = budget / MIB,
+                        usage_mib = usage / MIB,
+                        pending_mib = pending / MIB,
+                        "no texture heap: past the video memory budget (textures made committed meanwhile, within the budget)"
+                    );
+                }
+                return false;
             }
-            return false;
+            // Under pressure the pool shrinks, it does not grow: the
+            // eviction gives back first (the empty heaps are released, the
+            // idle textures' tiles too), and the reserve refills when it
+            // clears. Failing before the budget itself is what keeps the
+            // two from oscillating.
+            if crate::dxgi::under_pressure(budget, usage, crate::dxgi::pressure_pct()) {
+                let mut s = self.lock();
+                s.stats.pressured += 1;
+                if !std::mem::replace(&mut s.pressured, true) {
+                    tracing::info!(
+                        class = class.name(),
+                        mib = size / MIB,
+                        budget_mib = budget / MIB,
+                        usage_mib = usage / MIB,
+                        "no texture heap: the video memory is under pressure (the eviction gives back first)"
+                    );
+                }
+                return false;
+            }
         }
         let started = Instant::now();
         let heap = match self.make_heap(size) {
@@ -1484,6 +1519,9 @@ impl Inner {
         s.backoff_until = None;
         if std::mem::replace(&mut s.over_budget, false) {
             tracing::info!("texture heaps within the video memory budget again");
+        }
+        if std::mem::replace(&mut s.pressured, false) {
+            tracing::info!("texture heaps: the video memory pressure cleared");
         }
         let id = s.next_id;
         s.next_id += 1;
@@ -1594,6 +1632,11 @@ impl Inner {
             if self.changes.as_ref().is_some_and(BudgetEvent::fired) {
                 self.budget_changed();
             }
+            // The pressure, asked each turn (a second at most): the empty
+            // heaps go well before the budget's change event says so.
+            if self.pressured() {
+                self.budget_pressure();
+            }
             // Looking at a refused heap asks for it again when due.
             let _ = self.holding();
             for class in Class::ALL {
@@ -1627,22 +1670,63 @@ impl Inner {
         if usage <= budget {
             return;
         }
+        self.release_empty("past the budget");
+    }
+
+    /// Whether the process's local video memory is under pressure: its
+    /// use past [`crate::dxgi::pressure_pct`] percent of its budget. `None`
+    /// (DXGI cannot tell) is not.
+    fn pressured(&self) -> bool {
+        (self.budget)(&self.device).is_some_and(|(budget, usage)| {
+            crate::dxgi::under_pressure(budget, usage, crate::dxgi::pressure_pct())
+        })
+    }
+
+    /// Under pressure: every empty heap goes, well before the budget's
+    /// change event would say so, so the tiles the eviction gives back
+    /// find their heaps released and the process's use falls; no heap is
+    /// made meanwhile (`add_heap` refuses), so the pool does not grow
+    /// again while the eviction catches up.
+    fn budget_pressure(&self) {
+        let Some((budget, usage)) = (self.budget)(&self.device) else {
+            return;
+        };
+        if !crate::dxgi::under_pressure(budget, usage, crate::dxgi::pressure_pct()) {
+            return;
+        }
+        self.release_empty("under pressure");
+    }
+
+    /// Every empty heap of every class goes: logged once a bout of
+    /// `why` (the budget past, the pressure), and no heap released while
+    /// one of its ranges still waits for the fence (a retired range's heap
+    /// stays until [`Inner::reclaim`] gave it back).
+    fn release_empty(&self, why: &'static str) {
         let mut s = self.lock();
+        if why == "under pressure" && !std::mem::replace(&mut s.pressured, true) {
+            tracing::info!(
+                "texture heaps: the video memory is under pressure (empty heaps go, none is made)"
+            );
+        }
         let mut gone = Vec::new();
         for heaps in &mut s.classes {
             let (empty, kept): (Vec<Heap>, Vec<Heap>) = std::mem::take(heaps)
                 .into_iter()
                 .partition(|h| h.textures == 0);
             *heaps = kept;
-            gone.extend(empty.into_iter().map(|h| h.heap));
+            gone.extend(empty.into_iter().map(|h| (h.id, h.heap)));
         }
+        // SAFETY of the release: an empty heap has no range taken, so none
+        // of its ranges waits for the fence (a retired one counts in
+        // `textures` until `reclaim` gives it back).
+        debug_assert!(
+            gone.iter()
+                .all(|(id, _)| { !s.retired.iter().any(|&(_, heap, ..)| heap == *id) })
+        );
         s.stats.released += gone.len() as u64;
         drop(s);
         if !gone.is_empty() {
-            tracing::info!(
-                heaps = gone.len(),
-                "empty texture heaps released: past the budget"
-            );
+            tracing::info!(heaps = gone.len(), "empty texture heaps released: {why}");
         }
     }
 }
@@ -2028,6 +2112,69 @@ pub(crate) mod tests {
         assert_eq!((s.heaps, s.asked, s.placed), (0, 0, 0));
         assert!(s.over_budget > 0 && s.not_placed == 1, "{s:?}");
         assert!(pool.report().contains("held back by the budget"));
+    }
+
+    /// A pool whose video memory use the test drives (the budget closure
+    /// reads it): under the pressure (past [`crate::dxgi::pressure_pct`]
+    /// percent of the budget, before the budget itself) no heap is made,
+    /// the texture is not placed, and the empty heaps go while the held
+    /// ones keep their textures. When the pressure clears, heaps are made
+    /// again.
+    #[test]
+    fn under_the_pressure_no_heap_is_made_and_the_empty_ones_go() {
+        let test =
+            "resource::pool::tests::under_the_pressure_no_heap_is_made_and_the_empty_ones_go";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let usage = Arc::new(AtomicU64::new(0));
+        let pool = Pool::new(gpu.device.clone(), Config::sized(MIB, MIB), {
+            let usage = usage.clone();
+            Box::new(move |_| Some((100 * MIB, usage.load(Ordering::Relaxed))))
+        });
+        let d = texture(256, 256, DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+        // One texture held (a 256 KiB range of a one MiB heap); the
+        // reserve filled besides: the heap that keeps it is empty.
+        let _held = pool
+            .place(&d, D3D12_RESOURCE_STATE_COPY_DEST)
+            .expect("placed");
+        assert!(
+            pool.settle(Duration::from_secs(5)),
+            "the reserve fills while the memory is free"
+        );
+        let before = pool.holding();
+        assert!(before.heaps >= 2, "{before:?}");
+        // Under the pressure: the empty heaps go, the held one stays.
+        usage.store(81 * MIB, Ordering::Relaxed);
+        let until = Instant::now() + Duration::from_secs(10);
+        while pool.stats().released == 0 && Instant::now() < until {
+            pool.inner.notify();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after = pool.holding();
+        assert!(pool.stats().released > 0, "{:?}", pool.stats());
+        assert_eq!(after.heaps, 1, "{after:?} after {before:?}");
+        assert_eq!(after.used, before.used, "the held texture keeps its room");
+        // No heap is made under the pressure: the heap left keeps serving
+        // placements while its room lasts, then the texture is not placed
+        // (committed instead).
+        let mut filled = vec![_held];
+        while let Ok(placed) = pool.place(&d, D3D12_RESOURCE_STATE_COPY_DEST) {
+            filled.push(placed);
+            assert!(
+                filled.len() <= 8,
+                "{:?}: the pressure makes heaps",
+                pool.stats()
+            );
+        }
+        let s = pool.stats();
+        assert!(s.pressured > 0 && s.not_placed >= 1, "{s:?}");
+        // The pressure clears: heaps are made again.
+        usage.store(0, Ordering::Relaxed);
+        assert!(
+            pool.settle(Duration::from_secs(5)),
+            "the reserve refills when the pressure clears"
+        );
     }
 
     /// The process's private bytes (WARP's video memory is the process's
