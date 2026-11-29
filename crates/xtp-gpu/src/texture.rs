@@ -582,9 +582,11 @@ fn take_room(len: usize) -> Vec<u8> {
 
 /// Returns a room handed out by [`take_room`] to this thread's [`SNAPSHOT`],
 /// keeping the larger buffer up to the budget now kept ([`kept_budget`]);
-/// over it, the room is dropped instead of pinning memory on worker threads.
+/// over it, the room is dropped instead of pinning memory on worker threads, and
+/// under critical memory pressure nothing is kept at all (the rooms are
+/// given back at once).
 fn give_room(mut room: Vec<u8>) {
-    if room.capacity() > kept_budget() {
+    if room.capacity() > crate::host::pressure::snapshot_cap(kept_budget()) {
         return;
     }
     room.clear();

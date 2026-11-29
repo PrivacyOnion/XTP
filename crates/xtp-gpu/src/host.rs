@@ -26,6 +26,7 @@ mod awake;
 pub(crate) mod buffers;
 mod frames;
 pub(crate) mod preparation;
+pub(crate) mod pressure;
 #[cfg(test)]
 pub(crate) mod submissions;
 mod timeline;
@@ -1767,6 +1768,14 @@ fn pool<T>(spares: &'static Mutex<Vec<T>>) -> std::sync::MutexGuard<'static, Vec
 impl Retired {
     /// Once the submission that used them has finished.
     fn retire(self) {
+        // Under critical pressure the memory goes back to the OS at once
+        // (the fork's bury without lag): nothing is parked, and what is
+        // already parked is reclaimed with it.
+        if pressure::critical() {
+            emergency_reclaim();
+            drop(self);
+            return;
+        }
         // SAFETY: nothing running uses the allocators any more.
         unsafe {
             if self.allocator.Reset().is_ok() && pool(&SPARE_ALLOCATORS).len() < SPARES {
@@ -1801,6 +1810,36 @@ impl Retired {
 fn joined_range(a: usize, n: usize, b: usize, m: usize) -> Option<(usize, usize)> {
     let (end_a, end_b) = (a.checked_add(n)?, b.checked_add(m)?);
     (a <= end_b && b <= end_a).then(|| (a.min(b), end_a.max(end_b) - a.min(b)))
+}
+
+/// Empties the spare pools and drops the snapshot rooms, throttled so
+/// concurrent callers do not spin: everything parked is finished with, so
+/// dropping it gives its system memory back to the OS at once.
+pub(crate) fn emergency_reclaim() {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = now_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now < last.saturating_add(pressure::RECLAIM_MS)
+        || LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    // One pool at a time: three guards held together would work (all
+    // leaf locks, always taken in this order) and interlock the first
+    // future taker of another order.
+    let dropped = pool(&SPARE_ALLOCATORS).drain(..).count();
+    let preludes = pool(&SPARE_PRELUDES).drain(..).count();
+    let chunks = pool(&SPARE_SCRATCH).drain(..).count();
+    if (dropped, preludes, chunks) != (0, 0, 0) {
+        tracing::info!(
+            allocators = dropped,
+            preludes,
+            scratch_chunks = chunks,
+            "parked host memory reclaimed under memory pressure"
+        );
+    }
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2348,6 +2387,12 @@ impl Host {
     /// As [`Host::run`], waited for and finished before returning with
     /// `sync`.
     fn run_as(&self, runs: &[&HostList], title: bool, sync: bool) {
+        pressure::refresh(&self.device);
+        // Pressured, not critical yet: what is parked is reclaimed all the
+        // same (throttled), before the pressure turns critical.
+        if pressure::pressured() {
+            emergency_reclaim();
+        }
         crate::pipeline::trim_library();
         #[cfg(feature = "diagnostics")]
         SPLITS[0].fetch_add(1, Ordering::Relaxed);
@@ -5205,7 +5250,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        let mut make = || unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -5220,6 +5265,20 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        let mut made = make();
+        if let Err(ref e) = made
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            pressure::note_allocation_error(e);
+            if pressure::enabled() {
+                // The refused allocation is the guard's cue: reclaim what
+                // is parked (the guard may not have seen the pressure yet)
+                // and try once more before giving up on the frame.
+                emergency_reclaim();
+                // SAFETY: as above, a second plain creation and mapping.
+                made = make();
+            }
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -5977,7 +6036,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        let mut make = || unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -5992,6 +6051,18 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        let mut made = make();
+        if let Err(ref e) = made
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            pressure::note_allocation_error(e);
+            if pressure::enabled() {
+                // As [`Host::upload_buffer`]: reclaim and try once more.
+                emergency_reclaim();
+                // SAFETY: as above, a second plain creation and mapping.
+                made = make();
+            }
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
