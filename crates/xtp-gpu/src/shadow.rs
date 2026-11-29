@@ -3749,24 +3749,46 @@ pub(crate) fn cards() -> bool {
     })
 }
 
+/// Whether short aligned uploads into copies on the card go through the scatter
+/// compute shader (`XTP_CARD_SCATTER=0` keeps every upload on `CopyBufferRegion`).
+fn card_scatter() -> bool {
+    static SCATTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SCATTER.get_or_init(|| {
+        std::env::var("XTP_CARD_SCATTER")
+            .ok()
+            .is_none_or(|v| v.trim() != "0")
+    })
+}
+
+/// Parses card-buffer size limits from `min_kb` (`XTP_CARD_BUFFERS_MIN_KB`),
+/// falling back to `min_mb` (`XTP_CARD_BUFFERS_MIN_MB`, default 16 MiB),
+/// clamped to at least 64 KiB, and `max_mb` (`XTP_CARD_BUFFERS_MB`, default
+/// 512 MiB).
+fn card_limits_for(min_kb: Option<&str>, min_mb: Option<&str>, max_mb: Option<&str>) -> (u64, u64) {
+    let parse = |raw: Option<&str>| raw.and_then(|v| v.trim().parse::<u64>().ok());
+    let min = if let Some(kb) = parse(min_kb) {
+        kb << 10
+    } else {
+        parse(min_mb).unwrap_or(16) << 20
+    }
+    .max(1 << 16);
+    let max = parse(max_mb).unwrap_or(512) << 20;
+    (min, max)
+}
+
 /// The smallest title buffer whose copy goes to the card's memory, and the
-/// most bytes of such copies at once: `XTP_CARD_BUFFERS_MIN_MB` (16) and
+/// most bytes of such copies at once: `XTP_CARD_BUFFERS_MIN_KB` (takes
+/// precedence, floored at 64 KiB) or `XTP_CARD_BUFFERS_MIN_MB` (16), and
 /// `XTP_CARD_BUFFERS_MB` (512). A buffer past the budget keeps its copy in
 /// system memory, as before. The Series S world makes seven buffers of 24
 /// MB or more, 383 MB in all (session lazyback-mirrors-ab).
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
-        let mb = |name: &str, default: u64| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(default)
-                << 20
-        };
-        (
-            mb("XTP_CARD_BUFFERS_MIN_MB", 16).max(1 << 16),
-            mb("XTP_CARD_BUFFERS_MB", 512),
+        card_limits_for(
+            std::env::var("XTP_CARD_BUFFERS_MIN_KB").ok().as_deref(),
+            std::env::var("XTP_CARD_BUFFERS_MIN_MB").ok().as_deref(),
+            std::env::var("XTP_CARD_BUFFERS_MB").ok().as_deref(),
         )
     })
 }
@@ -4119,6 +4141,9 @@ struct Job {
     /// The first record of each.
     first_span: u32,
     first_fetch: u32,
+    /// First pair and count in [`Slot::pairs`] for scatter uploads.
+    first_pair: u32,
+    pair_count: u32,
 }
 
 /// For a submission about to run, the lists of ours that go first and last
@@ -4178,6 +4203,8 @@ pub(crate) fn cards_around(
             fetches,
             first_span: 0,
             first_fetch: 0,
+            first_pair: 0,
+            pair_count: 0,
         });
     }
     if jobs.is_empty() {
@@ -4287,12 +4314,112 @@ const COMPARE: u32 = 1;
 const FETCH: u32 = 2;
 const MARK: u32 = 3;
 
-/// What the card's passes need ([`CARD_PASS`]), and the lists of ours they
-/// are recorded into, by slot: a submission's plan takes a free slot.
+/// One `(offset_bytes, word_u32)` entry written to the scatter pairs buffer.
+const PAIR: usize = 8;
+
+/// Largest 4-byte-aligned dirty run sent through [`SCATTER_PASS`] rather than
+/// `CopyBufferRegion`.
+const SCATTER_MAX: usize = 256;
+
+/// Most word pairs per scatter dispatch (`64` threads/group * `65535` groups).
+const SCATTER_MOST: usize = 64 * 65535;
+
+/// Whether upload range `[a, b)` goes through [`SCATTER_PASS`].
+fn scatter_run(a: usize, b: usize) -> bool {
+    let len = b - a;
+    len <= SCATTER_MAX && a.is_multiple_of(4) && len.is_multiple_of(4)
+}
+
+/// Scatters short aligned dirty word runs straight into a card buffer UAV in
+/// one compute pass per card buffer instead of issuing many tiny copies.
+const SCATTER_PASS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Head : register(b0) {
+    uint first;
+    uint count;
+};
+ByteAddressBuffer pairs : register(t0);
+RWByteAddressBuffer card : register(u0);
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= count) return;
+    uint2 p = pairs.Load2((first + id.x) * 8u);
+    card.Store(p.x, p.y);
+}
+"#;
+
+/// Compiles a compute shader containing an embedded root signature into a
+/// `(ID3D12RootSignature, ID3D12PipelineState)` pair.
+fn compile_compute(
+    device: &ID3D12Device,
+    label: &str,
+    name: windows::core::PCSTR,
+    source: &str,
+) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: `source`, `name`, and entry point live through `D3DCompile`;
+    // `code` and `errors` are valid out pointers.
+    let compiled = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            name,
+            None,
+            None,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = compiled {
+        let text = errors.map_or_else(String::new, |errors| {
+            // SAFETY: the blob's own bytes.
+            let text = unsafe {
+                std::slice::from_raw_parts(
+                    errors.GetBufferPointer().cast::<u8>(),
+                    errors.GetBufferSize(),
+                )
+            };
+            String::from_utf8_lossy(text).into_owned()
+        });
+        let what = format!("{label} did not compile: {text}");
+        return Err(windows::core::Error::new(e.code(), what));
+    }
+    let code = code.ok_or_else(windows::core::Error::empty)?;
+    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    unsafe {
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            ..Default::default()
+        })?;
+        Ok((root, pso))
+    }
+}
+
+/// What the card's passes need ([`CARD_PASS`] and [`SCATTER_PASS`]), and the
+/// lists of ours they are recorded into, by slot: a submission's plan takes a
+/// free slot.
 struct CardWork {
     device: ID3D12Device,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    scatter_root: ID3D12RootSignature,
+    scatter_pso: ID3D12PipelineState,
     /// Two words per slot (system memory, mapped): the ticket of the plan
     /// whose first list, and whose last, the card ended last.
     marks: (ID3D12Resource, *mut u32),
@@ -4307,6 +4434,8 @@ struct Slot {
     lists: [(ID3D12CommandAllocator, ID3D12GraphicsCommandList); 2],
     /// Its records (buffer, mapping, how many it holds).
     records: Option<(ID3D12Resource, *mut u8, usize)>,
+    /// Scatter `(offset, word)` pairs for short aligned uploads.
+    pairs: Option<(ID3D12Resource, *mut u8, usize)>,
     /// Its last plan's ticket, and which of its lists that plan ran.
     ticket: u32,
     ran: [bool; 2],
@@ -4346,72 +4475,33 @@ fn work() -> Option<&'static Mutex<CardWork>> {
 
 impl CardWork {
     fn new(host: &crate::host::Host) -> windows::core::Result<CardWork> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let device = host.device.clone();
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; out pointers
-        // ours.
-        let compiled = unsafe {
-            D3DCompile(
-                CARD_PASS.as_ptr().cast(),
-                CARD_PASS.len(),
-                windows::core::s!("card passes"),
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        if let Err(e) = compiled {
-            let text = errors.map_or_else(String::new, |errors| {
-                // SAFETY: the blob's own bytes.
-                let text = unsafe {
-                    std::slice::from_raw_parts(
-                        errors.GetBufferPointer().cast::<u8>(),
-                        errors.GetBufferSize(),
-                    )
-                };
-                String::from_utf8_lossy(text).into_owned()
-            });
-            let what = format!("the card's passes did not compile: {text}");
-            return Err(windows::core::Error::new(e.code(), what));
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+        let (root, pso) = compile_compute(
+            &device,
+            "the card's passes",
+            windows::core::s!("card passes"),
+            CARD_PASS,
+        )?;
+        let (scatter_root, scatter_pso) = compile_compute(
+            &device,
+            "the card's scatter pass",
+            windows::core::s!("card scatter"),
+            SCATTER_PASS,
+        )?;
         let (marks, marks_data) = host
             .shared_buffer((MARKS * 4) as u64)
             .ok_or_else(windows::core::Error::empty)?;
         crate::host::name(&marks, || "marks of the card's passes".into());
-        // SAFETY: the blob's own bytes; the root signature is inside the
-        // shader.
-        unsafe {
-            let bytes = std::slice::from_raw_parts(
-                code.GetBufferPointer().cast::<u8>(),
-                code.GetBufferSize(),
-            );
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                },
-                ..Default::default()
-            })?;
-            Ok(CardWork {
-                device,
-                root,
-                pso,
-                marks: (marks, marks_data.cast()),
-                slots: Vec::new(),
-                ticket: 0,
-            })
-        }
+        Ok(CardWork {
+            device,
+            root,
+            pso,
+            scatter_root,
+            scatter_pso,
+            marks: (marks, marks_data.cast()),
+            slots: Vec::new(),
+            ticket: 0,
+        })
     }
 
     /// A part of slot `slot`'s plan is done with.
@@ -4468,14 +4558,38 @@ impl CardWork {
         submission: u64,
         mut jobs: Vec<Job>,
     ) -> windows::core::Result<(Option<ID3D12CommandList>, Option<ID3D12CommandList>)> {
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            let sum = |f: fn(&Job) -> &Vec<(usize, usize)>| -> (u64, u64) {
+                jobs.iter().flat_map(f).fold((0, 0), |(n, bytes), &(a, b)| {
+                    (n + 1, bytes + (b - a) as u64)
+                })
+            };
+            let (ups, up_bytes) = sum(|j| &j.uploads);
+            add(C::CardUps, ups);
+            add(C::CardUpBytes, up_bytes);
+            add(C::CardSpans, sum(|j| &j.spans).0);
+            add(C::CardFetched, sum(|j| &j.fetches).1);
+        }
+        let use_scatter = card_scatter();
         let mut records = 0u32;
+        let mut total_pairs = 0usize;
         for job in &mut jobs {
             job.first_span = records;
             records += job.spans.len() as u32;
             job.first_fetch = records;
             records += job.fetches.len() as u32;
+            if use_scatter {
+                total_pairs += job
+                    .uploads
+                    .iter()
+                    .filter(|&&(a, b)| scatter_run(a, b))
+                    .map(|&(a, b)| (b - a) / 4)
+                    .sum::<usize>();
+            }
         }
-        let i = self.slot(records as usize)?;
+        let i = self.slot(records as usize, total_pairs)?;
         self.ticket = self.ticket.wrapping_add(1).max(1);
         let ticket = self.ticket;
         let (buffer, data, _) = self.slots[i]
@@ -4494,11 +4608,46 @@ impl CardWork {
                 }
             }
         }
+        let pairs_at = if total_pairs > 0 {
+            let (pairs_buf, pairs_data, _) = self.slots[i]
+                .pairs
+                .clone()
+                .ok_or_else(windows::core::Error::empty)?;
+            let mut cursor = 0usize;
+            for job in &mut jobs {
+                job.first_pair = cursor as u32;
+                let mut copy_uploads = Vec::new();
+                for (a, b) in std::mem::take(&mut job.uploads) {
+                    if scatter_run(a, b) {
+                        for off in (a..b).step_by(4) {
+                            // SAFETY: `off` is within `shadow.data` and `cursor < total_pairs`
+                            // is within the free slot's `pairs` mapping.
+                            unsafe {
+                                let word = job.shadow.data.add(off).cast::<u32>().read_unaligned();
+                                pairs_data
+                                    .add(cursor * PAIR)
+                                    .cast::<[u32; 2]>()
+                                    .write_unaligned([off as u32, word]);
+                            }
+                            cursor += 1;
+                        }
+                    } else {
+                        copy_uploads.push((a, b));
+                    }
+                }
+                job.uploads = copy_uploads;
+                job.pair_count = cursor as u32 - job.first_pair;
+            }
+            // SAFETY: a plain query of a live buffer.
+            Some(unsafe { pairs_buf.GetGPUVirtualAddress() })
+        } else {
+            None
+        };
         // SAFETY: a plain query of a live buffer.
         let records_at = unsafe { buffer.GetGPUVirtualAddress() };
         let first = jobs
             .iter()
-            .any(|j| !j.uploads.is_empty() || !j.spans.is_empty());
+            .any(|j| !j.uploads.is_empty() || j.pair_count > 0 || !j.spans.is_empty());
         let last = jobs
             .iter()
             .any(|j| !j.spans.is_empty() || !j.fetches.is_empty());
@@ -4509,26 +4658,19 @@ impl CardWork {
         // buffers (kept until the lists have run), ranges inside them.
         unsafe {
             if first {
-                up = Some(self.record_first(&slot.lists[0], &jobs, records_at, 2 * i, ticket)?);
+                up = Some(self.record_first(
+                    &slot.lists[0],
+                    &jobs,
+                    records_at,
+                    pairs_at,
+                    2 * i,
+                    ticket,
+                )?);
             }
             if last {
                 back =
                     Some(self.record_last(&slot.lists[1], &jobs, records_at, 2 * i + 1, ticket)?);
             }
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::copystat::{C, add};
-            let sum = |f: fn(&Job) -> &Vec<(usize, usize)>| -> (u64, u64) {
-                jobs.iter().flat_map(f).fold((0, 0), |(n, bytes), &(a, b)| {
-                    (n + 1, bytes + (b - a) as u64)
-                })
-            };
-            let (ups, up_bytes) = sum(|j| &j.uploads);
-            add(C::CardUps, ups);
-            add(C::CardUpBytes, up_bytes);
-            add(C::CardSpans, sum(|j| &j.spans).0);
-            add(C::CardFetched, sum(|j| &j.fetches).1);
         }
         let mut parts = 0;
         for job in &jobs {
@@ -4563,10 +4705,10 @@ impl CardWork {
         ))
     }
 
-    /// A free slot for a plan of `records` records: one whose last plan's
-    /// lists the card has ended and whose parts are done with, else a new
-    /// one.
-    fn slot(&mut self, records: usize) -> windows::core::Result<usize> {
+    /// A free slot for a plan of `records` records and `pairs` scatter pairs:
+    /// one whose last plan's lists the card has ended and whose parts are done
+    /// with, else a new one.
+    fn slot(&mut self, records: usize, pairs: usize) -> windows::core::Result<usize> {
         let i = match (0..self.slots.len()).find(|&i| self.free(i)) {
             Some(i) => i,
             None => {
@@ -4577,6 +4719,7 @@ impl CardWork {
                 self.slots.push(Slot {
                     lists,
                     records: None,
+                    pairs: None,
                     ticket: 0,
                     ran: [false; 2],
                     parts: 0,
@@ -4595,6 +4738,14 @@ impl CardWork {
                 .ok_or_else(windows::core::Error::empty)?;
             crate::host::name(&buffer, || "records of the card's passes".into());
             slot.records = Some((buffer, data, n));
+        }
+        if pairs > 0 && slot.pairs.as_ref().is_none_or(|p| p.2 < pairs) {
+            let n = pairs.max(2048).next_power_of_two();
+            let (buffer, data) = host()
+                .and_then(|h| h.shared_buffer((n * PAIR) as u64))
+                .ok_or_else(windows::core::Error::empty)?;
+            crate::host::name(&buffer, || "scatter pairs of the card's passes".into());
+            slot.pairs = Some((buffer, data, n));
         }
         Ok(i)
     }
@@ -4620,20 +4771,24 @@ impl CardWork {
         }
     }
 
-    /// The plan's first list: what the CPU sides took goes up (a copy per
-    /// range), then the pieces are hashed. The card sides start in the
-    /// common state (buffers decay to it between `ExecuteCommandLists`) and
-    /// end in it, as the title's lists after it take them.
+    /// The plan's first list: what the CPU sides took goes up (via
+    /// `CopyBufferRegion` for larger or unaligned ranges, and via
+    /// [`SCATTER_PASS`] for short aligned runs), then the pieces are hashed.
+    /// The card sides start in the common state (buffers decay to it between
+    /// `ExecuteCommandLists`) and end in it, as the title's lists after it
+    /// take them.
     ///
     /// # Safety
     ///
     /// The list is not running; the jobs' buffers stay alive until it has
-    /// run; `records` holds the jobs' records.
+    /// run; `records` holds the jobs' records and `pairs` holds their scatter
+    /// word pairs when any job has `pair_count > 0`.
     unsafe fn record_first(
         &self,
         (allocator, list): &(ID3D12CommandAllocator, ID3D12GraphicsCommandList),
         jobs: &[Job],
         records: u64,
+        pairs: Option<u64>,
         mark: usize,
         ticket: u32,
     ) -> windows::core::Result<ID3D12GraphicsCommandList> {
@@ -4655,23 +4810,55 @@ impl CardWork {
                     let (at, n) = (a as u64, (b - a) as u64);
                     list.CopyBufferRegion(&job.shadow.buffer, at, &card.staging, at, n);
                 }
-                let then = if job.spans.is_empty() { common } else { uav };
+                let then = if job.pair_count > 0 || !job.spans.is_empty() {
+                    uav
+                } else {
+                    common
+                };
                 copied.push(transition(&job.shadow.buffer, dest, then));
             }
             if !copied.is_empty() {
                 list.ResourceBarrier(&copied);
             }
-            self.bind(list, records);
+            let scattered: Vec<&Job> = jobs.iter().filter(|j| j.pair_count > 0).collect();
+            if !scattered.is_empty()
+                && let Some(pairs_gpu) = pairs
+            {
+                list.SetComputeRootSignature(&self.scatter_root);
+                list.SetPipelineState(&self.scatter_pso);
+                list.SetComputeRootShaderResourceView(1, pairs_gpu);
+                for job in &scattered {
+                    list.SetComputeRootUnorderedAccessView(
+                        2,
+                        job.shadow.buffer.GetGPUVirtualAddress(),
+                    );
+                    let (mut first, mut left) = (job.first_pair, job.pair_count as usize);
+                    while left > 0 {
+                        let n = left.min(SCATTER_MOST);
+                        let head = [first, n as u32];
+                        list.SetComputeRoot32BitConstants(0, 2, head.as_ptr().cast(), 0);
+                        list.Dispatch(n.div_ceil(64) as u32, 1, 1);
+                        first += n as u32;
+                        left -= n;
+                    }
+                }
+            }
             let hashed: Vec<&Job> = jobs.iter().filter(|j| !j.spans.is_empty()).collect();
+            if !scattered.is_empty() && !hashed.is_empty() {
+                list.ResourceBarrier(&[uav_barrier()]);
+            }
+            // `mark` also uses `CARD_PASS` bound at slot 2 (`marks`).
+            self.bind(list, records);
             for job in &hashed {
                 self.pass(list, HASH, job, job.first_span, job.spans.len());
             }
-            if !hashed.is_empty() {
-                let back: Vec<D3D12_RESOURCE_BARRIER> = hashed
-                    .iter()
-                    .map(|j| transition(&j.shadow.buffer, uav, common))
-                    .collect();
-                list.ResourceBarrier(&back);
+            let in_uav: Vec<D3D12_RESOURCE_BARRIER> = jobs
+                .iter()
+                .filter(|j| j.pair_count > 0 || !j.spans.is_empty())
+                .map(|j| transition(&j.shadow.buffer, uav, common))
+                .collect();
+            if !in_uav.is_empty() {
+                list.ResourceBarrier(&in_uav);
             }
             self.mark(list, mark, ticket);
             list.Close()?;
@@ -5901,6 +6088,97 @@ mod tests {
         if let Err(e) = CardWork::new(host) {
             panic!("{e}");
         }
+    }
+
+    #[test]
+    fn card_limits_prefers_min_kb_and_clamps_to_page_floor() {
+        assert_eq!(card_limits_for(None, None, None), (16 << 20, 512 << 20));
+        assert_eq!(
+            card_limits_for(Some("64"), Some("16"), Some("1024")),
+            (64 << 10, 1024 << 20)
+        );
+        assert_eq!(
+            card_limits_for(Some("16"), Some("8"), None),
+            (1 << 16, 512 << 20)
+        );
+        assert_eq!(
+            card_limits_for(Some("bad"), Some("32"), Some("256")),
+            (32 << 20, 256 << 20)
+        );
+        assert!(scatter_run(0, 4));
+        assert!(scatter_run(128, 384));
+        assert!(!scatter_run(128, 388));
+        assert!(!scatter_run(129, 133));
+        assert!(!scatter_run(128, 131));
+    }
+
+    /// Short aligned upload ranges go through the scatter compute shader while
+    /// unaligned and longer ranges copy through `CopyBufferRegion`, and both
+    /// land accurately before `CARD_PASS` hashes and fetches back.
+    #[test]
+    fn card_scatter_uploads_short_runs_alongside_copies() {
+        let test = "shadow::tests::card_scatter_uploads_short_runs_alongside_copies";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let mut work = CardWork::new(host).expect("card work");
+        const SIZE: u64 = 1 << 16;
+        let buffer = crate::host::buffers::card_buffer(&host.device, SIZE).expect("card buffer");
+        let (staging, data) = host.shared_buffer(SIZE).expect("staging buffer");
+        let (after, after_data) = host.shared_buffer(SIZE).expect("after buffer");
+        // SAFETY: `buffer` is live on `host`.
+        let gpu_addr = unsafe { buffer.GetGPUVirtualAddress() };
+        let card = Card {
+            staging,
+            after,
+            after_data,
+            dirty: Mutex::default(),
+            parts: Mutex::default(),
+            bytes: SIZE,
+        };
+        let shadow = Arc::new(Shadow::new(
+            buffer,
+            data,
+            gpu_addr,
+            0x2_0000_0000,
+            SIZE,
+            Some(card),
+        ));
+        let uploads = vec![(0, 16), (128, 384), (512, 516), (1001, 1013), (2048, 2560)];
+        let mut expected = vec![0u8; 4096];
+        for (idx, &(a, b)) in uploads.iter().enumerate() {
+            for (off, byte) in (a..b).enumerate() {
+                let val = ((idx * 37 + off) % 251) as u8 + 1;
+                expected[byte] = val;
+                // SAFETY: `byte < 4096 <= SIZE` is inside `staging`'s mapping.
+                unsafe { data.add(byte).write(val) };
+            }
+        }
+        let job = Job {
+            shadow: shadow.clone(),
+            uploads,
+            spans: vec![(0, 64), (1000, 1024)],
+            fetches: vec![(0, 4096)],
+            first_span: 0,
+            first_fetch: 0,
+            first_pair: 0,
+            pair_count: 0,
+        };
+        let (up, back) = work.plan(1, vec![job]);
+        let lists = [up, back];
+        // SAFETY: both lists are closed and keep their resources alive via `slot.keep`.
+        unsafe { host.queue().ExecuteCommandLists(&lists) };
+        host.submit(&[]);
+        host.drain();
+
+        // SAFETY: `after` finished copying before `drain()` returned.
+        let actual = unsafe { std::slice::from_raw_parts(after_data, 4096) };
+        assert_eq!(actual, &expected[..]);
+        let card = shadow.card.as_ref().expect("card state");
+        let parts = lock(&card.parts);
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].spans.iter().all(|&(_, _, i)| !parts[0].changed(i)));
     }
 
     /// The ranges a plan of the card's passes takes are each byte once:
