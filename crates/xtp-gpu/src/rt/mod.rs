@@ -252,10 +252,12 @@ impl<'a> Recorder<'a> {
                 sizes.ScratchDataSizeInBytes
             )
         });
-        // SAFETY: all GPU ranges are owned by this recording. The global barriers order prior
-        // geometry writers, scratch reuse on the host queue and subsequent reads of the result.
+        // SAFETY: all GPU ranges are owned by this recording. The global barrier orders prior
+        // geometry writers, scratch reuse on the host queue and subsequent reads of the result,
+        // and is recorded only when unflushed shader writes are pending (#131): with none, it
+        // orders nothing the queue's own ordering does not.
         unsafe {
-            if !ordered {
+            if !ordered && self.list.take_uav_dirty() {
                 self.commands.ResourceBarrier(&[uav_barrier()]);
             }
             self.commands.BuildRaytracingAccelerationStructure(
@@ -1070,7 +1072,7 @@ fn flush_blas_chunk(
     // is disjoint and 256-byte aligned; the entry and trailing barriers order all
     // prior/subsequent AS uses without per-BLAS barriers between independent builds.
     unsafe {
-        if !ordered && !ran_indices {
+        if !ordered && !ran_indices && list.take_uav_dirty() {
             recorder.commands.ResourceBarrier(&[uav_barrier()]);
         }
         for v in &valid {
