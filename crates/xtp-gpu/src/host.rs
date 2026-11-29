@@ -5593,7 +5593,8 @@ impl Meter {
         let [back_ms, back_mb] =
             [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
-        let [cbv_copies, cbv_hits] = crate::draw::take_cbv_copies().map(|n| n as f64 / frames);
+        let [cbv_copies, cbv_hits, cbv_flushes] =
+            crate::draw::take_cbv_copies().map(|n| n as f64 / frames);
         let [uav_barriers, uav_barriers_skipped] = barriers::take().map(|n| n as f64 / frames);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let heap_sync = crate::descriptor::take_synced(frames);
@@ -5649,7 +5650,8 @@ impl Meter {
                  longest {longest:.1} ms ({longest_gpu:.1} on the GPU, {longest_lists} lists), \
                  buffer copies {gpu_copies:.0} on the GPU {gpu_copy_mb:.1} MB and \
                  {cpu_copies:.0} on the CPU {cpu_copy_mb:.1} MB, {gpu_writes:.0} in-list writes \
-                 on the GPU, {cbv_copies:.1} GPU CBV copies/frame ({cbv_hits:.1} cache hits/frame), \
+                 on the GPU, {cbv_copies:.1} GPU CBV copies/frame ({cbv_hits:.1} cache \
+                 hits/frame, {cbv_flushes:.1} of them behind an unflushed write), \
                  {draws:.0} draws/frame, dropped {dropped:.0} without a host \
                  pipeline ({making} being made) and {indirect:.0} indirect",
                 submissions = title.submissions,
