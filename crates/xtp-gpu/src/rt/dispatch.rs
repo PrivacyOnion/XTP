@@ -6,8 +6,6 @@ use super::*;
 use std::collections::VecDeque;
 use windows::core::s;
 
-/// Bytes of one direct trace command: the TLAS root SRV, then the groups.
-const DIRECT_STRIDE: u32 = 20;
 /// Bytes of one composed indirect trace command: the TLAS root SRV, the
 /// groups, and four bytes that keep every SRV address on eight bytes.
 const INDIRECT_STRIDE: u32 = 24;
@@ -20,14 +18,14 @@ const MAX_GROUPS: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
 
 pub(super) fn signature(
     root: &ID3D12RootSignature,
-    param: u32,
+    params: &[u32],
     stride: u32,
 ) -> Option<ID3D12CommandSignature> {
     static CACHE: Mutex<Signatures> = Mutex::new(Signatures(VecDeque::new()));
     CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(root, param, stride)
+        .get(root, params, stride)
 }
 
 /// A retained root prevents its COM address from being reused for a different
@@ -35,7 +33,7 @@ pub(super) fn signature(
 /// eviction cannot release an object still referenced by GPU work.
 struct Signature {
     root: ID3D12RootSignature,
-    param: u32,
+    params: Vec<u32>,
     stride: u32,
     commands: ID3D12CommandSignature,
 }
@@ -48,11 +46,11 @@ impl Signatures {
     fn get(
         &mut self,
         root: &ID3D12RootSignature,
-        param: u32,
+        params: &[u32],
         stride: u32,
     ) -> Option<ID3D12CommandSignature> {
         if let Some(i) = self.0.iter().rposition(|s| {
-            s.root.as_raw() == root.as_raw() && s.param == param && s.stride == stride
+            s.root.as_raw() == root.as_raw() && s.params.as_slice() == params && s.stride == stride
         }) {
             let hit = self.0.remove(i)?;
             let commands = hit.commands.clone();
@@ -61,13 +59,13 @@ impl Signatures {
         }
         // Create under the lock, so concurrent first uses make it only once.
         // A failed creation is not cached: a later request can retry it.
-        let commands = make_signature(root, param, stride)?;
+        let commands = make_signature(root, params, stride)?;
         if self.0.len() == Self::LIMIT {
             self.0.pop_front();
         }
         self.0.push_back(Signature {
             root: root.clone(),
-            param,
+            params: params.to_vec(),
             stride,
             commands: commands.clone(),
         });
@@ -77,23 +75,24 @@ impl Signatures {
 
 fn make_signature(
     root: &ID3D12RootSignature,
-    param: u32,
+    params: &[u32],
     stride: u32,
 ) -> Option<ID3D12CommandSignature> {
-    let mut srv = D3D12_INDIRECT_ARGUMENT_DESC {
-        Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
-        ..Default::default()
-    };
-    srv.Anonymous.ShaderResourceView = D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
-        RootParameterIndex: param,
-    };
-    let args = [
-        srv,
-        D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+    let mut args = Vec::with_capacity(params.len() + 1);
+    for &param in params {
+        let mut srv = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
             ..Default::default()
-        },
-    ];
+        };
+        srv.Anonymous.ShaderResourceView = D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
+            RootParameterIndex: param,
+        };
+        args.push(srv);
+    }
+    args.push(D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+        ..Default::default()
+    });
     let mut signature = None;
     // SAFETY: the descriptions match the packed upload record and live root signature.
     let made = unsafe {
@@ -110,7 +109,7 @@ fn make_signature(
     };
     if let Err(error) = made {
         // A root parameter that is no root SRV (a one-view table) lands here.
-        tracing::warn!(%error, param, "no trace command signature: the trace is dropped");
+        tracing::warn!(%error, ?params, "no trace command signature: the trace is dropped");
         return None;
     }
     signature
@@ -218,23 +217,50 @@ pub(crate) fn dispatch_descriptor_tlas_in(
     param: u32,
     groups: [u32; 3],
 ) -> bool {
-    dispatch(list, trace_address(handle), root, param, groups).is_some()
+    dispatch_descriptors_tlas_in(list, &[(handle, param)], root, groups)
+}
+
+/// [`dispatch_descriptor_tlas_in`] for one or more TLAS root SRV bindings
+/// `(title_descriptor_handle, root_parameter_index)`.
+pub(crate) fn dispatch_descriptors_tlas_in(
+    list: &HostList,
+    bindings: &[(u64, u32)],
+    root: &ID3D12RootSignature,
+    groups: [u32; 3],
+) -> bool {
+    let entries: Vec<(u64, u32)> = bindings
+        .iter()
+        .map(|&(handle, param)| (trace_address(handle), param))
+        .collect();
+    dispatch(list, &entries, root, groups).is_some()
 }
 
 pub(super) fn dispatch(
     list: &HostList,
-    address: u64,
+    bindings: &[(u64, u32)],
     root: &ID3D12RootSignature,
-    param: u32,
     groups: [u32; 3],
 ) -> Option<()> {
-    let signature = signature(root, param, DIRECT_STRIDE)?;
-    let (args, mapped) = list.upload(crate::host::made()?, u64::from(DIRECT_STRIDE))?;
+    if bindings.is_empty() {
+        return None;
+    }
+    let params: Vec<u32> = bindings.iter().map(|b| b.1).collect();
+    let stride = 8 * bindings.len() as u32 + 12;
+    let signature = signature(root, &params, stride)?;
+    let (args, mapped) = list.upload(crate::host::made()?, u64::from(stride))?;
+    let recorder = Recorder::new(list)?;
+    for (i, &(address, _)) in bindings.iter().enumerate() {
+        bind_at_submission(&recorder, address, mapped as usize + 8 * i)?;
+    }
     // SAFETY: the record's group words, in the recording's private upload.
-    unsafe { mapped.add(8).cast::<[u32; 3]>().write(groups) };
-    bind_at_submission(&Recorder::new(list)?, address, mapped as usize)?;
+    unsafe {
+        mapped
+            .add(8 * bindings.len())
+            .cast::<[u32; 3]>()
+            .write(groups)
+    };
     list.keep(&signature);
-    // SAFETY: the retained upload holds one SRV and dispatch record.
+    // SAFETY: the retained upload holds one SRV per TLAS binding and dispatch record.
     unsafe {
         list.list.ExecuteIndirect(&signature, 1, &args, 0, None, 0);
     }
@@ -297,7 +323,7 @@ pub unsafe fn dispatch_indirect_tlas(
     let Some(list) = crate::list::host_list(title_list) else {
         return false;
     };
-    let Some(signature) = signature(root, param, INDIRECT_STRIDE) else {
+    let Some(signature) = signature(root, &[param], INDIRECT_STRIDE) else {
         return false;
     };
     list.keep(&signature);
@@ -428,17 +454,17 @@ mod signature_tests {
         .unwrap();
         const CALLS: u32 = 2000;
         // Warm both paths; batches alternate their order to reduce drift.
-        signature(&root, 0, 20).unwrap();
-        make_signature(&root, 0, 20).unwrap();
+        signature(&root, &[0], 20).unwrap();
+        make_signature(&root, &[0], 20).unwrap();
         for batch in 0..7 {
             let mut times = [0u128; 2];
             for mode in [batch % 2, 1 - batch % 2] {
                 let start = std::time::Instant::now();
                 for _ in 0..CALLS {
                     let commands = if mode == 0 {
-                        make_signature(&root, 0, 20)
+                        make_signature(&root, &[0], 20)
                     } else {
-                        signature(&root, 0, 20)
+                        signature(&root, &[0], 20)
                     }
                     .unwrap();
                     std::hint::black_box(commands);
@@ -474,14 +500,14 @@ mod signature_tests {
         )
         .unwrap();
         let mut cache = Signatures(VecDeque::new());
-        let first = cache.get(&root, 0, 20).unwrap();
-        let evicted = cache.get(&root, 0, 24).unwrap();
+        let first = cache.get(&root, &[0], 20).unwrap();
+        let evicted = cache.get(&root, &[0], 24).unwrap();
         for i in 2..Signatures::LIMIT {
-            cache.get(&root, 0, 20 + 4 * i as u32).unwrap();
+            cache.get(&root, &[0], 20 + 4 * i as u32).unwrap();
         }
-        assert_eq!(cache.get(&root, 0, 20).unwrap().as_raw(), first.as_raw());
+        assert_eq!(cache.get(&root, &[0], 20).unwrap().as_raw(), first.as_raw());
         cache
-            .get(&root, 0, 20 + 4 * Signatures::LIMIT as u32)
+            .get(&root, &[0], 20 + 4 * Signatures::LIMIT as u32)
             .unwrap();
         assert_eq!(cache.0.len(), Signatures::LIMIT);
         assert!(
@@ -490,11 +516,14 @@ mod signature_tests {
                 .iter()
                 .any(|s| s.commands.as_raw() == evicted.as_raw())
         );
-        assert_ne!(cache.get(&root, 0, 24).unwrap().as_raw(), evicted.as_raw());
+        assert_ne!(
+            cache.get(&root, &[0], 24).unwrap().as_raw(),
+            evicted.as_raw()
+        );
         assert_eq!(cache.0.len(), Signatures::LIMIT);
         crate::testgpu::expect_layer_errors(|| {
-            assert!(cache.get(&root, 1, 20).is_none());
-            assert!(cache.get(&root, 1, 20).is_none());
+            assert!(cache.get(&root, &[1], 20).is_none());
+            assert!(cache.get(&root, &[1], 20).is_none());
         });
         assert_eq!(
             cache.0.len(),

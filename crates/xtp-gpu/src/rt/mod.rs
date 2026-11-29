@@ -3,7 +3,9 @@
 mod allocation;
 mod dispatch;
 pub(crate) use allocation::ResultBuffer;
-pub(crate) use dispatch::dispatch_descriptor_tlas_in;
+#[cfg(test)]
+pub(super) use dispatch::dispatch_descriptor_tlas_in;
+pub(crate) use dispatch::dispatch_descriptors_tlas_in;
 pub use dispatch::{
     IndirectTlas, dispatch_descriptor_tlas, dispatch_indirect_tlas, prepare_indirect_tlas,
 };

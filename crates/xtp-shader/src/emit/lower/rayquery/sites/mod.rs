@@ -11,10 +11,14 @@ use super::Site;
 
 #[path = "32ed072b.rs"]
 mod p32ed072b;
+#[path = "f607780a.rs"]
+mod pf607780a;
 
 /// The walks to splice, by the fingerprint of their program's code
 /// ([`super::fingerprint`]).
 pub(super) const SITES: &[(u64, &[Site])] = &[
     // `32ed072b9f845048`: the local lights' tiled traced shadows.
     p32ed072b::SITES,
+    // `f607780aa8e502d0`: near and far shadow traces.
+    pf607780a::SITES,
 ];

@@ -67,13 +67,18 @@ pub const fn is_tlas_register(slot: u8) -> bool {
 /// DXR ray flags (`RAY_FLAG_*`).
 pub(crate) mod ray_flags {
     pub const FORCE_OPAQUE: u32 = 0x01;
+    pub const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x04;
     pub const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
+    pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     /// The flags the host's answer in the proof models (`World::query`),
     /// the only ones a site may have. FORCE_OPAQUE is required besides: the
     /// lowering's `Proceed` loop commits no candidate, so a query that left
     /// a triangle non-opaque would miss it (Codex review of eb7d7d8, point
     /// 1).
-    pub const MODELLED: u32 = FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES;
+    pub const MODELLED: u32 = FORCE_OPAQUE
+        | ACCEPT_FIRST_HIT_AND_END_SEARCH
+        | CULL_BACK_FACING_TRIANGLES
+        | CULL_FRONT_FACING_TRIANGLES;
 }
 
 /// The VOP3 opcode of the spliced instruction: past the last one GFX10
@@ -187,16 +192,6 @@ pub(crate) fn sites_of(code: &[u8]) -> &'static [Site] {
         .iter()
         .find(|(k, _)| *k == key)
         .map_or(&[], |(_, s)| *s)
-}
-
-/// The first site [`SITES`] (`rayquery/sites/`) names for a program's code,
-/// if any.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "legacy single-site helper for tests")
-)]
-pub(crate) fn site_of(code: &[u8]) -> Option<&'static Site> {
-    sites_of(code).first()
 }
 
 /// Deduplicates `sites`'s [`Source`] descriptors in first-seen order and
@@ -431,8 +426,21 @@ pub(crate) fn splice_all(
     sites: &[Site],
     tlas_indices: &[u8],
 ) -> Result<Program, (usize, Why)> {
-    for (idx, (site, &tlas_idx)) in sites.iter().zip(tlas_indices).enumerate() {
-        p = splice_inner(p, site, tlas_idx, &sites[idx + 1..]).map_err(|why| (site.header, why))?;
+    // Splice later walks first so their internal loop bodies do not appear as
+    // downstream reads of scratch VGPRs defined by earlier walks.
+    let mut order: Vec<usize> = (0..sites.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sites[i].header));
+    let mut done = vec![false; sites.len()];
+    for idx in order {
+        done[idx] = true;
+        let remaining: Vec<Site> = sites
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !done[i])
+            .map(|(_, s)| *s)
+            .collect();
+        p = splice_inner(p, &sites[idx], tlas_indices[idx], &remaining)
+            .map_err(|why| (sites[idx].header, why))?;
     }
     Ok(p)
 }
@@ -449,7 +457,11 @@ fn splice_inner(
     if p.wave64 {
         return Err("a ray-tracing walk in a wave64 program");
     }
-    if site.flags & ray_flags::FORCE_OPAQUE == 0 || site.flags & !ray_flags::MODELLED != 0 {
+    if site.flags & ray_flags::FORCE_OPAQUE == 0
+        || site.flags & !ray_flags::MODELLED != 0
+        || (site.flags & ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0
+            && site.results.iter().any(|r| r.1 == Kind::T))
+    {
         return Err("a ray query with ray flags the proof has no model of");
     }
     // The play captures EXEC and the results where the walk is left: a
@@ -475,11 +487,34 @@ fn splice_inner(
     }
     let header = one(site.header)?;
     let exit = one(site.exit)?;
-    let walk: Vec<bool> = p
+    let mut walk: Vec<bool> = p
         .blocks
         .iter()
         .map(|b| (site.header..site.exit).contains(&b.offset))
         .collect();
+    // Some shaders place an internal loop-latch block immediately before
+    // `header` (the preheader branches over it to `header`). Absorb any
+    // non-walk block whose predecessors are all in `walk` and whose
+    // successors all stay in `{header} ∪ walk`, fixing entry detection.
+    loop {
+        let mut changed = false;
+        for (i, b) in p.blocks.iter().enumerate() {
+            let succs = b.exit.successors();
+            if !walk[i]
+                && i != exit
+                && !b.preds.is_empty()
+                && !succs.is_empty()
+                && b.preds.iter().all(|&pred| walk[pred])
+                && succs.into_iter().all(|succ| succ == header || walk[succ])
+            {
+                walk[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     // A walk that ends the program, or jumps through registers, does not
     // go on to its exit on every path: the query would.
     if p.blocks
@@ -621,12 +656,24 @@ fn splice_inner(
             .map(|r| r.2)
             .or_else(|| kept.iter().find(|k| k.0 == reg).map(|k| k.1))
     };
+    let same_exec = same_exec_values(&p, exec);
     let mut preserve_vgpr = |reg: Reg, seeds: &[Value]| -> Option<Value> {
         let Reg::V(r) = reg else { return None };
-        if !write_guard_only(&p, &walk, seeds, r) {
-            return None;
+        let all_same_exec = write_guard_only(&p, &walk, seeds, r, &same_exec)?;
+        let mut cur = value_at_end(&p, pre, reg);
+        if all_same_exec {
+            for def in p.blocks[pre].insts.iter().rev() {
+                if cur.is_some()
+                    && def.write(reg) == cur
+                    && def
+                        .read(Reg::S(EXEC))
+                        .is_some_and(|e| same_exec.contains(&e))
+                {
+                    cur = def.read(reg);
+                }
+            }
         }
-        if let Some(v) = value_at_end(&p, pre, reg) {
+        if let Some(v) = cur {
             return Some(v);
         }
         if let Some(&(_, v)) = added_inputs.iter().find(|i| i.0 == reg) {
@@ -858,9 +905,47 @@ fn explicit_vgpr_read(inst: &Inst, r: u8) -> bool {
     }
 }
 
+/// Scalar `EXEC` and `Phi` values provably holding the same lane mask as `root_exec`.
+fn same_exec_values(p: &Program, root_exec: Value) -> HashSet<Value> {
+    let mut set = HashSet::from([root_exec]);
+    loop {
+        let mut grew = false;
+        for block in &p.blocks {
+            for phi in &block.phis {
+                if !phi.args.is_empty()
+                    && phi.args.iter().all(|a| set.contains(a))
+                    && set.insert(phi.value)
+                {
+                    grew = true;
+                }
+            }
+            for inst in &block.insts {
+                if inst.name() == "s_mov_b32"
+                    && let [(Reg::S(_), src)] = inst.reads.as_slice()
+                    && let [(Reg::S(_), dst)] = inst.writes.as_slice()
+                    && set.contains(src)
+                    && set.insert(*dst)
+                {
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            return set;
+        }
+    }
+}
+
 /// Whether `seeds` (and any non-walk `Phi` values derived from them) are
 /// only used outside `walk` as implicit old-lane guards when overwriting `v<r>`.
-fn write_guard_only(p: &Program, walk: &[bool], seeds: &[Value], r: u8) -> bool {
+/// Returns `Some(all_same_exec)` when safe, or `None` if an explicit read exists.
+fn write_guard_only(
+    p: &Program,
+    walk: &[bool],
+    seeds: &[Value],
+    r: u8,
+    same_exec: &HashSet<Value>,
+) -> Option<bool> {
     let mut tracked: HashSet<Value> = seeds.iter().copied().collect();
     loop {
         let mut grew = false;
@@ -878,23 +963,28 @@ fn write_guard_only(p: &Program, walk: &[bool], seeds: &[Value], r: u8) -> bool 
             break;
         }
     }
+    let mut all_same_exec = true;
     for (b, block) in p.blocks.iter().enumerate() {
         if walk[b] {
             continue;
         }
         for inst in &block.insts {
             for &(reg, v) in &inst.reads {
-                if tracked.contains(&v)
-                    && (reg != Reg::V(r)
+                if tracked.contains(&v) {
+                    if reg != Reg::V(r)
                         || inst.write(Reg::V(r)).is_none()
-                        || explicit_vgpr_read(inst, r))
-                {
-                    return false;
+                        || explicit_vgpr_read(inst, r)
+                    {
+                        return None;
+                    }
+                    all_same_exec &= inst
+                        .read(Reg::S(EXEC))
+                        .is_some_and(|e| same_exec.contains(&e));
                 }
             }
         }
     }
-    true
+    Some(all_same_exec)
 }
 
 /// Whether removing `i` changes nothing but its results: ALU instructions

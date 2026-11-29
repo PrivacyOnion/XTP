@@ -99,7 +99,7 @@ fn pipeline(device: &ID3D12Device5) -> Option<&'static Rewrite> {
 
 fn make_pipeline(device: &ID3D12Device5) -> Option<Rewrite> {
     let (root, pso) = compute_pass(device, include_bytes!("instances.hlsl"), s!("rt_instances"))?;
-    let signature = dispatch::signature(&root, 1, 20)?;
+    let signature = dispatch::signature(&root, &[1], 20)?;
     Some(Rewrite {
         root,
         pso,

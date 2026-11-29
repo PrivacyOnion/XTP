@@ -573,7 +573,7 @@ fn rt_spliced_trace_binds_t240_as_a_root_srv_with_bounded_root_srvs() {
     let host = gpu.host();
     // The command signature takes the parameter on any DXR device.
     let (param, root) = spliced_root(host);
-    assert!(dispatch::signature(&root, param, 20).is_some());
+    assert!(dispatch::signature(&root, &[param], 20).is_some());
     if !rays {
         return;
     }
@@ -2132,11 +2132,93 @@ fn rt_trace_signatures_reuse_the_same_root_parameter_and_stride() {
         windows::core::s!("signature_test"),
     )
     .unwrap();
-    let first = dispatch::signature(&root, 0, 20).unwrap();
-    let same = dispatch::signature(&root, 0, 20).unwrap();
+    let first = dispatch::signature(&root, &[0], 20).unwrap();
+    let same = dispatch::signature(&root, &[0], 20).unwrap();
     assert_eq!(first.as_raw(), same.as_raw(), "reuse the driver object");
-    let other_param = dispatch::signature(&root, 1, 20).unwrap();
-    let other_stride = dispatch::signature(&root, 0, 24).unwrap();
+    let other_param = dispatch::signature(&root, &[1], 20).unwrap();
+    let other_stride = dispatch::signature(&root, &[0], 24).unwrap();
     assert_ne!(first.as_raw(), other_param.as_raw());
     assert_ne!(first.as_raw(), other_stride.as_raw());
+    let two = dispatch::signature(&root, &[0, 1], 28).unwrap();
+    let two_again = dispatch::signature(&root, &[0, 1], 28).unwrap();
+    assert_eq!(two.as_raw(), two_again.as_raw());
+    assert_ne!(first.as_raw(), two.as_raw());
+}
+
+#[test]
+fn rt_two_tlas_descriptors_bind_and_dispatch_together() {
+    use crate::pipeline::host::root_srv_in_table;
+    use xtp_shader::emit::{TLAS_REGISTER, is_tlas_register};
+
+    assert!(is_tlas_register(TLAS_REGISTER) && is_tlas_register(TLAS_REGISTER + 1));
+    assert!(!root_srv_in_table(TLAS_REGISTER));
+    assert!(!root_srv_in_table(TLAS_REGISTER + 1));
+
+    let test = "rt_two_tlas_descriptors_bind_and_dispatch_together";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    if !rays {
+        return;
+    }
+    let (vertices, indices) = (TitleBuffer::new(36), TitleBuffer::new(8));
+    vertices.set_words(|i| POSITIONS[i].to_bits());
+    indices.set_words(|i| [1 << 16, 2][i]);
+    let (blas, tlas0, tlas1) = (
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+    );
+    let instances = instances_of(&[blas.address()]);
+    let producer = TitleList::new();
+    let geometry = geometry(&vertices, &indices);
+    // SAFETY: the title list and every buffer the descriptions name are live.
+    unsafe {
+        assert!(Builder.build(
+            producer.this(),
+            &Build {
+                DestAccelerationStructureData: blas.address(),
+                Inputs: blas_input(&geometry),
+                ..Default::default()
+            }
+        ));
+        assert!(Builder.build(producer.this(), &tlas_desc(tlas0.address(), &instances)));
+        assert!(Builder.build(producer.this(), &tlas_desc(tlas1.address(), &instances)));
+    }
+    producer.run();
+
+    let (slot0, slot1) = (
+        Descriptor::new(tlas0.address()),
+        Descriptor::new(tlas1.address()),
+    );
+    let out = unwritten();
+    let list = TitleList::new();
+    let dev = device(gpu.host()).unwrap();
+    // SAFETY: root signature, PSO, UAV, and both TLAS descriptors match and are live.
+    unsafe {
+        let (root, pso) = instances::compute_pass(
+            dev,
+            br#"[RootSignature("SRV(t0), SRV(t1), UAV(u0)")]
+                [numthreads(1,1,1)] void main() {}"#,
+            windows::core::s!("two_tlas_sig"),
+        )
+        .unwrap();
+        let shadow = out.shadow();
+        shadow.refresh(list.host(), out.address(), 16);
+        shadow.gpu_writes(list.host(), out.address(), 16);
+        list.host().keep(&root);
+        list.host().keep(&pso);
+        list.host().list.SetPipelineState(&pso);
+        list.host().list.SetComputeRootSignature(&root);
+        list.host()
+            .list
+            .SetComputeRootUnorderedAccessView(2, shadow.gpu(out.address()));
+        assert!(dispatch_descriptors_tlas_in(
+            list.host(),
+            &[(slot0.handle(), 0), (slot1.handle(), 1)],
+            &root,
+            [1, 1, 1],
+        ));
+    }
+    list.run();
 }

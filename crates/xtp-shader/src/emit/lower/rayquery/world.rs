@@ -293,6 +293,7 @@ impl World {
         let (t_min, t_max) = (f64::from(ray.t_min), f64::from(ray.t_max));
         let (o, d) = (wide(ray.origin), wide(ray.direction));
         let cull_back = ray.flags & ray_flags::CULL_BACK_FACING_TRIANGLES != 0;
+        let cull_front = ray.flags & ray_flags::CULL_FRONT_FACING_TRIANGLES != 0;
         if self.root == Root::Empty {
             return Answer {
                 hit: false,
@@ -321,7 +322,9 @@ impl World {
                 // wherever the triangle lies.
                 along |= in_range && m.det.abs() < 1e-7 * scale;
                 let front = (m.det > 0.0) != (inst.flags & FRONT_CCW != 0);
-                if cull_back && inst.flags & CULL_DISABLE == 0 && !front {
+                if inst.flags & CULL_DISABLE == 0
+                    && ((cull_back && !front) || (cull_front && front))
+                {
                     continue;
                 }
                 let grazes = in_range && m.grazes();
@@ -646,6 +649,10 @@ impl Layout {
             let pair = tris.len() == 2;
             let noise = (b.rng.bits() as u32) & !0x80;
             b.put(unit, 0x30, noise | u32::from(pair) << 7);
+            for off in [0x34, 0x38, 0x3C] {
+                let word = b.rng.bits() as u32;
+                b.put(unit, off, word);
+            }
             b.layout
                 .nodes
                 .insert(b.base + 64 * u64::from(unit), Node::Leaf(tris));
@@ -770,6 +777,9 @@ impl Layout {
                     ((m.v * s) as f32).to_bits(),
                 ])
             }
+            // Walks using `image_bvh64_intersect_ray` may issue the op before
+            // branching on node kind and discard the result for instance nodes.
+            (Node::Instance, 6) => Ok([u32::MAX; 4]),
             _ => Err("a node read as another kind"),
         }
     }

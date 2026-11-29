@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 use xtp_shader::emit::{
-    LOOP_COUNTER_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, TLAS_REGISTER, USER_DATA_SPACE,
+    LOOP_COUNTER_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE,
 };
 
 use super::{Shader, Translated};
@@ -530,7 +530,7 @@ pub(crate) fn bounded_root_srvs() -> bool {
 /// ([`crate::rt::dispatch_descriptor_tlas`]), which a table cannot take,
 /// and an acceleration structure has no byte range for a view to bound.
 pub(crate) fn root_srv_in_table(slot: u8) -> bool {
-    slot != TLAS_REGISTER && bounded_root_srvs()
+    !xtp_shader::emit::is_tlas_register(slot) && bounded_root_srvs()
 }
 
 /// The root parameter of a translated shader's root view at `slot` of

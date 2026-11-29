@@ -546,7 +546,7 @@ fn bindings(dxil: &[u8]) -> Vec<[u32; 6]> {
 
 /// Checks `cs`'s ray-tracing parts and validates it with dxil.dll.
 fn check_dxil(cs: &HostShader) {
-    assert_eq!(cs.root_srvs, [TLAS_REGISTER]);
+    assert!(!cs.root_srvs.is_empty());
     let summary = super::last_module_summary();
     for op in [
         "allocateRayQuery",
@@ -556,17 +556,21 @@ fn check_dxil(cs: &HostShader) {
     ] {
         assert!(summary.contains(op), "{summary}");
     }
-    // Ray-tracing tier 1.1 (SFI0) and the structure's binding: a raw SRV
-    // of kind 16 at t240, space 1, as DXC 10.0.26100 writes them.
+    // Ray-tracing tier 1.1 (SFI0) and the structure bindings: raw SRVs
+    // of kind 16 starting at t240, space 1, as DXC 10.0.26100 writes them.
     let c = Container::parse(&cs.dxil).unwrap();
     let sfi0 = c.part(FourCC::SFI0).unwrap().data;
     let features = u64::from_le_bytes(sfi0.try_into().unwrap());
     assert_ne!(features & 0x10_0000, 0, "SFI0 {features:#x}");
-    assert!(
-        bindings(&cs.dxil).contains(&[4, 1, 240, 240, 16, 0]),
-        "{:?}",
-        bindings(&cs.dxil)
-    );
+    let all_bindings = bindings(&cs.dxil);
+    for &r in &cs.root_srvs {
+        assert!(rayquery::is_tlas_register(r), "unexpected root srv t{r}");
+        let reg = u32::from(r);
+        assert!(
+            all_bindings.contains(&[4, 1, reg, reg, 16, 0]),
+            "missing t{reg} in {all_bindings:?}"
+        );
+    }
     let path = super::validator::Validator::default_path();
     let mut v = match super::validator::Validator::load(path.as_deref()) {
         Ok(v) => v,
@@ -1886,15 +1890,19 @@ fn rayquery_proves_a_title_container_by_play() {
     let part = c.part(FourCC::DXIL).unwrap();
     let mut proven = 0;
     for native in crate::native::native_programs(part.data).unwrap() {
-        let Some(site) = super::lower::rayquery::site_of(&native.code) else {
+        let sites = super::lower::rayquery::sites_of(&native.code);
+        if sites.is_empty() {
             continue;
-        };
+        }
+        let (_, indices) = super::lower::rayquery::site_tlas_indices(sites).unwrap();
         let started = std::time::Instant::now();
-        let report = proof::prove(&ir(&native), &native, site).unwrap_or_else(|f| panic!("{f:?}"));
+        let report = proof::prove_all(&ir(&native), &native, sites, &indices)
+            .unwrap_or_else(|f| panic!("{f:?}"));
         eprintln!("{report:?} in {:?}", started.elapsed());
-        // Where the dispatch finds the title's descriptor of the structure.
-        let tlas = rayquery::tlas_descriptor(&native).expect("the structure's table");
-        eprintln!("{tlas:?}");
+        // Where the dispatch finds the title's descriptors of the structures.
+        let tlases = rayquery::tlas_descriptors(&native);
+        assert!(!tlases.is_empty(), "the structure's table");
+        eprintln!("{tlases:?}");
         proven += 1;
     }
     assert!(proven > 0, "no site in this container");

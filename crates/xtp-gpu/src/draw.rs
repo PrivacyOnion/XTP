@@ -186,7 +186,7 @@ pub(crate) struct State {
     /// A spliced trace's structure whose host TLAS the dispatch takes at
     /// its submission, not found when it was bound ([`State::bind_tlas`]):
     /// the title's view of it and the TLAS's root parameter.
-    tlas_at_submission: Option<(u64, u32)>,
+    tlas_at_submission: Vec<(u64, u32)>,
     /// Validated host views for a post-dispatch ambient pass, if needed.
     ambient: Option<crate::ambient::Bound>,
     /// The title's graphics and compute root signatures, for
@@ -1536,7 +1536,7 @@ impl State {
         compute: bool,
         limits: [u32; 3],
     ) -> Result<(), &'static str> {
-        self.tlas_at_submission = None;
+        self.tlas_at_submission.clear();
         self.ambient = None;
         #[cfg(feature = "diagnostics")]
         list.twin_reader(&p.name);
@@ -1603,7 +1603,7 @@ impl State {
             .any(|s| {
                 s.root_srvs
                     .iter()
-                    .any(|r| r.0 == xtp_shader::emit::TLAS_REGISTER)
+                    .any(|r| xtp_shader::emit::is_tlas_register(r.0))
             })
             .then(|| crate::rt::empty_tlas_in(list))
             .flatten();
@@ -1756,8 +1756,8 @@ impl State {
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     // Not a title root view: the host TLAS of a spliced walk.
-                    if srv && slot == xtp_shader::emit::TLAS_REGISTER {
-                        self.bind_tlas(list, stage, param, compute)?;
+                    if srv && xtp_shader::emit::is_tlas_register(slot) {
+                        self.bind_tlas(list, stage, slot, param, compute)?;
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::root_srv_in_table(slot);
@@ -1772,7 +1772,7 @@ impl State {
                         // sets: an empty TLAS, where every ray misses, unless
                         // the trace binds the host's (a null root SRV removed
                         // the WARP device).
-                        if srv && slot == xtp_shader::emit::TLAS_REGISTER {
+                        if srv && xtp_shader::emit::is_tlas_register(slot) {
                             let gpu = empty_tlas.ok_or("no empty TLAS for a trace")?;
                             if compute {
                                 self.compute_root(list, param, ComputeRoot::Srv(gpu));
@@ -2462,10 +2462,11 @@ impl State {
         &mut self,
         list: &HostList,
         stage: &crate::pipeline::host::Stage,
+        slot: u8,
         param: u32,
         compute: bool,
     ) -> Result<(), &'static str> {
-        let handle = self.tlas_view(stage, compute).ok_or(NO_TLAS_VIEW)?;
+        let handle = self.tlas_view(stage, slot, compute).ok_or(NO_TLAS_VIEW)?;
         self.bind_tlas_view(list, handle, param, compute)
     }
 
@@ -2481,15 +2482,15 @@ impl State {
             Some(gpu) if compute => self.compute_root(list, param, ComputeRoot::Srv(gpu)),
             // SAFETY: an open list, which keeps the structure.
             Some(gpu) => unsafe { list.list.SetGraphicsRootShaderResourceView(param, gpu) },
-            None if compute => self.tlas_at_submission = Some((handle, param)),
+            None if compute => self.tlas_at_submission.push((handle, param)),
             None => return Err(NO_HOST_TLAS),
         }
         Ok(())
     }
 
-    /// Records a trace dispatch whose host TLAS it takes at its submission
-    /// ([`State::tlas_at_submission`]): `rt::dispatch_descriptor_tlas_in`
-    /// sets the TLAS's root SRV as an indirect argument then, the one
+    /// Records a trace dispatch whose host TLASes it takes at its submission
+    /// ([`State::tlas_at_submission`]): `rt::dispatch_descriptors_tlas_in`
+    /// sets the TLAS root SRVs as indirect arguments then, each the one
     /// published in queue order or the empty one (every ray misses). A
     /// dispatch past D3D12's group limit, which a direct one splits, is
     /// dropped.
@@ -2497,8 +2498,7 @@ impl State {
         &mut self,
         list: &HostList,
         p: &HostPipeline,
-        handle: u64,
-        param: u32,
+        bindings: Vec<(u64, u32)>,
         groups: [u32; 3],
     ) {
         if groups.contains(&0) {
@@ -2518,19 +2518,26 @@ impl State {
             // SAFETY: an open list; the barrier names no resource.
             unsafe { list.list.ResourceBarrier(&[crate::host::uav_barrier()]) };
         }
-        if crate::rt::dispatch_descriptor_tlas_in(list, handle, &p.root, param, groups) {
+        if crate::rt::dispatch_descriptors_tlas_in(list, &bindings, &p.root, groups) {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             self.dispatch_dropped(NO_HOST_TLAS.into());
         }
     }
 
-    /// The title's view of the structure a spliced program's walk reads:
-    /// the descriptor at its site's offset in the table bound at the root
-    /// parameter whose address the site's user SGPR holds
-    /// (`Shader::tlas_descriptor`), in a heap the list has bound.
-    fn tlas_view(&self, stage: &crate::pipeline::host::Stage, compute: bool) -> Option<u64> {
-        self.tlas_view_at(stage.shader.tlas_descriptor()?, compute)
+    /// The title's view of the structure a spliced program's walk reads at
+    /// `slot`: the descriptor at its site's offset in the table bound at the
+    /// root parameter whose address the site's user SGPR holds
+    /// (`Shader::tlas_descriptors`), in a heap the list has bound.
+    fn tlas_view(
+        &self,
+        stage: &crate::pipeline::host::Stage,
+        slot: u8,
+        compute: bool,
+    ) -> Option<u64> {
+        let index = usize::from(slot.checked_sub(xtp_shader::emit::TLAS_REGISTER)?);
+        let d = *stage.shader.tlas_descriptors().get(index)?;
+        self.tlas_view_at(d, compute)
     }
 
     /// [`State::tlas_view`] where `d` says.
@@ -2940,8 +2947,9 @@ impl State {
         // A trace whose host TLAS was not there to bind: the dispatch takes
         // the one published at its submission, or the empty one (every ray
         // misses), and sets its root SRV itself.
-        if let Some((handle, param)) = self.tlas_at_submission.take() {
-            self.dispatch_tlas_at_submission(list, p, handle, param, [x, y, z]);
+        if !self.tlas_at_submission.is_empty() {
+            let bindings = std::mem::take(&mut self.tlas_at_submission);
+            self.dispatch_tlas_at_submission(list, p, bindings, [x, y, z]);
             #[cfg(feature = "diagnostics")]
             meshes.ran();
             return;
@@ -4204,7 +4212,7 @@ impl State {
             return fail(why);
         }
         // A trace's TLAS taken at submission has no indirect form here yet.
-        if self.tlas_at_submission.take().is_some() {
+        if !std::mem::take(&mut self.tlas_at_submission).is_empty() {
             return fail(NO_HOST_TLAS.into());
         }
         // XTP_FRAME_PROBE: the argument records of a probed op.
@@ -8433,18 +8441,18 @@ float4 ps(V v) : SV_Target { return v.color; }
         state
             .bind_tlas_view(list.host(), title.start, 5, true)
             .unwrap();
-        assert_eq!(state.tlas_at_submission, Some((title.start, 5)));
+        assert_eq!(state.tlas_at_submission, vec![(title.start, 5)]);
         assert!(state.pending_compute.as_ref().unwrap().is_empty());
         assert_eq!(
             state.bind_tlas_view(list.host(), title.start, 5, false),
             Err(NO_HOST_TLAS)
         );
         producer.run();
-        state.tlas_at_submission = None;
+        state.tlas_at_submission.clear();
         state
             .bind_tlas_view(list.host(), title.start, 5, true)
             .unwrap();
-        assert_eq!(state.tlas_at_submission, None);
+        assert!(state.tlas_at_submission.is_empty());
         assert!(matches!(
             state.pending_compute.as_deref(),
             Some([(5, ComputeRoot::Srv(gpu))]) if *gpu != 0
