@@ -3463,4 +3463,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../dispatch_split_tests.rs"]
-mod indirect_dispatch_tests;
+pub(crate) mod indirect_dispatch_tests;

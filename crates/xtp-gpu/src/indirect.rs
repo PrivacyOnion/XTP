@@ -718,12 +718,13 @@ fn bound_with(
             _timed = crate::timestamps::command(list, crate::timestamps::What::Clamp, None);
             let mut barriers = Vec::new();
             // La première lecture ordonne aussi les écritures des listes précédentes.
+            let dirty = list.uav_dirty();
             for (b, revision) in [
                 (Some(buffer), writes.revisions[0]),
                 (count.map(|(b, _)| b), writes.revisions[1]),
             ] {
                 if let Some(b) = b
-                    && runs.ordered.insert(b.as_raw() as usize, revision) != Some(revision)
+                    && barrier_due(&mut runs.ordered, b.as_raw() as usize, revision, dirty)
                 {
                     barriers.push(uav_barrier(b));
                 }
@@ -823,24 +824,29 @@ fn direct_groups(groups: [u32; 3], mesh: bool) -> Option<[u32; 3]> {
     Some(if mesh { [x * y * z, 1, 1] } else { groups })
 }
 
+/// Records a dispatch or mesh dispatch in chunks of at most `LIMIT` groups
+/// per axis, the origin of each chunk set in the pipeline's root constants
+/// (`base`): whether the work was split — the origin constants of the last
+/// chunk stay bound, so the caller's tracked root arguments for `base`'s
+/// parameter are stale.
 pub(crate) fn direct(
     list: &HostList,
     groups: [u32; 3],
     base: Option<(u32, u32)>,
     mesh: bool,
     mut run: impl FnMut([u32; 3]),
-) {
+) -> bool {
     let Some(groups) = direct_groups(groups, mesh) else {
-        return;
+        return false;
     };
     let extent = groups.map(|n| n.min(LIMIT));
     if groups.contains(&0) {
         run(extent);
-        return;
+        return false;
     }
     if groups == extent {
         run(groups);
-        return;
+        return false;
     }
     for z in (0..groups[2]).step_by(extent[2] as usize) {
         for y in (0..groups[1]).step_by(extent[1] as usize) {
@@ -872,6 +878,7 @@ pub(crate) fn direct(
             }
         }
     }
+    true
 }
 
 fn uav_barrier(buffer: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
@@ -884,6 +891,25 @@ fn uav_barrier(buffer: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
                 pResource: unsafe { std::mem::transmute_copy(buffer) },
             }),
         },
+    }
+}
+
+/// Whether the opening unordered access barrier of a clamp run on buffer
+/// `id` is due for write revision `revision`: a revision the list has not
+/// ordered yet. A buffer's first revision 0 means nothing in this list
+/// wrote it — but earlier lists of the same submission may have (the
+/// pending-writes flag `dirty` says so, and it is also raised on a fresh
+/// list), so only a first revision 0 with nothing pending orders nothing;
+/// later, a revision different from the last ordered one asks for one.
+fn barrier_due(
+    ordered: &mut std::collections::HashMap<usize, u64>,
+    id: usize,
+    revision: u64,
+    dirty: bool,
+) -> bool {
+    match ordered.insert(id, revision) {
+        Some(previous) => previous != revision,
+        None => revision != 0 || dirty,
     }
 }
 
@@ -927,6 +953,36 @@ mod tests {
         assert!(!rest_from(Some(OsStr::new("0"))));
         assert!(!rest_from(Some(OsStr::new("true"))));
         assert!(rest_from(Some(OsStr::new("1"))));
+    }
+
+    /// A list's first run orders a buffer with no recorded write without a
+    /// barrier only when no shader write is pending on the list; with one
+    /// pending (earlier lists of the same submission may have written it),
+    /// and for a written buffer, or a revision changed after the fact, it
+    /// asks for one (`bound_with`).
+    #[test]
+    fn the_first_run_of_an_unwritten_buffer_needs_no_barrier() {
+        let mut ordered = std::collections::HashMap::new();
+        // Nothing wrote the arguments in this list and nothing is pending:
+        // no barrier.
+        assert!(!super::barrier_due(&mut ordered, 1, 0, false));
+        // A write recorded since: a barrier, then nothing while the
+        // revision stays.
+        assert!(super::barrier_due(&mut ordered, 1, 1, false));
+        assert!(!super::barrier_due(&mut ordered, 1, 1, false));
+        assert!(super::barrier_due(&mut ordered, 1, 2, false));
+        assert!(!super::barrier_due(&mut ordered, 1, 2, false));
+        // A second buffer of the same run decides on its own revision.
+        assert!(!super::barrier_due(&mut ordered, 2, 0, false));
+        assert!(super::barrier_due(&mut ordered, 2, 1, false));
+        // A revision backwards (a recycled list, fresh counters): barrier.
+        assert!(super::barrier_due(&mut ordered, 2, 0, false));
+        // A first ordering while writes are still pending (earlier lists of
+        // the same submission may have written the buffer): a barrier even
+        // at revision 0, and only once the revision is recorded.
+        assert!(super::barrier_due(&mut ordered, 3, 0, true));
+        assert!(!super::barrier_due(&mut ordered, 3, 0, true));
+        assert!(super::barrier_due(&mut ordered, 3, 1, true));
     }
 
     /// Clamps `records` records of `kind`, filled by repeating `words`,
