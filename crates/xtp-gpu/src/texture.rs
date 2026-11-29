@@ -70,7 +70,12 @@
 //! copy is recorded. Nothing is detiled from memory that is not mapped
 //! (but the units of a reserved host copy whose memory is): the host copy
 //! keeps its texels. The memory is read for a detiling into one room
-//! shared by the checks, not into a copy of its own kept per texture.
+//! shared by the checks, not into a copy of its own kept per texture. A
+//! kept room is pure scratch, refilled from title memory at the next
+//! check: while the system's commit is high a thread keeps less of it
+//! (the budget `XTP_SNAPSHOT_KEPT_MIB` sets), a room no check reused for
+//! some passes goes (`XTP_SNAPSHOT_IDLE_PASSES`), and memory nothing can
+//! be read from keeps no room at all.
 //!
 //! Textures read through descriptor tables are brought up to date by the
 //! draws that read them. Directly indexed views are not known per draw:
@@ -387,23 +392,186 @@ static RELEASE_CURSOR: Mutex<usize> = Mutex::new(0);
 
 /// Maximum snapshot buffer capacity retained per thread in [`SNAPSHOT`]
 /// (64 MiB), so an outlier huge texture does not permanently pin
-/// multi-hundred-MiB allocations across worker threads.
+/// multi-hundred-MiB allocations across worker threads; while the system's
+/// commit is high ([`commit_pressure`]) what is kept falls to
+/// [`TRIMMED_SNAPSHOT_KEPT`]. `XTP_SNAPSHOT_KEPT_MIB` overrides the base
+/// budget (MiB; `0`: keep nothing).
 const MAX_SNAPSHOT_KEPT: usize = 64 << 20;
+
+/// What a thread's snapshot room is kept under while the system's commit is
+/// high ([`commit_pressure`], 16 MiB): rooms over it are dropped instead of
+/// kept, so a host running out of commit is not held out of it by scratch.
+const TRIMMED_SNAPSHOT_KEPT: usize = 16 << 20;
+
+/// Passes a check may leave a thread's kept room unused before it is purged
+/// (8): a worker thread that left texture checks behind does not keep its
+/// room pinned for the rest of the session. `XTP_SNAPSHOT_IDLE_PASSES`
+/// overrides it (passes; `0`, `off` or `false`: never).
+const SNAPSHOT_IDLE: u64 = 8;
 
 thread_local! {
     /// Per-thread scratch room for a check's snapshot of texture memory,
     /// avoiding mutex contention when worker threads check textures in parallel.
     static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The pass ([`SWEEPS`]) a check last gave this thread's room back at:
+    /// the age [`keeps_room`] judges it by.
+    static SNAPSHOT_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`MAX_SNAPSHOT_KEPT`] or `XTP_SNAPSHOT_KEPT_MIB` (MiB): the budget a
+/// thread's snapshot room is kept under while the system's commit is not
+/// high ([`commit_pressure`]).
+fn snapshot_kept() -> usize {
+    static KEPT: OnceLock<usize> = OnceLock::new();
+    *KEPT.get_or_init(|| kept_of(env("XTP_SNAPSHOT_KEPT_MIB").as_deref()))
+}
+
+/// What `XTP_SNAPSHOT_KEPT_MIB`'s value asks: a number of MiB, `0` keeping
+/// nothing; unset, or not a number, [`MAX_SNAPSHOT_KEPT`].
+fn kept_of(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        None => MAX_SNAPSHOT_KEPT,
+        Some(v) => match v.parse::<usize>() {
+            Ok(mib) => mib.saturating_mul(1 << 20),
+            Err(_) => {
+                tracing::warn!(
+                    value = v,
+                    "XTP_SNAPSHOT_KEPT_MIB is not a number of MiB: keeping {}",
+                    MAX_SNAPSHOT_KEPT >> 20
+                );
+                MAX_SNAPSHOT_KEPT
+            }
+        },
+    }
+}
+
+/// [`SNAPSHOT_IDLE`] or `XTP_SNAPSHOT_IDLE_PASSES` (passes): the age a
+/// thread's kept room may reach before a check purges it.
+fn snapshot_idle() -> Option<u64> {
+    static IDLE: OnceLock<Option<u64>> = OnceLock::new();
+    *IDLE.get_or_init(|| idle_after_of(env("XTP_SNAPSHOT_IDLE_PASSES").as_deref()))
+}
+
+/// What `XTP_SNAPSHOT_IDLE_PASSES`'s value asks: a number of passes, `0`,
+/// `off` or `false` never; unset, or not a number, [`SNAPSHOT_IDLE`].
+fn idle_after_of(value: Option<&str>) -> Option<u64> {
+    match value.map(str::trim) {
+        None => Some(SNAPSHOT_IDLE),
+        Some(v) if off(v) => None,
+        Some(v) => Some(v.parse::<u64>().unwrap_or_else(|_| {
+            tracing::warn!(
+                value = v,
+                "XTP_SNAPSHOT_IDLE_PASSES is not a number of passes: {SNAPSHOT_IDLE}"
+            );
+            SNAPSHOT_IDLE
+        })),
+    }
+}
+
+/// Whether the system's commit is high now ([`commit_is_high`] of
+/// `GlobalMemoryStatusEx`), read at most once a pass of [`SWEEPS`]: the
+/// pattern of the low-memory host defaults. Tests read nothing.
+fn commit_pressure() -> bool {
+    static READ_AT: AtomicU64 = AtomicU64::new(0);
+    static HIGH: AtomicBool = AtomicBool::new(false);
+    if cfg!(test) {
+        return false;
+    }
+    let now = SWEEPS.load(Ordering::Relaxed);
+    if READ_AT.load(Ordering::Relaxed) != now {
+        HIGH.store(commit_is_high(commit_room()), Ordering::Relaxed);
+        READ_AT.store(now, Ordering::Relaxed);
+    }
+    HIGH.load(Ordering::Relaxed)
+}
+
+/// The system's commit limit and the commit still free, in bytes, from
+/// `GlobalMemoryStatusEx` (its page-file fields hold the commit).
+fn commit_room() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a sized structure of ours.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0)
+        .then_some((status.ullTotalPageFile, status.ullAvailPageFile))
+}
+
+/// Whether less than an eighth of a commit limit of `limit` bytes is free.
+/// No limit (a status that failed) is never high.
+fn commit_is_high(limit: Option<(u64, u64)>) -> bool {
+    limit.is_some_and(|(limit, avail)| avail < limit / 8)
+}
+
+/// The budget a room is kept under now ([`kept_budget_of`] of
+/// [`snapshot_kept`] and [`commit_pressure`]).
+fn kept_budget() -> usize {
+    kept_budget_of(snapshot_kept(), commit_pressure())
+}
+
+/// The budget a room is kept under: the base one (`base`), or the smaller
+/// [`TRIMMED_SNAPSHOT_KEPT`] while `pressure` says the system's commit is
+/// high — whichever keeps less.
+fn kept_budget_of(base: usize, pressure: bool) -> usize {
+    if pressure {
+        base.min(TRIMMED_SNAPSHOT_KEPT)
+    } else {
+        base
+    }
+}
+
+/// Whether a kept room of `capacity` bytes, `idle` passes after a check last
+/// used it, stays kept for the next one: rooms over the budget now kept go,
+/// and so does a room no check reused for `idle_after` passes (`None`: never
+/// by age). A kept room is pure scratch — what it held was hashed and detiled
+/// into the staging buffer, and is read again from title memory at the next
+/// check — so purging one moves an allocation, never a byte a copy reads.
+fn keeps_room(capacity: usize, idle: u64, idle_after: Option<u64>, budget: usize) -> bool {
+    capacity <= budget && idle_after.is_none_or(|after| idle <= after)
+}
+
+/// Purges this thread's [`SNAPSHOT`] room when [`keeps_room`] no longer
+/// keeps it, at the pass `now`. A worker thread gone back to waiting calls
+/// no check, so no [`take_room`] would judge its room again:
+/// [`trim_room`] is called for it there.
+fn trim_room_at(now: u64) {
+    let _ = SNAPSHOT.try_with(|cell| {
+        let mut kept = cell.borrow_mut();
+        if !keeps_room(
+            kept.capacity(),
+            now.saturating_sub(SNAPSHOT_AT.get()),
+            snapshot_idle(),
+            kept_budget(),
+        ) {
+            *kept = Vec::new();
+        }
+    });
+}
+
+/// [`trim_room_at`] at the current pass: called when a worker thread of the
+/// shared pool ([`crate::workers`]) goes back to waiting, so its room does
+/// not stay pinned for the rest of the session.
+pub(crate) fn trim_room() {
+    trim_room_at(SWEEPS.load(Ordering::Relaxed));
 }
 
 /// Takes this thread's [`SNAPSHOT`] room with `len() == 0` and capacity for at
 /// least `len` bytes, without zero-filling it first: callers fill `0..len`
 /// through `spare_capacity_mut()[..len]` and call `set_len(len)` only after
 /// every byte is initialized (or `resize(len, 0)` on a sparse fallback), then
-/// return it via [`give_room`].
+/// return it via [`give_room`]. A kept room over the budget now kept
+/// ([`kept_budget`]) is purged first; an idle one is purged where its thread
+/// waits ([`trim_room`]), not here, where it is about to be used again.
 fn take_room(len: usize) -> Vec<u8> {
     let mut room = SNAPSHOT
-        .try_with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+        .try_with(|cell| {
+            let mut kept = cell.borrow_mut();
+            if kept.capacity() > kept_budget() {
+                *kept = Vec::new();
+            }
+            std::mem::take(&mut *kept)
+        })
         .unwrap_or_default();
     room.clear();
     if room.capacity() < len {
@@ -413,10 +581,10 @@ fn take_room(len: usize) -> Vec<u8> {
 }
 
 /// Returns a room handed out by [`take_room`] to this thread's [`SNAPSHOT`],
-/// keeping the larger buffer up to [`MAX_SNAPSHOT_KEPT`]; oversized outlier
-/// allocations are dropped instead of pinning memory on worker threads.
+/// keeping the larger buffer up to the budget now kept ([`kept_budget`]);
+/// over it, the room is dropped instead of pinning memory on worker threads.
 fn give_room(mut room: Vec<u8>) {
-    if room.capacity() > MAX_SNAPSHOT_KEPT {
+    if room.capacity() > kept_budget() {
         return;
     }
     room.clear();
@@ -425,6 +593,7 @@ fn give_room(mut room: Vec<u8>) {
         if room.capacity() > kept.capacity() {
             *kept = room;
         }
+        SNAPSHOT_AT.set(SWEEPS.load(Ordering::Relaxed));
     });
 }
 
@@ -2639,7 +2808,10 @@ impl Staging {
                 return Some(room);
             }
         }
-        give_room(room);
+        // Nothing was read: the memory is not resident (streamed out)
+        // or has no complete committed unit, so nothing mirrors it, and
+        // the room sized for it is dropped rather than kept (#177).
+        drop(room);
         None
     }
 
@@ -5800,6 +5972,104 @@ pub(crate) mod tests {
         assert!(lru_order(&[]).is_empty());
     }
 
+    #[test]
+    fn snapshot_room_switches_follow_their_variables() {
+        assert_eq!(kept_of(None), MAX_SNAPSHOT_KEPT);
+        assert_eq!(kept_of(Some("16")), 16 << 20);
+        assert_eq!(kept_of(Some(" 32 ")), 32 << 20);
+        assert_eq!(kept_of(Some("0")), 0);
+        assert_eq!(kept_of(Some("soon")), MAX_SNAPSHOT_KEPT);
+        assert_eq!(idle_after_of(None), Some(SNAPSHOT_IDLE));
+        assert_eq!(idle_after_of(Some("3")), Some(3));
+        assert_eq!(idle_after_of(Some("off")), None);
+        assert_eq!(idle_after_of(Some("0")), None);
+        assert_eq!(idle_after_of(Some("false")), None);
+        assert_eq!(idle_after_of(Some("later")), Some(SNAPSHOT_IDLE));
+    }
+
+    #[test]
+    fn snapshot_room_policy_keeps_by_budget_and_age() {
+        // The base budget is what is kept, and an outlier room goes.
+        assert!(keeps_room(
+            MAX_SNAPSHOT_KEPT,
+            0,
+            Some(SNAPSHOT_IDLE),
+            MAX_SNAPSHOT_KEPT
+        ));
+        assert!(!keeps_room(
+            MAX_SNAPSHOT_KEPT + 4096,
+            0,
+            Some(SNAPSHOT_IDLE),
+            MAX_SNAPSHOT_KEPT
+        ));
+        // Under commit pressure the budget falls to the trimmed one, and a
+        // room the base budget kept goes; a base budget under it stands.
+        assert_eq!(kept_budget_of(MAX_SNAPSHOT_KEPT, false), MAX_SNAPSHOT_KEPT);
+        assert_eq!(
+            kept_budget_of(MAX_SNAPSHOT_KEPT, true),
+            TRIMMED_SNAPSHOT_KEPT
+        );
+        assert_eq!(kept_budget_of(4 << 20, true), 4 << 20);
+        assert!(!keeps_room(
+            32 << 20,
+            0,
+            Some(SNAPSHOT_IDLE),
+            TRIMMED_SNAPSHOT_KEPT
+        ));
+        // A room no check reused for more than the idle passes goes,
+        // whatever its size; `None` never purges by age.
+        assert!(keeps_room(
+            4096,
+            SNAPSHOT_IDLE,
+            Some(SNAPSHOT_IDLE),
+            MAX_SNAPSHOT_KEPT
+        ));
+        assert!(!keeps_room(
+            4096,
+            SNAPSHOT_IDLE + 1,
+            Some(SNAPSHOT_IDLE),
+            MAX_SNAPSHOT_KEPT
+        ));
+        assert!(keeps_room(4096, u64::MAX, None, MAX_SNAPSHOT_KEPT));
+    }
+
+    #[test]
+    fn commit_pressure_predicate() {
+        // Less than an eighth of the commit limit free: high. An eighth or
+        // more, or no limit read: not.
+        assert!(commit_is_high(Some((8, 0))));
+        assert!(commit_is_high(Some((16, 1))));
+        assert!(!commit_is_high(Some((8, 1))));
+        assert!(!commit_is_high(Some((16, 2))));
+        assert!(!commit_is_high(None));
+    }
+
+    /// The capacity this thread's [`SNAPSHOT`] room is kept with (tests).
+    #[cfg(test)]
+    fn room_capacity() -> usize {
+        SNAPSHOT
+            .try_with(|cell| cell.borrow().capacity())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_stale_room_is_purged_and_an_oversized_one_is_not_kept() {
+        // A room given back is kept for the next check...
+        let kept = take_room(1 << 20);
+        assert!(kept.capacity() >= 1 << 20);
+        give_room(kept);
+        assert_eq!(room_capacity(), 1 << 20);
+        // ...until no check has reused it for more than the idle passes.
+        trim_room_at(SWEEPS.load(Ordering::Relaxed) + SNAPSHOT_IDLE + 1);
+        assert_eq!(room_capacity(), 0);
+        // A room over the budget now kept is dropped, not kept: the next
+        // take reserves only what its check needs.
+        let huge = take_room(MAX_SNAPSHOT_KEPT + 4096);
+        assert!(huge.capacity() >= MAX_SNAPSHOT_KEPT + 4096);
+        give_room(huge);
+        assert_eq!(room_capacity(), 0);
+    }
+
     /// A list reset while its submission runs hands what it holds to the
     /// timeline until that submission has run: a sweep in between releases
     /// nothing, however idle the texture; one after it releases the buffer
@@ -6657,6 +6927,9 @@ pub(crate) mod tests {
             let _ = unsafe { VirtualFree(at as *mut _, tail_page, MEM_DECOMMIT) };
             assert!(!state.filled_units(&tiles).into_iter().any(|u| u));
             assert!(state.snapshot(size).is_none());
+            // Nothing was read: no room is kept for memory that is not
+            // resident any more, however big the last one was.
+            assert_eq!(room_capacity(), 0, "a failed snapshot keeps no room");
         }
 
         let _ = gpu;
