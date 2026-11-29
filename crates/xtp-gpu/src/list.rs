@@ -12,6 +12,9 @@
 
 use std::mem::offset_of;
 
+#[cfg(windows)]
+pub(crate) mod thin;
+
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
@@ -126,12 +129,16 @@ struct List {
     /// `DispatchX` reads.
     #[cfg(windows)]
     pipeline: std::sync::atomic::AtomicUsize,
+    /// Opt-in thin command stream recorded ahead of worker translation (`XTP_THIN=1`).
+    #[cfg(windows)]
+    thin: thin::Front,
 }
 #[cfg(windows)]
 impl Drop for List {
-    /// The GPU may still read its upload memory, which goes before the host
-    /// list (which waits for its submission too).
+    /// Stops any worker still translating `self.thin`, then lets the host list
+    /// settle so upload memory outlives GPU use.
     fn drop(&mut self) {
+        self.thin.abandon();
         if let Some(host) = &self.host {
             host.settle();
         }
@@ -149,6 +156,34 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Custom recording work injected at a command's position inside a title list.
+#[cfg(windows)]
+pub(crate) type External =
+    Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) -> bool + Send>;
+
+/// Runs `work` at this place in `this`, or appends it into the thin stream
+/// when `XTP_THIN=1` is active.
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let work = match thin::put_external(this, work) {
+        Ok(()) => return true,
+        Err(work) => work,
+    };
+    run_external(this, work)
+}
+
+#[cfg(windows)]
+fn run_external(this: This, work: External) -> bool {
+    let mut ran = false;
+    with_state(this, |host, state| {
+        ran = work(host, state);
+    });
+    ran
 }
 
 /// A host compute pass replaced the title's root signature and pipeline.
@@ -242,12 +277,20 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
+    #[cfg(windows)]
+    let thin = thin::on();
+    #[cfg(not(windows))]
+    let thin = false;
+    let object = match (crate::device::newer(), thin) {
+        #[cfg(windows)]
+        (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
+        #[cfg(windows)]
+        (false, true) => Object::new(&THIN_FUNCTIONS),
+        _ if crate::device::newer() => Object::new(&NEWER_LIST_FUNCTIONS),
+        _ => Object::new(&LIST_FUNCTIONS),
+    };
     let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
-        },
+        object,
         kind,
         put: [0; 5],
         reserved: [0; 64],
@@ -274,9 +317,16 @@ fn new_list(
         },
         #[cfg(windows)]
         pipeline: std::sync::atomic::AtomicUsize::new(pipeline as usize),
+        #[cfg(windows)]
+        thin: Default::default(),
     });
     let made = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if made == S_OK {
+        #[cfg(windows)]
+        if thin {
+            // SAFETY: `object::hand_out` wrote a valid `List` pointer into `out`.
+            thin::begin(unsafe { *out });
+        }
         crate::pipeline::bound(pipeline);
     }
     made
@@ -1652,12 +1702,31 @@ pub struct UpscaleExtra {
 /// `output` in unordered access, the states the title gives FidelityFX.
 /// False (nothing recorded) without a host GPU, without host copies of the
 /// textures or views of them, or without descriptor slots.
+#[cfg(windows)]
+struct SendUpscale {
+    u: Upscale,
+    extra: Option<UpscaleExtra>,
+}
+
+#[cfg(windows)]
+impl SendUpscale {
+    fn parts(&self) -> (&Upscale, Option<&UpscaleExtra>) {
+        (&self.u, self.extra.as_ref())
+    }
+}
+
+// SAFETY: pointers inside `Upscale`/`UpscaleExtra` stay valid until list translation/execution completes.
+#[cfg(windows)]
+unsafe impl Send for SendUpscale {}
+
 pub fn upscale(u: &Upscale) -> bool {
     #[cfg(windows)]
     {
-        let mut ran = false;
-        with_state(u.list, |list, state| ran = upscale::record(list, state, u));
-        ran
+        let payload = SendUpscale { u: *u, extra: None };
+        external(
+            u.list,
+            Box::new(move |list, state| upscale::record(list, state, payload.parts().0)),
+        )
     }
     #[cfg(not(windows))]
     {
@@ -1672,37 +1741,44 @@ pub fn upscale_with(u: &Upscale, extra: &UpscaleExtra) -> bool {
     #[cfg(windows)]
     {
         if crate::streamline::serving() {
-            let mut handled = false;
-            with_state(u.list, |list, state| {
-                let sl_up = crate::streamline::Upscale {
-                    context: extra.context,
-                    list: u.list,
-                    resources: extra.resources,
-                    camera: crate::streamline::plan::Camera {
-                        jitter: u.jitter,
-                        motion_scale: extra.motion_scale,
-                        render: u.render,
-                        output: u.size,
-                        near: extra.near,
-                        far: extra.far,
-                        fov_y: extra.fov_y,
-                        reset: extra.reset,
-                        flags: extra.flags,
-                    },
-                    pre_exposure: extra.pre_exposure,
-                    frame_ms: extra.frame_time_delta,
-                };
-                match crate::streamline::upscale(list, &sl_up) {
-                    crate::streamline::Taken::Dlss => {
-                        state.forget_host();
-                        handled = true;
+            let payload = SendUpscale {
+                u: *u,
+                extra: Some(*extra),
+            };
+            return external(
+                u.list,
+                Box::new(move |list, state| {
+                    let (u, extra) = payload.parts();
+                    let extra = extra.expect("extra");
+                    let sl_up = crate::streamline::Upscale {
+                        context: extra.context,
+                        list: u.list,
+                        resources: extra.resources,
+                        camera: crate::streamline::plan::Camera {
+                            jitter: u.jitter,
+                            motion_scale: extra.motion_scale,
+                            render: u.render,
+                            output: u.size,
+                            near: extra.near,
+                            far: extra.far,
+                            fov_y: extra.fov_y,
+                            reset: extra.reset,
+                            flags: extra.flags,
+                        },
+                        pre_exposure: extra.pre_exposure,
+                        frame_ms: extra.frame_time_delta,
+                    };
+                    match crate::streamline::upscale(list, &sl_up) {
+                        crate::streamline::Taken::Dlss => {
+                            state.forget_host();
+                            true
+                        }
+                        crate::streamline::Taken::Noted | crate::streamline::Taken::No(_) => {
+                            upscale::record(list, state, u)
+                        }
                     }
-                    crate::streamline::Taken::Noted | crate::streamline::Taken::No(_) => {
-                        handled = upscale::record(list, state, u);
-                    }
-                }
-            });
-            return handled;
+                }),
+            );
         }
         upscale(u)
     }
@@ -2875,6 +2951,10 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+#[cfg(windows)]
+static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
+#[cfg(windows)]
+static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(test)]
 mod tests {

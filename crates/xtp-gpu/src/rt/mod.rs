@@ -686,6 +686,7 @@ fn evicting<T>(make: impl Fn() -> Option<T>) -> Option<T> {
 /// # Safety
 /// `list` is a live title command list.
 pub unsafe fn host_tlas(list: *const Object, title_tlas: u64) -> Option<u64> {
+    crate::list::thin::flush(list);
     host_tlas_in(crate::list::host_list(list)?, title_tlas)
 }
 
@@ -818,6 +819,7 @@ pub use host_tlas as host_tlas_for_list;
 /// # Safety
 /// `list` is a live title command list and `handle` is a readable title descriptor slot.
 pub unsafe fn descriptor_tlas(list: *const Object, handle: u64) -> Option<u64> {
+    crate::list::thin::flush(list);
     descriptor_tlas_in(crate::list::host_list(list)?, handle)
 }
 
@@ -1143,6 +1145,7 @@ unsafe fn build_one(
     ordered: bool,
     title_bytes: Option<u64>,
 ) -> Mirrored {
+    crate::list::thin::flush(title_list);
     let dst = desc.DestAccelerationStructureData;
     if dst == 0 || !builds_on() {
         return Mirrored {
@@ -1246,6 +1249,7 @@ unsafe fn build_batch_sized_counted<'a>(
     title_list: *const Object,
     descs: impl Iterator<Item = (&'a Build, Option<u64>)>,
 ) -> u32 {
+    crate::list::thin::flush(title_list);
     if !builds_on() {
         return 0;
     }
@@ -1475,6 +1479,7 @@ impl Builder {
     /// # Safety
     /// `list` is a live title list.
     pub unsafe fn copy(&self, list: *const Object, dst: u64, src: u64, mode: i32) -> bool {
+        crate::list::thin::flush(list);
         if dst == 0 || !builds_on() {
             return false;
         }
