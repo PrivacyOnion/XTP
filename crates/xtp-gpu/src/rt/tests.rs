@@ -2222,3 +2222,200 @@ fn rt_two_tlas_descriptors_bind_and_dispatch_together() {
     }
     list.run();
 }
+
+#[test]
+fn rt_blas_batch_decodes_builds_and_traces_together() {
+    let test = "rt_blas_batch_decodes_builds_and_traces_together";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    let (v0, i0) = (TitleBuffer::new(36), TitleBuffer::new(8));
+    v0.set_words(|i| POSITIONS[i].to_bits());
+    i0.set_words(|i| [1 << 16, 2][i]);
+    let (v1, i1) = (TitleBuffer::new(36), TitleBuffer::new(8));
+    let shifted: [f32; 9] = [-1., -1., 4., 3., -1., 4., -1., 3., 4.];
+    v1.set_words(|i| shifted[i].to_bits());
+    i1.set_words(|i| [1 << 16, 2][i]);
+    let (blas0, blas1, tlas0, tlas1) = (
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+    );
+    let (g0, g1) = (geometry(&v0, &i0), geometry(&v1, &i1));
+    let (inst0, inst1) = (
+        instances_of(&[blas0.address()]),
+        instances_of(&[blas1.address()]),
+    );
+    let list = TitleList::new();
+    let descs = [
+        Build {
+            DestAccelerationStructureData: blas0.address(),
+            Inputs: blas_input(&g0),
+            ..Default::default()
+        },
+        Build {
+            DestAccelerationStructureData: blas1.address(),
+            Inputs: blas_input(&g1),
+            ..Default::default()
+        },
+    ];
+    // SAFETY: title list, geometries, and instance arrays are live.
+    unsafe {
+        Builder.build_batch_sized(list.this(), descs.iter().map(|d| (d, Some(1024))));
+        assert!(Builder.build(list.this(), &tlas_desc(tlas0.address(), &inst0)));
+        assert!(Builder.build(list.this(), &tlas_desc(tlas1.address(), &inst1)));
+    }
+    list.run();
+    if rays {
+        let (slot0, slot1) = (
+            Descriptor::new(tlas0.address()),
+            Descriptor::new(tlas1.address()),
+        );
+        let trace_list = TitleList::new();
+        let (out0, out1) = (unwritten(), unwritten());
+        trace(
+            gpu.host(),
+            &trace_list,
+            Scene::Descriptor(slot0.handle()),
+            &out0,
+        );
+        trace(
+            gpu.host(),
+            &trace_list,
+            Scene::Descriptor(slot1.handle()),
+            &out1,
+        );
+        trace_list.run();
+        assert_eq!(out0.words(), hit());
+        // Ray starts at z = -2 along +z, so a triangle at z = 4 is hit at t = 6.
+        assert_eq!(out1.words(), [1, 6.0f32.to_bits(), 0, 0]);
+    }
+    // Rehydration also batches multiple contiguous BLASes and reports count.
+    let rehydrate_list = TitleList::new();
+    // SAFETY: title list and descriptors are live.
+    let count = unsafe {
+        rehydrate_batch_sized(rehydrate_list.this(), descs.iter().map(|d| (d, Some(1024))))
+    };
+    rehydrate_list.run();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn rt_blas_batch_flushes_overlapping_destinations_in_order() {
+    let test = "rt_blas_batch_flushes_overlapping_destinations_in_order";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    let (v0, i0) = (TitleBuffer::new(36), TitleBuffer::new(8));
+    v0.set_words(|i| POSITIONS[i].to_bits());
+    i0.set_words(|i| [1 << 16, 2][i]);
+    let (v1, i1) = (TitleBuffer::new(36), TitleBuffer::new(8));
+    let shifted: [f32; 9] = [-1., -1., 5., 3., -1., 5., -1., 3., 5.];
+    v1.set_words(|i| shifted[i].to_bits());
+    i1.set_words(|i| [1 << 16, 2][i]);
+    let (blas, tlas) = (TitleBuffer::new(1024), TitleBuffer::new(1024));
+    let (g0, g1) = (geometry(&v0, &i0), geometry(&v1, &i1));
+    let instances = instances_of(&[blas.address()]);
+    let first = Build {
+        DestAccelerationStructureData: blas.address(),
+        Inputs: blas_input(&g0),
+        ..Default::default()
+    };
+    let second = Build {
+        DestAccelerationStructureData: blas.address(),
+        Inputs: blas_input(&g1),
+        ..Default::default()
+    };
+    let list = TitleList::new();
+    // SAFETY: title list, geometries, and instances are live.
+    unsafe {
+        Builder.build_batch_sized(
+            list.this(),
+            [(&first, Some(1024)), (&second, Some(1024))].into_iter(),
+        );
+        assert!(Builder.build(list.this(), &tlas_desc(tlas.address(), &instances)));
+    }
+    list.run();
+    if rays {
+        let slot = Descriptor::new(tlas.address());
+        let trace_list = TitleList::new();
+        let out = unwritten();
+        trace(
+            gpu.host(),
+            &trace_list,
+            Scene::Descriptor(slot.handle()),
+            &out,
+        );
+        trace_list.run();
+        // Ray starts at z = -2 along +z, so a triangle at z = 5 is hit at t = 7.
+        assert_eq!(out.words(), [1, 7.0f32.to_bits(), 0, 0]);
+    }
+}
+
+#[test]
+fn rt_blas_batch_isolates_refused_entries_from_valid_siblings() {
+    let test = "rt_blas_batch_isolates_refused_entries_from_valid_siblings";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    let (v0, i0) = (TitleBuffer::new(36), TitleBuffer::new(8));
+    v0.set_words(|i| POSITIONS[i].to_bits());
+    i0.set_words(|i| [1 << 16, 2][i]);
+    let (v1, i1) = (TitleBuffer::new(36), TitleBuffer::new(8));
+    let shifted: [f32; 9] = [-1., -1., 3., 3., -1., 3., -1., 3., 3.];
+    v1.set_words(|i| shifted[i].to_bits());
+    i1.set_words(|i| [1 << 16, 2][i]);
+    let (blas0, bad_blas, blas1, tlas) = (
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+    );
+    let g0 = geometry(&v0, &i0);
+    // Stride shorter than R32G32B32_FLOAT forces host validation refusal.
+    let mut g_bad = geometry(&v0, &i0);
+    g_bad.Anonymous.Triangles.VertexBuffer.StrideInBytes = 4;
+    let g1 = geometry(&v1, &i1);
+    let instances = instances_of(&[blas0.address(), blas1.address()]);
+    let descs = [
+        Build {
+            DestAccelerationStructureData: blas0.address(),
+            Inputs: blas_input(&g0),
+            ..Default::default()
+        },
+        Build {
+            DestAccelerationStructureData: bad_blas.address(),
+            Inputs: blas_input(&g_bad),
+            ..Default::default()
+        },
+        Build {
+            DestAccelerationStructureData: blas1.address(),
+            Inputs: blas_input(&g1),
+            ..Default::default()
+        },
+    ];
+    let list = TitleList::new();
+    // SAFETY: title list and descriptors are live.
+    unsafe {
+        Builder.build_batch_sized(list.this(), descs.iter().map(|d| (d, Some(1024))));
+        assert!(Builder.build(list.this(), &tlas_desc(tlas.address(), &instances)));
+    }
+    list.run();
+    assert!(!registry().structures.contains_key(&bad_blas.address()));
+    assert!(registry().structures.contains_key(&blas0.address()));
+    assert!(registry().structures.contains_key(&blas1.address()));
+    if rays {
+        let slot = Descriptor::new(tlas.address());
+        let trace_list = TitleList::new();
+        let out = unwritten();
+        trace(
+            gpu.host(),
+            &trace_list,
+            Scene::Descriptor(slot.handle()),
+            &out,
+        );
+        trace_list.run();
+        assert_eq!(out.words(), hit());
+    }
+}

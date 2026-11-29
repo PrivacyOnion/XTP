@@ -444,15 +444,15 @@ extern "system" fn rehydrate(
         hr
     };
     if hr >= 0 && !descs.is_null() {
-        let mut recorded = 0;
-        for i in 0..count {
-            // SAFETY: the original call accepted this list and array of count descriptions.
-            let desc = unsafe { &*descs.add(i as usize) };
-            // SAFETY: the title list and the active CPU inputs are live for this call.
-            recorded += u32::from(unsafe {
-                xtp_gpu::rt::rehydrate_sized(list.cast(), desc, title_bytes(this, desc))
-            });
-        }
+        // SAFETY: the original call accepted this list and array of count descriptions.
+        let slice = unsafe { std::slice::from_raw_parts(descs, count as usize) };
+        // SAFETY: the title list and the active CPU inputs are live for this call.
+        let recorded = unsafe {
+            xtp_gpu::rt::rehydrate_batch_sized(
+                list.cast(),
+                slice.iter().map(|desc| (desc, title_bytes(this, desc))),
+            )
+        };
         debug!(
             count,
             recorded,

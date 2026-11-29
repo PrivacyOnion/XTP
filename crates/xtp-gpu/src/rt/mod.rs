@@ -441,6 +441,16 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     TABLE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn destination_end(start: u64, bytes: Option<u64>) -> (Option<(usize, u64)>, u64) {
+    let owner = crate::shadow::buffer_owner(start, bytes.unwrap_or(1));
+    let end = match (bytes.filter(|&n| n > 0), owner) {
+        (Some(n), _) => start.saturating_add(n),
+        (None, Some((_, end))) => end,
+        (None, None) => start.saturating_add(1),
+    };
+    (owner, end)
+}
+
 impl Registry {
     fn trace_slot(&mut self, address: u64) -> Slot {
         if let Some(range) = self.ranges.get(&address) {
@@ -561,12 +571,7 @@ impl Registry {
     }
 
     fn begin(&mut self, start: u64, bytes: Option<u64>) -> BuildSlot {
-        let owner = crate::shadow::buffer_owner(start, bytes.unwrap_or(1));
-        let end = match (bytes.filter(|&n| n > 0), owner) {
-            (Some(n), _) => start.saturating_add(n),
-            (None, Some((_, end))) => end,
-            (None, None) => start.saturating_add(1),
-        };
+        let (owner, end) = destination_end(start, bytes);
         let slot = self
             .ranges
             .get(&start)
@@ -851,6 +856,282 @@ struct Mirrored {
     barrier: bool,
 }
 
+const BATCH_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
+const SCRATCH_ALIGN: u64 = 256;
+
+fn sanitized_flags(
+    flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
+    flags
+        & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
+            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY)
+}
+
+struct PreparedBlas {
+    geometries: Vec<Geometry>,
+    jobs: Vec<indices::Job>,
+    inputs: Inputs,
+    result_bytes: u64,
+    scratch_bytes: u64,
+    decode_bytes: u64,
+}
+
+struct ChunkItem {
+    dst: u64,
+    end: u64,
+    title_bytes: Option<u64>,
+    prepared: Option<PreparedBlas>,
+}
+
+/// Prepares `inputs` for a bottom-level build without mutating `Registry`.
+///
+/// # Safety
+/// `list` is a live title list and `inputs` follows the builder ABI.
+unsafe fn prepare_blas(
+    recorder: &Recorder<'_>,
+    list: &HostList,
+    dst: u64,
+    title_bytes: Option<u64>,
+    inputs: &Inputs,
+) -> Option<PreparedBlas> {
+    let (owner, _) = destination_end(dst, title_bytes);
+    let known_extent =
+        title_bytes.map_or(owner.is_some(), |n| n > 0 && dst.checked_add(n).is_some());
+    if !known_extent {
+        return None;
+    }
+    let clean = Inputs {
+        Flags: sanitized_flags(inputs.Flags),
+        ..*inputs
+    };
+    // SAFETY: the descriptors are borrowed from this title call only.
+    let (geometries, jobs) = unsafe { triangles(list, &clean) }?;
+    let decode_bytes = indices::entry_bytes(&jobs)?;
+    let array_inputs = Inputs {
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            pGeometryDescs: geometries.as_ptr(),
+        },
+        ..clean
+    };
+    let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: `geometries` is live and initialized for `array_inputs`.
+    unsafe {
+        recorder
+            .device
+            .GetRaytracingAccelerationStructurePrebuildInfo(&array_inputs, &mut sizes);
+    }
+    if sizes.ResultDataMaxSizeInBytes == 0 {
+        return None;
+    }
+    Some(PreparedBlas {
+        geometries,
+        jobs,
+        inputs: clean,
+        result_bytes: sizes.ResultDataMaxSizeInBytes,
+        scratch_bytes: sizes.ScratchDataSizeInBytes,
+        decode_bytes,
+    })
+}
+
+fn refuse_blas_slot(list: Option<&HostList>, dst: u64, slot: BuildSlot) {
+    refused(Refused::Blas, dst);
+    if let Some(list) = list {
+        slot.submit(list, None);
+    }
+    registry().finish(dst, slot.generation, None);
+}
+
+/// Records a contiguous batch of bottom-level builds in one timestamped span,
+/// one combined `indices::record_batch`, a shared scratch buffer with 256-byte
+/// aligned slices, and a single trailing UAV barrier.
+fn flush_blas_chunk(
+    title_list: *const Object,
+    chunk: Vec<ChunkItem>,
+    ordered: bool,
+) -> (bool, u32) {
+    if chunk.is_empty() {
+        return (ordered, 0);
+    }
+    let list = crate::list::host_list(title_list);
+    let recorder = list.and_then(Recorder::new);
+    let (Some(list), Some(recorder)) = (list, recorder) else {
+        for item in chunk {
+            let slot = registry().begin(item.dst, item.title_bytes);
+            refuse_blas_slot(list, item.dst, slot);
+        }
+        return (false, 0);
+    };
+    struct ValidBlas {
+        dst: u64,
+        slot: BuildSlot,
+        result: Arc<ResultBuffer>,
+        prepared: PreparedBlas,
+        scratch_offset: u64,
+    }
+    let mut valid = Vec::with_capacity(chunk.len());
+    for item in chunk {
+        let slot = registry().begin(item.dst, item.title_bytes);
+        let built = if slot.known_extent {
+            item.prepared.and_then(|p| {
+                let result = recorder.result(Some(item.dst), p.result_bytes)?;
+                Some((result, p))
+            })
+        } else {
+            None
+        };
+        if let Some((result, prepared)) = built {
+            valid.push(ValidBlas {
+                dst: item.dst,
+                slot,
+                result,
+                prepared,
+                scratch_offset: 0,
+            });
+        } else {
+            refuse_blas_slot(Some(list), item.dst, slot);
+        }
+    }
+    if valid.is_empty() {
+        return (false, 0);
+    }
+    let _timing = crate::timestamps::command(list, crate::timestamps::What::RaytracingBuild, None);
+    let has_jobs = valid.iter().any(|v| !v.prepared.jobs.is_empty());
+    let mut ran_indices = false;
+    if has_jobs {
+        let mut batch_entries: Vec<indices::BatchEntry<'_>> = valid
+            .iter_mut()
+            .filter(|v| !v.prepared.jobs.is_empty())
+            .map(|v| indices::BatchEntry {
+                at: v.dst,
+                geometries: &mut v.prepared.geometries,
+                jobs: &v.prepared.jobs,
+            })
+            .collect();
+        if indices::record_batch(&recorder, title_list, &mut batch_entries).is_some() {
+            ran_indices = true;
+        } else {
+            // If batch decode allocation failed, retire entries that needed decode
+            // while keeping any job-free entries intact.
+            drop(batch_entries);
+            let mut kept = Vec::with_capacity(valid.len());
+            for v in valid {
+                if v.prepared.jobs.is_empty() {
+                    kept.push(v);
+                } else {
+                    refuse_blas_slot(Some(list), v.dst, v.slot);
+                }
+            }
+            valid = kept;
+        }
+    }
+    if valid.is_empty() {
+        return (false, 0);
+    }
+    let mut total_scratch = 0u64;
+    for v in &mut valid {
+        if v.prepared.scratch_bytes != 0 {
+            v.scratch_offset = total_scratch;
+            total_scratch += v.prepared.scratch_bytes.next_multiple_of(SCRATCH_ALIGN);
+        }
+    }
+    let mut scratch_base = 0u64;
+    if total_scratch != 0 {
+        let mut scratch = list.rt_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if scratch.as_ref().is_none_or(|b| width(b) < total_scratch) {
+            *scratch = evicting(|| {
+                buffer(
+                    &recorder,
+                    total_scratch,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )
+            });
+        }
+        let Some(current) = scratch.as_ref() else {
+            drop(scratch);
+            for v in valid {
+                refuse_blas_slot(Some(list), v.dst, v.slot);
+            }
+            return (false, 0);
+        };
+        list.keep(current);
+        // SAFETY: `current` is a live UAV buffer at least `total_scratch` bytes wide.
+        scratch_base = unsafe { current.GetGPUVirtualAddress() };
+    }
+    let producer = Producer::recorded(list);
+    let mut built_structures = Vec::with_capacity(valid.len());
+    // SAFETY: all GPU ranges are owned by this recording; each entry's scratch slice
+    // is disjoint and 256-byte aligned; the entry and trailing barriers order all
+    // prior/subsequent AS uses without per-BLAS barriers between independent builds.
+    unsafe {
+        if !ordered && !ran_indices {
+            recorder.commands.ResourceBarrier(&[uav_barrier()]);
+        }
+        for v in &valid {
+            let inputs = Inputs {
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    pGeometryDescs: v.prepared.geometries.as_ptr(),
+                },
+                ..v.prepared.inputs
+            };
+            let scratch_address = if v.prepared.scratch_bytes != 0 {
+                scratch_base + v.scratch_offset
+            } else {
+                0
+            };
+            let postbuild = inputs
+                .Flags
+                .contains(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION)
+                .then(|| compaction::request(list))
+                .flatten();
+            list.keep_rt_result(&v.result);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                // SAFETY: `inputs.pGeometryDescs` points to `v.prepared.geometries`.
+                let what = describe(&inputs);
+                format!(
+                    "host DXR build {what}, title address {:#x}, result {} at {:#x}, scratch {}",
+                    v.dst,
+                    v.prepared.result_bytes,
+                    v.result.gpu(),
+                    v.prepared.scratch_bytes
+                )
+            });
+            recorder.commands.BuildRaytracingAccelerationStructure(
+                &Build {
+                    Inputs: inputs,
+                    DestAccelerationStructureData: v.result.gpu(),
+                    ScratchAccelerationStructureData: scratch_address,
+                    SourceAccelerationStructureData: 0,
+                },
+                postbuild
+                    .as_ref()
+                    .map(|(desc, _)| std::slice::from_ref(desc)),
+            );
+            built_structures.push(Structure {
+                producer: producer.clone(),
+                result: v.result.clone(),
+                instances: None,
+                compacted_size: postbuild.map(|(_, size)| size),
+                holds: None,
+            });
+        }
+        recorder.commands.ResourceBarrier(&[uav_barrier()]);
+    }
+    let mut registered = 0u32;
+    for (v, structure) in valid.into_iter().zip(built_structures) {
+        v.slot.submit(list, Some(structure.clone()));
+        if registry().finish(v.dst, v.slot.generation, Some(structure)) {
+            registered += 1;
+        }
+    }
+    (true, registered)
+}
+
 /// Mirrors a title build and invalidates an older destination on failure.
 ///
 /// # Safety
@@ -877,11 +1158,7 @@ unsafe fn build_one(
         // The title supplies full geometry on refits. Rebuilding it also handles
         // changed index data without relying on DXR's fixed-topology update contract.
         let mut inputs = desc.Inputs;
-        inputs.Flags &= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
-            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION
-            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
-            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
-            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY;
+        inputs.Flags = sanitized_flags(inputs.Flags);
         let list = crate::list::host_list(title_list)?;
         let recorder = Recorder::new(list)?;
         let _timing =
@@ -958,6 +1235,109 @@ unsafe fn build_one(
     }
 }
 
+/// Builds a batch of acceleration structures, grouping contiguous disjoint
+/// bottom-level builds up to [`BATCH_BYTES_LIMIT`] into shared decode passes
+/// and barrier-free build sequences, and returns how many registered.
+///
+/// # Safety
+/// `title_list` is a live title list and all descriptors follow the single-build contract.
+unsafe fn build_batch_sized_counted<'a>(
+    title_list: *const Object,
+    descs: impl Iterator<Item = (&'a Build, Option<u64>)>,
+) -> u32 {
+    if !builds_on() {
+        return 0;
+    }
+    let mut ordered = false;
+    let mut registered = 0u32;
+    let mut chunk: Vec<ChunkItem> = Vec::new();
+    let mut chunk_decode = 0u64;
+    let mut chunk_scratch = 0u64;
+    let flush = |chunk: &mut Vec<ChunkItem>,
+                 chunk_decode: &mut u64,
+                 chunk_scratch: &mut u64,
+                 ordered: &mut bool,
+                 registered: &mut u32| {
+        if !chunk.is_empty() {
+            let (next_ordered, added) =
+                flush_blas_chunk(title_list, std::mem::take(chunk), *ordered);
+            *ordered = next_ordered;
+            *registered += added;
+            *chunk_decode = 0;
+            *chunk_scratch = 0;
+        }
+    };
+    for (desc, title_bytes) in descs {
+        let dst = desc.DestAccelerationStructureData;
+        if dst == 0 {
+            continue;
+        }
+        if desc.Inputs.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL {
+            flush(
+                &mut chunk,
+                &mut chunk_decode,
+                &mut chunk_scratch,
+                &mut ordered,
+                &mut registered,
+            );
+            // SAFETY: caller upholds live list and descriptor contract.
+            let mirrored = unsafe { build_one(title_list, desc, ordered, title_bytes) };
+            ordered = mirrored.barrier;
+            registered += u32::from(mirrored.registered);
+            continue;
+        }
+        let (_, end) = destination_end(dst, title_bytes);
+        if chunk.iter().any(|item| dst < item.end && item.dst < end) {
+            flush(
+                &mut chunk,
+                &mut chunk_decode,
+                &mut chunk_scratch,
+                &mut ordered,
+                &mut registered,
+            );
+        }
+        let prepared = crate::list::host_list(title_list).and_then(|list| {
+            let recorder = Recorder::new(list)?;
+            // SAFETY: caller upholds live descriptors.
+            unsafe { prepare_blas(&recorder, list, dst, title_bytes, &desc.Inputs) }
+        });
+        let (decode_bytes, scratch_aligned) = prepared.as_ref().map_or((0, 0), |p| {
+            (
+                p.decode_bytes,
+                p.scratch_bytes.next_multiple_of(SCRATCH_ALIGN),
+            )
+        });
+        if !chunk.is_empty()
+            && (chunk_decode + decode_bytes > BATCH_BYTES_LIMIT
+                || chunk_scratch + scratch_aligned > BATCH_BYTES_LIMIT)
+        {
+            flush(
+                &mut chunk,
+                &mut chunk_decode,
+                &mut chunk_scratch,
+                &mut ordered,
+                &mut registered,
+            );
+        }
+        chunk_decode += decode_bytes;
+        chunk_scratch += scratch_aligned;
+        chunk.push(ChunkItem {
+            dst,
+            end,
+            title_bytes,
+            prepared,
+        });
+    }
+    flush(
+        &mut chunk,
+        &mut chunk_decode,
+        &mut chunk_scratch,
+        &mut ordered,
+        &mut registered,
+    );
+    registered
+}
+
 /// What the host could not record at a title address.
 #[derive(Clone, Copy)]
 enum Refused {
@@ -995,6 +1375,33 @@ fn refused(what: Refused, address: u64) {
 pub unsafe fn rehydrate(list: *const Object, desc: &Build) -> bool {
     // SAFETY: the caller supplies a live list and descriptions.
     unsafe { rehydrate_sized(list, desc, None) }
+}
+
+/// Rehydrates a contiguous batch of title structures with title-supplied sizes
+/// and returns how many registered.
+///
+/// # Safety
+/// The list and CPU arrays obey the same contract as `rehydrate_sized`.
+pub unsafe fn rehydrate_batch_sized<'a>(
+    list: *const Object,
+    descs: impl Iterator<Item = (&'a Build, Option<u64>)>,
+) -> u32 {
+    #[cfg(feature = "diagnostics")]
+    if probe::enabled() {
+        let collected: Vec<_> = descs.collect();
+        // SAFETY: the caller supplies the same live inputs required by `build_batch_sized`.
+        let recorded = unsafe { build_batch_sized_counted(list, collected.iter().copied()) };
+        if let Some(host_list) = crate::list::host_list(list) {
+            for (desc, _) in &collected {
+                // SAFETY: the CPU descriptions remain borrowed for this entire rehydration call.
+                let sampled = unsafe { probe::record(host_list, desc).is_some() };
+                tracing::info!(recorded, sampled, "rehydrated geometry validation");
+            }
+        }
+        return recorded;
+    }
+    // SAFETY: the caller supplies the same live inputs required by `build_batch_sized`.
+    unsafe { build_batch_sized_counted(list, descs) }
 }
 
 /// Rehydrates a structure with the result size supplied by the title builder.
@@ -1056,10 +1463,9 @@ impl Builder {
         list: *const Object,
         descs: impl Iterator<Item = (&'a Build, Option<u64>)>,
     ) {
-        let mut ordered = false;
-        for (desc, title_bytes) in descs {
-            // SAFETY: the batch supplies live inputs. Only a recorded build leaves a trailing barrier.
-            ordered = unsafe { build_one(list, desc, ordered, title_bytes) }.barrier;
+        // SAFETY: caller upholds live list and descriptors for the batch.
+        unsafe {
+            build_batch_sized_counted(list, descs);
         }
     }
 

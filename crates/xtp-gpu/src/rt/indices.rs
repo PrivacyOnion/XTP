@@ -102,13 +102,28 @@ pub(super) struct Job {
 
 impl Job {
     /// The bytes it makes.
-    fn bytes(&self) -> u64 {
+    pub(super) fn bytes(&self) -> u64 {
         let each = match self.kind {
             Kind::Quantized { .. } => 12,
             _ => 4,
         };
         u64::from(self.count) * each
     }
+}
+
+/// Total output bytes in the pass buffer for one BLAS entry's `jobs`
+/// (including its 16-byte flag header), or `None` if `u32` offsets overflow.
+pub(super) fn entry_bytes(jobs: &[Job]) -> Option<u64> {
+    if jobs.is_empty() {
+        return Some(0);
+    }
+    let mut bytes = 16u64;
+    for job in jobs {
+        let _ = u32::try_from(bytes).ok()?;
+        bytes = bytes.checked_add(job.bytes())?.next_multiple_of(16);
+    }
+    u32::try_from(bytes).ok()?;
+    Some(bytes)
 }
 
 /// The root view the pass reads `source` through, 16-byte aligned as a raw
@@ -138,7 +153,14 @@ const CLEAR: u32 = 0;
 const MAKE: u32 = 1;
 const ZERO_IF_FLAGGED: u32 = 2;
 
-/// Records, before a BLAS build, what `jobs` make, and points each of
+/// One BLAS entry in [`record_batch`].
+pub(super) struct BatchEntry<'a> {
+    pub at: u64,
+    pub geometries: &'a mut [Geometry],
+    pub jobs: &'a [Job],
+}
+
+/// Records, before one BLAS build, what `jobs` make, and points each of
 /// their geometries at it. `at` is the BLAS's title address, for the log.
 pub(super) fn record(
     rec: &Recorder<'_>,
@@ -147,64 +169,128 @@ pub(super) fn record(
     jobs: &[Job],
     at: u64,
 ) -> Option<()> {
-    if jobs.is_empty() {
+    record_batch(
+        rec,
+        title_list,
+        &mut [BatchEntry {
+            at,
+            geometries,
+            jobs,
+        }],
+    )
+}
+
+/// Records, in a single pass allocation and shared barrier sequence, what each
+/// entry's `jobs` make and patches every entry's `geometries` to its disjoint
+/// sub-slice (with an independent flag header per entry).
+pub(super) fn record_batch(
+    rec: &Recorder<'_>,
+    title_list: *const Object,
+    entries: &mut [BatchEntry<'_>],
+) -> Option<()> {
+    if entries.iter().all(|e| e.jobs.is_empty()) {
         return Some(());
     }
     let (root, pso) = pipeline(rec.device)?;
-    // The flag word, then each job's output, 16-byte aligned.
-    let mut bytes = 16u64;
-    let firsts = (jobs.iter())
-        .map(|job| {
-            let first = u32::try_from(bytes).ok()?;
-            bytes = bytes.checked_add(job.bytes())?.next_multiple_of(16);
-            Some(first)
-        })
-        .collect::<Option<Vec<u32>>>()?;
-    u32::try_from(bytes).ok()?;
-    let built = evicting(|| buffer(rec, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))?;
+    struct Plan {
+        entry_idx: usize,
+        entry_base: u64,
+        firsts: Vec<u32>,
+        indexed: bool,
+        flag: Option<(ID3D12Resource, u32)>,
+    }
+    let mut total_bytes = 0u64;
+    #[cfg(feature = "diagnostics")]
+    let mut total_jobs = 0usize;
+    let mut plans = Vec::new();
+    for (entry_idx, entry) in entries.iter().enumerate() {
+        if entry.jobs.is_empty() {
+            continue;
+        }
+        let entry_base = total_bytes;
+        // The flag word, then each job's output, 16-byte aligned relative to `entry_base`.
+        let mut offset = 16u64;
+        let firsts = entry
+            .jobs
+            .iter()
+            .map(|job| {
+                let first = u32::try_from(offset).ok()?;
+                offset = offset.checked_add(job.bytes())?.next_multiple_of(16);
+                Some(first)
+            })
+            .collect::<Option<Vec<u32>>>()?;
+        u32::try_from(offset).ok()?;
+        total_bytes = total_bytes.checked_add(offset)?;
+        #[cfg(feature = "diagnostics")]
+        {
+            total_jobs += entry.jobs.len();
+        }
+        let indexed = entry.jobs.iter().any(|job| job.input == Input::Indices);
+        plans.push(Plan {
+            entry_idx,
+            entry_base,
+            firsts,
+            indexed,
+            flag: None,
+        });
+    }
+    let built = evicting(|| buffer(rec, total_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))?;
     rec.list.keep(&built);
-    let indexed = jobs.iter().any(|job| job.input == Input::Indices);
-    // Only indices can raise the flag.
-    let flag = if indexed { flag_slot(rec.device) } else { None };
-    // Each title copy the pass reads, once.
+    // Allocate flag readback slots only after all fallible checks/allocations succeed.
+    for plan in &mut plans {
+        if plan.indexed {
+            plan.flag = flag_slot(rec.device);
+        }
+    }
+    // Each title copy the batch reads, once across all entries.
     let mut sources: Vec<&ID3D12Resource> = Vec::new();
-    for job in jobs {
-        let buffer = &job.shadow.buffer;
-        if !sources.iter().any(|s| s.as_raw() == buffer.as_raw()) {
-            rec.list.keep(buffer);
-            sources.push(buffer);
+    for plan in &plans {
+        for job in entries[plan.entry_idx].jobs {
+            let buffer = &job.shadow.buffer;
+            if !sources.iter().any(|s| s.as_raw() == buffer.as_raw()) {
+                rec.list.keep(buffer);
+                sources.push(buffer);
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
     rec.list.note_op(|| {
-        format!(
-            "host DXR BLAS inputs made for title address {at:#x}: {} jobs, {bytes} bytes",
-            jobs.len()
-        )
+        if plans.len() == 1 {
+            format!(
+                "host DXR BLAS inputs made for title address {:#x}: {} jobs, {total_bytes} bytes",
+                entries[plans[0].entry_idx].at, total_jobs
+            )
+        } else {
+            format!(
+                "host DXR BLAS batch inputs made for {} entries: {total_jobs} jobs, {total_bytes} bytes",
+                plans.len()
+            )
+        }
     });
+    let any_flags = plans.iter().any(|plan| plan.flag.is_some());
     // SAFETY: our pass's root signature and pipeline; every root view lies
     // in a live buffer the list keeps (each window was checked to lie in
-    // its title copy, a packed index buffer's within its limit); the
-    // buffers are in the states named.
+    // its title copy, a packed index buffer's within its limit); every entry's
+    // flag word and outputs are disjoint within `built`; the buffers are in
+    // the states named.
     unsafe {
         let gpu = built.GetGPUVirtualAddress();
         let c = &rec.commands;
         c.SetComputeRootSignature(root);
         c.SetPipelineState(pso);
-        c.SetComputeRootUnorderedAccessView(2, gpu);
-        // Steps that read no title copy name the pass's own buffer.
-        let run = |job: Option<(&Job, u32)>, step: u32| {
+        // Steps that read no title copy name the entry's own slice of `built`.
+        let run = |entry_gpu: u64, job: Option<(&Job, u32)>, step: u32| {
             let Some((job, first)) = job else {
                 let constants = [0, 0, 0, 0, 0, step, 0, 0, 0];
                 c.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
-                c.SetComputeRootUnorderedAccessView(1, gpu);
+                c.SetComputeRootUnorderedAccessView(1, entry_gpu);
                 c.Dispatch(1, 1, 1);
                 return;
             };
             let (source, offset) = if step == MAKE {
                 view(job.source)
             } else {
-                (gpu, 0)
+                (entry_gpu, 0)
             };
             let (limit, flip, stride) = match job.kind {
                 Kind::Packed { limit, flip } => (limit, u32::from(flip), 0),
@@ -227,12 +313,20 @@ pub(super) fn record(
             let (x, y) = groups(job.count);
             c.Dispatch(x, y, 1);
         };
-        run(None, CLEAR);
-        // The title's and our writes of the inputs, and the flag's reset,
+        for plan in &plans {
+            let entry_gpu = gpu + plan.entry_base;
+            c.SetComputeRootUnorderedAccessView(2, entry_gpu);
+            run(entry_gpu, None, CLEAR);
+        }
+        // The title's and our writes of the inputs, and the flags' resets,
         // before they are read.
         c.ResourceBarrier(&[uav_barrier()]);
-        for (job, &first) in jobs.iter().zip(&firsts) {
-            run(Some((job, first)), MAKE);
+        for plan in &plans {
+            let entry_gpu = gpu + plan.entry_base;
+            c.SetComputeRootUnorderedAccessView(2, entry_gpu);
+            for (job, &first) in entries[plan.entry_idx].jobs.iter().zip(&plan.firsts) {
+                run(entry_gpu, Some((job, first)), MAKE);
+            }
         }
         // What the pass made before it is read; the title's copies back
         // to the common state.
@@ -245,21 +339,30 @@ pub(super) fn record(
             )
         }));
         c.ResourceBarrier(&barriers);
-        if indexed {
-            for (job, &first) in jobs.iter().zip(&firsts) {
+        for plan in &plans {
+            if !plan.indexed {
+                continue;
+            }
+            let entry_gpu = gpu + plan.entry_base;
+            c.SetComputeRootUnorderedAccessView(2, entry_gpu);
+            for (job, &first) in entries[plan.entry_idx].jobs.iter().zip(&plan.firsts) {
                 if job.input == Input::Indices {
-                    run(Some((job, first)), ZERO_IF_FLAGGED);
+                    run(entry_gpu, Some((job, first)), ZERO_IF_FLAGGED);
                 }
             }
         }
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        if let Some((readback, slot)) = &flag {
+        if any_flags {
             c.ResourceBarrier(&[crate::host::transition(
                 &built,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            c.CopyBufferRegion(readback, u64::from(*slot) * 4, &built, 0, 4);
+            for plan in &plans {
+                if let Some((readback, slot)) = &plan.flag {
+                    c.CopyBufferRegion(readback, u64::from(*slot) * 4, &built, plan.entry_base, 4);
+                }
+            }
             c.ResourceBarrier(&[crate::host::transition(
                 &built,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -272,37 +375,44 @@ pub(super) fn record(
                 read,
             )]);
         }
-        for (job, &first) in jobs.iter().zip(&firsts) {
-            let t = &mut geometries[job.geometry].Anonymous.Triangles;
-            let made = gpu + u64::from(first);
-            match job.input {
-                Input::Indices => {
-                    t.IndexFormat = DXGI_FORMAT_R32_UINT;
-                    t.IndexBuffer = made;
+        for plan in &plans {
+            let entry = &mut entries[plan.entry_idx];
+            let entry_gpu = gpu + plan.entry_base;
+            for (job, &first) in entry.jobs.iter().zip(&plan.firsts) {
+                let t = &mut entry.geometries[job.geometry].Anonymous.Triangles;
+                let made = entry_gpu + u64::from(first);
+                match job.input {
+                    Input::Indices => {
+                        t.IndexFormat = DXGI_FORMAT_R32_UINT;
+                        t.IndexBuffer = made;
+                    }
+                    Input::Vertices {
+                        format,
+                        stride,
+                        skew,
+                    } => {
+                        t.VertexFormat = format;
+                        t.VertexBuffer = D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: made + u64::from(skew),
+                            StrideInBytes: stride,
+                        };
+                    }
+                    Input::Transform => t.Transform3x4 = made,
                 }
-                Input::Vertices {
-                    format,
-                    stride,
-                    skew,
-                } => {
-                    t.VertexFormat = format;
-                    t.VertexBuffer = D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                        StartAddress: made + u64::from(skew),
-                        StrideInBytes: stride,
-                    };
-                }
-                Input::Transform => t.Transform3x4 = made,
             }
         }
     }
-    decoded(jobs);
-    if let Some((_, slot)) = flag {
-        // Dropped once the list's submission has run (or the list is reset
-        // unsubmitted), which reads the flag.
-        let check = Check { slot, at };
-        rec.list.defer_host((0, 0), move || {
-            let _ = &check;
-        });
+    for plan in plans {
+        let entry = &entries[plan.entry_idx];
+        decoded(entry.jobs);
+        if let Some((_, slot)) = plan.flag {
+            // Dropped once the list's submission has run (or the list is reset
+            // unsubmitted), which reads the flag.
+            let check = Check { slot, at: entry.at };
+            rec.list.defer_host((0, 0), move || {
+                let _ = &check;
+            });
+        }
     }
     // Our pass replaced the list's compute root signature and pipeline.
     crate::list::forget_host_bindings(title_list);
