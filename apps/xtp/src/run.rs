@@ -136,6 +136,7 @@ pub fn run(
 
     if execute {
         crate::preflight::check_cpu()?;
+        xtp_gpu::streamline::init_from_env();
     }
 
     // A title that relaunched itself: the old process must be gone first.

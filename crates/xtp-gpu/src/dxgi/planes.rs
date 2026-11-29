@@ -140,7 +140,14 @@ pub(crate) fn present(count: u32, planes: *const u8, frame: u64) -> Option<(This
     }
     let image = compositor.as_mut()?.compose(host, &sources)?;
     const RENDER_TARGET: u32 = 0x4;
-    let shown = host.present(&image, RENDER_TARGET, frame);
+    let overlay = crate::resource::host_copy(sources[1])
+        .map(|copy| (copy.texture.clone(), copy.state.load(Ordering::Relaxed)));
+    let shown = host.present_with_planes(
+        &image,
+        RENDER_TARGET,
+        frame,
+        overlay.as_ref().map(|(tex, state)| (tex, *state)),
+    );
     Some((sources[0], shown))
 }
 

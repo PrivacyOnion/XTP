@@ -563,10 +563,18 @@ fn create(software: bool) -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        let queue: ID3D12CommandQueue = (!software && crate::streamline::serving())
+            .then(|| crate::streamline::device_made(&device))
+            .flatten()
+            .map_or_else(
+                || {
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                },
+                Ok,
+            )?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let rtvs: ID3D12DescriptorHeap =
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1337,6 +1345,8 @@ pub(crate) struct HostList {
     /// Whether its last submission was ours ([`Host::execute`]), not the
     /// title's: a reset then waits for it to finish.
     ours: std::sync::atomic::AtomicBool,
+    /// Upscaling id noted on this list for frame generation (`streamline::submitted`).
+    upscale_id: AtomicU64,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads:
     /// shared like `pipelines`.
@@ -1997,6 +2007,7 @@ impl Host {
                 last: AtomicU64::new(0),
                 fresh_after: AtomicU64::new(0),
                 ours: std::sync::atomic::AtomicBool::new(false),
+                upscale_id: AtomicU64::new(0),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -2288,6 +2299,10 @@ impl Host {
         for list in runs {
             list.last.store(*submitted, Ordering::Release);
             list.ours.store(!is_title, Ordering::Release);
+            let id = list.take_upscale();
+            if id != 0 {
+                crate::streamline::submitted(id);
+            }
         }
         // `XTP_PLANE_PROBE`: the probes of the lists' depth plane passes
         // are read once this submission has run.
@@ -3079,6 +3094,7 @@ impl HostList {
         // New ones: a submission in flight keeps its own (`Recorded`).
         *self.pipelines.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         self.writer.store(0, Ordering::Relaxed);
+        self.upscale_id.store(0, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             *self.notes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
@@ -3688,6 +3704,14 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    pub(crate) fn mark_upscale(&self, id: u64) {
+        self.upscale_id.store(id, Ordering::Release);
+    }
+
+    pub(crate) fn take_upscale(&self) -> u64 {
+        self.upscale_id.swap(0, Ordering::AcqRel)
     }
 
     pub(crate) fn rt_recording(&self) -> std::sync::Arc<()> {
@@ -5026,6 +5050,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             twins::stale::log();
             crate::device::log_frame();
+            crate::streamline::line(frames);
             if let Some(pools) = buffers::summary() {
                 tracing::info!("buffer heaps: {pools}");
             }
@@ -5101,6 +5126,16 @@ impl Host {
     /// let this one run on while the title prepares the next; a captured
     /// frame is finished, to be read back.
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+        self.present_with_planes(texture, state, frame, None)
+    }
+
+    pub(crate) fn present_with_planes(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        frame: u64,
+        overlay: Option<(&ID3D12Resource, u32)>,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
@@ -5122,6 +5157,8 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // The back buffers may not be in use.
             self.drain();
+            crate::streamline::resizing();
+            crate::streamline::fsr::resizing();
             // SAFETY: no back buffer is held; every submission has finished.
             let resized = unsafe {
                 p.swap_chain.ResizeBuffers(
@@ -5179,6 +5216,15 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                 ),
             ]);
+            crate::streamline::fsr::before_present(
+                self,
+                &p.swap_chain,
+                list,
+                [width, height],
+                format,
+                (texture, state.0 as u32),
+                overlay.is_some(),
+            );
             // XTP_SHADER_LOOP_COUNT: the frame's counters, copied after its lists.
             crate::loopstat::record(self, list);
             p.copy.close();
@@ -5186,9 +5232,18 @@ impl Host {
             // XTP_SHADER_LOOP_COUNT: the frame's stopped lanes, once its
             // submissions have finished.
             crate::loopstat::presented(self, frame);
+            let presenting = crate::streamline::present_begins(
+                frame,
+                crate::streamline::Planes {
+                    base: (texture, state.0 as u32),
+                    overlay,
+                    size: [width, height],
+                },
+            );
             let _ = p
                 .present_mode
                 .present(frame, |flags| p.swap_chain.Present(0, flags));
+            crate::streamline::present_ends(presenting);
             // A captured frame is finished, to be read back; its probe is
             // still read at the next present, as every probe with frames
             // in flight (each frame reported once, one present late).
@@ -5246,9 +5301,34 @@ impl Host {
                 Flags: present_mode.swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let swap_chain = if let Some((proxy_factory, proxy_queue)) =
+                crate::streamline::swap_chain_factory(&factory)
+            {
+                match proxy_factory
+                    .CreateSwapChainForHwnd(&proxy_queue, hwnd, &desc, None, None)
+                    .and_then(|s| s.cast::<IDXGISwapChain3>())
+                {
+                    Ok(s) => {
+                        crate::streamline::swap_chain_made(true, None);
+                        s
+                    }
+                    Err(e) => {
+                        crate::streamline::swap_chain_made(false, Some(&e));
+                        factory
+                            .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?
+                    }
+                }
+            } else if let Some(fsr_sc) =
+                crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc)
+            {
+                fsr_sc
+            } else {
+                let s = factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?;
+                crate::streamline::present_hooked(s)
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

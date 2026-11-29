@@ -101,6 +101,8 @@ pub mod shader_cache;
 mod shadow;
 pub mod signature;
 #[cfg(windows)]
+pub mod streamline;
+#[cfg(windows)]
 mod tdr;
 #[cfg(all(windows, test))]
 mod testgpu;

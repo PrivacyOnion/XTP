@@ -223,9 +223,10 @@ fn note(call: &'static str, kind: u64) {
     }
 }
 
-/// What a context remembers: the largest sizes it was made for.
+/// What a context remembers: the largest sizes it was made for and its flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Context {
+    flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
 }
@@ -270,6 +271,7 @@ pub extern "C" fn ffxCreateContext(
         return ERROR_PARAMETER;
     };
     let made = Box::into_raw(Box::new(Context {
+        flags: upscale.flags,
         max_render: upscale.max_render,
         max_upscale: upscale.max_upscale,
     }));
@@ -303,6 +305,8 @@ pub extern "C" fn ffxDestroyContext(
     };
     contexts.swap_remove(i);
     drop(contexts);
+    #[cfg(windows)]
+    xtp_gpu::streamline::upscaler_destroyed(at);
     // SAFETY: made by `ffxCreateContext` and not freed since.
     drop(unsafe { Box::from_raw(at as *mut Context) });
     // SAFETY: as above.
@@ -430,14 +434,32 @@ pub extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) ->
     }
     // AMD's upscaler refuses sizes past the context's; the bilinear pass
     // takes any, so it only says so.
-    if let Some(c) = context_at(context)
+    let ctx = context_at(context);
+    if let Some(c) = ctx
         && (u.render.iter().zip(c.max_render).any(|(&r, m)| r > m)
             || u.size.iter().zip(c.max_upscale).any(|(&s, m)| s > m))
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(?c, render = ?u.render, size = ?u.size, "ffx: a dispatch past its context's sizes"));
     }
-    let ran = xtp_gpu::list::upscale(&u);
+    let extra = xtp_gpu::list::UpscaleExtra {
+        context: ctx
+            .map(|_| {
+                // SAFETY: `context_at` validated `context` and the pointer it holds.
+                (unsafe { *context }) as usize
+            })
+            .unwrap_or(0),
+        resources: d.resources.map(|r| (r.resource.cast(), r.state)),
+        motion_scale: d.motion_vector_scale,
+        near: d.camera[0],
+        far: d.camera[1],
+        fov_y: d.camera[2],
+        frame_time_delta: d.frame_time_delta,
+        pre_exposure: d.pre_exposure,
+        reset: d.reset != 0,
+        flags: d.flags | ctx.map_or(0, |c| c.flags),
+    };
+    let ran = xtp_gpu::list::upscale_with(&u, &extra);
     if first_few(&DISPATCHES) {
         tracing::info!(jitter = ?d.jitter, reset = d.reset, ran, "ffx: dispatch");
     }
@@ -607,6 +629,7 @@ mod tests {
         assert_eq!(
             context_at(&mut context),
             Some(Context {
+                flags: 0x29,
                 max_render: [1280, 720],
                 max_upscale: [1920, 1080],
             })

@@ -1628,6 +1628,22 @@ pub struct Upscale {
     pub jitter: [f32; 2],
 }
 
+/// Additional upscaler inputs forwarded to Streamline DLSS / Frame Generation.
+#[derive(Debug, Clone, Copy)]
+pub struct UpscaleExtra {
+    pub context: usize,
+    /// Colour, depth, motion vectors, exposure, reactive mask, transparency, output.
+    pub resources: [(This, u32); 7],
+    pub motion_scale: [f32; 2],
+    pub near: f32,
+    pub far: f32,
+    pub fov_y: f32,
+    pub frame_time_delta: f32,
+    pub pre_exposure: f32,
+    pub reset: bool,
+    pub flags: u32,
+}
+
 /// Records `u` in its list on the host GPU, a compute pass of ours: each
 /// output pixel takes the input bilinearly at its own place in the input,
 /// moved by the jitter as FidelityFX's upscalers place their input samples
@@ -1647,6 +1663,53 @@ pub fn upscale(u: &Upscale) -> bool {
     {
         let _ = u;
         false
+    }
+}
+
+/// Records `u` through Streamline DLSS (if enabled and ready) or notes camera,
+/// depth, and motion vectors for Frame Generation before running XTP's bilinear pass.
+pub fn upscale_with(u: &Upscale, extra: &UpscaleExtra) -> bool {
+    #[cfg(windows)]
+    {
+        if crate::streamline::serving() {
+            let mut handled = false;
+            with_state(u.list, |list, state| {
+                let sl_up = crate::streamline::Upscale {
+                    context: extra.context,
+                    list: u.list,
+                    resources: extra.resources,
+                    camera: crate::streamline::plan::Camera {
+                        jitter: u.jitter,
+                        motion_scale: extra.motion_scale,
+                        render: u.render,
+                        output: u.size,
+                        near: extra.near,
+                        far: extra.far,
+                        fov_y: extra.fov_y,
+                        reset: extra.reset,
+                        flags: extra.flags,
+                    },
+                    pre_exposure: extra.pre_exposure,
+                    frame_ms: extra.frame_time_delta,
+                };
+                match crate::streamline::upscale(list, &sl_up) {
+                    crate::streamline::Taken::Dlss => {
+                        state.forget_host();
+                        handled = true;
+                    }
+                    crate::streamline::Taken::Noted | crate::streamline::Taken::No(_) => {
+                        handled = upscale::record(list, state, u);
+                    }
+                }
+            });
+            return handled;
+        }
+        upscale(u)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = extra;
+        upscale(u)
     }
 }
 
