@@ -2564,19 +2564,51 @@ impl Staging {
             );
         }
 
+        self.detile_bands(
+            data,
+            wide,
+            self.layout.desc.element_bytes as usize,
+            &|band, dst| {
+                thread_local! {
+                    static SCRATCH: std::cell::RefCell<Vec<u8>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
+                }
+                SCRATCH.with_borrow_mut(|scratch| {
+                    scratch.clear();
+                    scratch.resize(band.len, 0);
+                    self.layout.detile_rows(
+                        tiled,
+                        band.mip,
+                        band.slice,
+                        band.y_start..band.y_end,
+                        scratch,
+                        band.pitch,
+                        band.depth_pitch,
+                    )?;
+                    // SAFETY: `dst..dst + band.len` is disjoint across all bands
+                    // and lies inside the mapped staging buffer; `scratch` holds
+                    // `band.len` initialized bytes in RAM.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(scratch.as_ptr(), dst, band.len);
+                    }
+                    Ok(())
+                })
+            },
+        );
+    }
+
+    /// Splits `self.footprints` into host-sized bands (`BAND_BYTES`) and runs
+    /// `run(band, dst)` across worker threads when `wide` is enabled and total
+    /// host bytes reach `WIDE_MIN_BYTES`, or sequentially otherwise.
+    fn detile_bands(
+        &self,
+        data: *mut u8,
+        wide: bool,
+        element_bytes: usize,
+        run: &(dyn Fn(&DetileBand, *mut u8) -> Result<(), xtp_formats::texture::Error> + Sync),
+    ) {
         const BAND_BYTES: usize = 128 * 1024;
         const WIDE_MIN_BYTES: usize = 65_536;
-
-        struct Band {
-            mip: u32,
-            slice: u32,
-            y_start: u32,
-            y_end: u32,
-            offset: usize,
-            pitch: usize,
-            depth_pitch: usize,
-            len: usize,
-        }
 
         let mut bands = Vec::with_capacity(self.footprints.len());
         let mut total_bytes = 0usize;
@@ -2593,11 +2625,21 @@ impl Staging {
             };
             let f = footprint.Footprint;
             let depth = f.Depth as usize;
-            if rows == 0 || depth == 0 {
+            if rows == 0 || depth == 0 || m.width == 0 {
                 continue;
             }
             let pitch = f.RowPitch as usize;
-            let row_bytes = m.width as usize * self.layout.desc.element_bytes as usize;
+            let width = m.width as usize;
+            let row_bytes = width * element_bytes;
+            if pitch < row_bytes {
+                tracing::warn!(
+                    e = ?xtp_formats::texture::Error::TooSmall,
+                    mip,
+                    slice,
+                    "texture not detiled"
+                );
+                return;
+            }
             let depth_pitch = pitch * rows as usize;
             let base = footprint.Offset as usize;
             // Only split 2D / array slice footprints (`Depth == 1`); 3D subresources
@@ -2607,10 +2649,10 @@ impl Staging {
                 let mut y_start = 0;
                 while y_start < rows {
                     let y_end = (y_start + rows_per_band).min(rows);
-                    let band_rows = (y_end - y_start) as usize;
-                    let len = (band_rows - 1) * pitch + row_bytes;
+                    let lines = (y_end - y_start) as usize;
+                    let len = (lines - 1) * pitch + row_bytes;
                     total_bytes += len;
-                    bands.push(Band {
+                    bands.push(DetileBand {
                         mip,
                         slice,
                         y_start,
@@ -2619,13 +2661,17 @@ impl Staging {
                         pitch,
                         depth_pitch,
                         len,
+                        width,
+                        rows: rows as usize,
+                        lines,
                     });
                     y_start = y_end;
                 }
             } else {
-                let len = (depth * rows as usize - 1) * pitch + row_bytes;
+                let lines = depth * rows as usize;
+                let len = (lines - 1) * pitch + row_bytes;
                 total_bytes += len;
-                bands.push(Band {
+                bands.push(DetileBand {
                     mip,
                     slice,
                     y_start: 0,
@@ -2634,6 +2680,9 @@ impl Staging {
                     pitch,
                     depth_pitch,
                     len,
+                    width,
+                    rows: rows as usize,
+                    lines,
                 });
             }
         }
@@ -2642,53 +2691,30 @@ impl Staging {
             return;
         }
 
-        thread_local! {
-            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-
         // SAFETY: `data` points to the mapped upload staging buffer live for the
-        // duration of `detile_plain_with`, and every `Band` covers a disjoint
+        // duration of `detile_bands`, and every `DetileBand` covers a disjoint
         // byte range `[offset .. offset + len)` within `self.size` once
-        // `detile_rows` verifies `row_bytes <= pitch` and `y_end <= m.height`.
+        // `detile_rows` verifies `y_end <= m.height` (`row_bytes <= pitch` is
+        // checked above).
         let data = data as usize;
         let failed = AtomicBool::new(false);
-        let run_band = |band: &Band| {
+        let run_band = |band: &DetileBand| {
             if failed.load(Ordering::Relaxed) {
                 return;
             }
-            SCRATCH.with_borrow_mut(|scratch| {
-                scratch.clear();
-                scratch.resize(band.len, 0);
-                if let Err(e) = self.layout.detile_rows(
-                    tiled,
-                    band.mip,
-                    band.slice,
-                    band.y_start..band.y_end,
-                    scratch,
-                    band.pitch,
-                    band.depth_pitch,
-                ) {
-                    if !failed.swap(true, Ordering::Relaxed) {
-                        tracing::warn!(
-                            ?e,
-                            mip = band.mip,
-                            slice = band.slice,
-                            "texture not detiled"
-                        );
-                    }
-                    return;
-                }
-                // SAFETY: `data + band.offset .. data + band.offset + band.len`
-                // is disjoint across all bands and lies inside the mapped staging
-                // buffer; `scratch` holds `band.len` initialized bytes in RAM.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        scratch.as_ptr(),
-                        (data as *mut u8).add(band.offset),
-                        band.len,
-                    );
-                }
-            });
+            // SAFETY: `data + band.offset .. data + band.offset + band.len` is
+            // disjoint across all bands and lies inside the mapped staging buffer.
+            let dst = unsafe { (data as *mut u8).add(band.offset) };
+            if let Err(e) = run(band, dst)
+                && !failed.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    ?e,
+                    mip = band.mip,
+                    slice = band.slice,
+                    "texture not detiled"
+                );
+            }
         };
 
         if wide && total_bytes >= WIDE_MIN_BYTES && bands.len() > 1 {
@@ -2704,40 +2730,67 @@ impl Staging {
     }
 }
 
+/// One contiguous host-staging band produced by [`Staging::detile_bands`].
+struct DetileBand {
+    mip: u32,
+    slice: u32,
+    y_start: u32,
+    y_end: u32,
+    offset: usize,
+    pitch: usize,
+    depth_pitch: usize,
+    len: usize,
+    width: usize,
+    rows: usize,
+    lines: usize,
+}
+
 impl Staging {
     /// As [`Staging::detile`], into a stand-in format: each subresource
-    /// detiled in the title's format, then converted row by row into
-    /// `data`, the mapped staging buffer.
+    /// detiled into host RAM, converted row by row into cached host RAM, and
+    /// copied sequentially into `data`, the mapped staging buffer.
     fn detile_converted(&self, tiled: &[u8], convert: Convert, data: *mut u8) {
+        self.detile_converted_with(tiled, convert, data, crate::workers::wide());
+    }
+
+    /// [`Staging::detile_converted`] with explicit worker-pool selection (`wide`).
+    fn detile_converted_with(&self, tiled: &[u8], convert: Convert, data: *mut u8, wide: bool) {
         let (from, to) = convert.bytes();
-        let mut title = Vec::new();
-        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
-            let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
-            let f = footprint.Footprint;
-            let width = f.Width as usize;
-            let (pitch, lines) = (width * from, rows as usize * f.Depth as usize);
-            title.clear();
-            title.resize(pitch * lines, 0);
-            if let Err(e) =
-                self.layout
-                    .detile(tiled, mip, slice, &mut title, pitch, pitch * rows as usize)
-            {
-                tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+        self.detile_bands(data, wide, to, &|band, dst| {
+            thread_local! {
+                static SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
             }
-            let host_pitch = f.RowPitch as usize;
-            for (line, texels) in title.chunks_exact(pitch).enumerate() {
-                // SAFETY: row `line` of the subresource's part of the mapped
-                // staging buffer, `width` texels of the host format.
-                let row = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        data.add(footprint.Offset as usize + line * host_pitch),
-                        width * to,
-                    )
-                };
-                convert.row(texels, row);
-            }
-        }
+            SCRATCH.with_borrow_mut(|(title, host_buf)| {
+                let title_pitch = band.width * from;
+                let title_depth_pitch = title_pitch * band.rows;
+                let row_bytes = band.width * to;
+                title.clear();
+                title.resize(band.lines * title_pitch, 0);
+                self.layout.detile_rows(
+                    tiled,
+                    band.mip,
+                    band.slice,
+                    band.y_start..band.y_end,
+                    title,
+                    title_pitch,
+                    title_depth_pitch,
+                )?;
+                host_buf.clear();
+                host_buf.resize(band.len, 0);
+                for (line, texels) in title.chunks_exact(title_pitch).enumerate() {
+                    let off = line * band.pitch;
+                    convert.row(texels, &mut host_buf[off..off + row_bytes]);
+                }
+                // SAFETY: `dst..dst + band.len` is disjoint across all bands
+                // and lies inside the mapped staging buffer; `host_buf` holds
+                // `band.len` initialized bytes in RAM.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(host_buf.as_ptr(), dst, band.len);
+                }
+                Ok(())
+            })
+        });
     }
 }
 
@@ -5795,6 +5848,186 @@ mod tests {
             // A short `tiled` input fails cleanly without overwriting existing bytes.
             let mut preserved = vec![0xa7u8; buf_size];
             state.detile_plain_with(&tiled[..1], preserved.as_mut_ptr(), true);
+            assert!(
+                preserved.iter().all(|&b| b == 0xa7),
+                "{name}: failed detile must not modify destination"
+            );
+
+            type Release = extern "system" fn(This) -> u32;
+            assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
+        }
+    }
+
+    #[test]
+    fn detile_converted_matches_direct_conversion_across_wide_workers() {
+        let test = "texture::tests::detile_converted_matches_direct_conversion_across_wide_workers";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+
+        let make_desc = |dim: u32, width: u64, height: u32, format: u32, depth: u16, mips: u16| {
+            let desc = sampled(width, height, format);
+            // SAFETY: `ResourceDesc` is 56 bytes (14 words); word 0 is
+            // `dimension` and word 7 holds `depth_or_array_size` (low half)
+            // and `mip_levels` (high half).
+            let mut words: [u32; 14] = unsafe { std::mem::transmute_copy(&desc) };
+            words[0] = dim;
+            words[7] = u32::from(depth) | (u32::from(mips) << 16);
+            // SAFETY: same layout back.
+            unsafe { std::mem::transmute_copy(&words) }
+        };
+
+        let cases = [
+            (
+                "bgr565_array_mips",
+                3u32,
+                256u64,
+                85u32,
+                2u16,
+                4u16,
+                Convert::Bgr565,
+            ),
+            (
+                "bgr5a1_unaligned_array_mips",
+                3,
+                300,
+                86,
+                2,
+                4,
+                Convert::Bgr5a1,
+            ),
+            ("bgra4_small_single", 3, 64, 115, 1, 1, Convert::Bgra4),
+            ("bgr565_3d_depth", 4, 64, 85, 16, 2, Convert::Bgr565),
+            ("rgb9e5_array_mips", 3, 192, 67, 2, 3, Convert::Rgb9e5),
+        ];
+
+        for (name, dim, size, title_fmt, depth, mips, convert) in cases {
+            let host_fmt = match convert {
+                Convert::Rgb9e5 => 10,
+                _ => 28,
+            };
+            let title_desc = make_desc(dim, size, size as u32, title_fmt, depth, mips);
+            let host_desc = make_desc(dim, size, size as u32, host_fmt, depth, mips);
+            let resource = committed(&host_desc);
+            let started = Instant::now();
+            while crate::resource::host_resource(resource).is_none() {
+                assert!(
+                    started.elapsed().as_secs() < 5,
+                    "{name}: host copy never became resident"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let texture = crate::resource::host_resource(resource).unwrap();
+            let host_state = staging(resource, texture).unwrap();
+            let layout = crate::resource::texture_layout(&title_desc)
+                .unwrap_or_else(|| panic!("{name}: expected console layout"))
+                .planes
+                .into_iter()
+                .next()
+                .unwrap()
+                .layout;
+            let state = Staging {
+                upload: Mutex::new(None),
+                blank: AtomicBool::new(true),
+                force: AtomicBool::new(false),
+                recorded: AtomicU64::new(0),
+                size: host_state.size,
+                footprints: host_state.footprints.clone(),
+                rows: host_state.rows.clone(),
+                layout,
+                convert: Some(convert),
+                mips: host_state.mips,
+                memory: host_state.memory,
+                last: Mutex::default(),
+                written: AtomicU64::new(0),
+                copied: Mutex::new(None),
+                sampled: AtomicBool::new(false),
+                suspect: AtomicBool::new(false),
+                missed: AtomicU64::new(0),
+                host_owned: AtomicBool::new(false),
+                tiles: None,
+                wanted: Mutex::new(Vec::new()),
+                incomplete: AtomicBool::new(false),
+                evicted: AtomicBool::new(false),
+                asked: AtomicU64::new(0),
+                asked_at: AtomicU64::new(0),
+                looked: AtomicBool::new(false),
+                #[cfg(feature = "diagnostics")]
+                host_bytes: host_state.host_bytes,
+                #[cfg(feature = "diagnostics")]
+                born: 0,
+                #[cfg(test)]
+                id: 0,
+                #[cfg(feature = "diagnostics")]
+                seen: Seen::default(),
+            };
+            let (from, to) = convert.bytes();
+
+            let tiled: Vec<u8> = (0..state.layout.size as usize)
+                .map(|i| (i.wrapping_mul(131) ^ (i >> 7) ^ 0x9b) as u8)
+                .collect();
+
+            let buf_size = state.size as usize;
+            let mut expected = vec![0u8; buf_size];
+            let mut title = Vec::new();
+            for (i, (footprint, &rows)) in state.footprints.iter().zip(&state.rows).enumerate() {
+                let (mip, slice) = (i as u32 % state.mips, i as u32 / state.mips);
+                let f = footprint.Footprint;
+                let width = f.Width as usize;
+                let (title_pitch, lines) = (width * from, rows as usize * f.Depth as usize);
+                title.clear();
+                title.resize(title_pitch * lines, 0);
+                state
+                    .layout
+                    .detile(
+                        &tiled,
+                        mip,
+                        slice,
+                        &mut title,
+                        title_pitch,
+                        title_pitch * rows as usize,
+                    )
+                    .unwrap();
+                let host_pitch = f.RowPitch as usize;
+                let base = footprint.Offset as usize;
+                for (line, texels) in title.chunks_exact(title_pitch).enumerate() {
+                    let off = base + line * host_pitch;
+                    convert.row(texels, &mut expected[off..off + width * to]);
+                }
+            }
+
+            let mut seq = vec![0u8; buf_size];
+            state.detile_converted_with(&tiled, convert, seq.as_mut_ptr(), false);
+            assert_eq!(seq, expected, "{name}: sequential detile_converted_with");
+
+            let mut wide = vec![0u8; buf_size];
+            state.detile_converted_with(&tiled, convert, wide.as_mut_ptr(), true);
+            assert_eq!(wide, expected, "{name}: wide detile_converted_with");
+
+            let mapped = host_state.mapped().unwrap();
+            state.detile_converted(&tiled, convert, mapped);
+            // SAFETY: `mapped` is the live staging buffer of `state.size` bytes.
+            let mapped_bytes = unsafe { std::slice::from_raw_parts(mapped, buf_size) };
+            for (i, (footprint, &rows)) in state.footprints.iter().zip(&state.rows).enumerate() {
+                let f = footprint.Footprint;
+                let pitch = f.RowPitch as usize;
+                let row_bytes = f.Width as usize * to;
+                let base = footprint.Offset as usize;
+                for z in 0..f.Depth as usize {
+                    for y in 0..rows as usize {
+                        let off = base + (z * rows as usize + y) * pitch;
+                        assert_eq!(
+                            &mapped_bytes[off..off + row_bytes],
+                            &expected[off..off + row_bytes],
+                            "{name}: mapped detile sub {i} z {z} y {y}"
+                        );
+                    }
+                }
+            }
+
+            // A short `tiled` input fails cleanly without overwriting existing bytes.
+            let mut preserved = vec![0xa7u8; buf_size];
+            state.detile_converted_with(&tiled[..1], convert, preserved.as_mut_ptr(), true);
             assert!(
                 preserved.iter().all(|&b| b == 0xa7),
                 "{name}: failed detile must not modify destination"
