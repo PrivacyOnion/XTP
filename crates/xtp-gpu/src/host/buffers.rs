@@ -81,7 +81,7 @@ impl Ranges {
         r
     }
 
-    fn insert(&mut self, offset: u64, len: u64) {
+    pub(crate) fn insert(&mut self, offset: u64, len: u64) {
         self.by_offset.insert(offset, len);
         self.by_size.insert((len, offset));
         self.free += len;
@@ -102,6 +102,47 @@ impl Ranges {
             self.insert(offset + len, size - len);
         }
         Some(offset)
+    }
+
+    /// The offset of `len` bytes taken from the smallest free range that
+    /// holds them and does not meet `avoid`.
+    pub(crate) fn take_avoiding(&mut self, len: u64, avoid: &Ranges) -> Option<u64> {
+        let &(_, offset) = self
+            .by_size
+            .range((len, 0)..)
+            .find(|&&(size, offset)| !avoid.meets(offset, size))?;
+        self.take_at(offset, len)?;
+        Some(offset)
+    }
+
+    /// Whether `[offset, offset + len)` meets any range here.
+    fn meets(&self, offset: u64, len: u64) -> bool {
+        self.by_offset
+            .range(..offset.saturating_add(len))
+            .next_back()
+            .is_some_and(|(&start, &n)| start + n > offset)
+    }
+
+    /// Takes `len` bytes at `offset`, where a free range of at least `len`
+    /// starts; splits the rest of the range off.
+    fn take_at(&mut self, offset: u64, len: u64) -> Option<u64> {
+        let &size = self.by_offset.get(&offset)?;
+        if size < len {
+            return None;
+        }
+        self.remove(offset, size);
+        if size > len {
+            self.insert(offset + len, size - len);
+        }
+        Some(offset)
+    }
+
+    /// Drops the recorded range that starts at `offset`, if one is.
+    pub(crate) fn remove_at(&mut self, offset: u64) -> Option<u64> {
+        let len = self.by_offset.remove(&offset)?;
+        self.by_size.remove(&(len, offset));
+        self.free -= len;
+        Some(len)
     }
 
     /// Gives `[offset, offset + len)` back, merged with its free neighbours.
@@ -967,6 +1008,32 @@ fn before_placing(size: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A range taken avoiding the recorded ones never meets them, while a
+    /// plain take may; dropping the note of a range frees it to both again.
+    #[test]
+    fn taken_ranges_avoid_the_recorded_ones() {
+        let mut free = Ranges::new(1280);
+        let mut avoid = Ranges::default();
+        // Nothing recorded: any holding range serves.
+        assert_eq!(free.take_avoiding(256, &avoid), Some(0));
+        free.take(256);
+        free.take(256);
+        free.give(0, 256);
+        // A recorded range is skipped whole: the take lands past it.
+        avoid.insert(0, 256);
+        assert_eq!(free.take_avoiding(256, &avoid), Some(768));
+        free.give(768, 256);
+        // No clean range holds the take any more.
+        free.take(512);
+        assert_eq!(free.take_avoiding(256, &avoid), None);
+        // A plain take may still land on the recorded range.
+        assert_eq!(free.take(256), Some(0));
+        // The note gone, the range serves updates again.
+        assert_eq!(avoid.remove_at(0), Some(256));
+        free.give(0, 256);
+        assert_eq!(free.take_avoiding(256, &avoid), Some(0));
+    }
 
     /// The bytes a line holds are counted up as leases are made and down as
     /// they go, and only lines with 16 MiB or more are named.

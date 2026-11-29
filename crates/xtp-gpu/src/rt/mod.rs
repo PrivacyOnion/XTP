@@ -196,11 +196,14 @@ impl<'a> Recorder<'a> {
     /// A result of `bytes` for a structure at title address `at`: the
     /// result of a generation retired there that nothing holds any more
     /// ([`Registry::take_spare`]), else a new one.
-    fn result(&self, at: Option<u64>, bytes: u64) -> Option<Arc<ResultBuffer>> {
-        if let Some(spare) = at.and_then(|at| registry().take_spare(at, bytes)) {
+    fn result(&self, at: Option<u64>, bytes: u64, update: bool) -> Option<Arc<ResultBuffer>> {
+        // A spare is a released generation's result: the driver may keep
+        // its dead structure's metadata by its address, so an update does
+        // not build over one ([`ResultBuffer::new`]).
+        if !update && let Some(spare) = at.and_then(|at| registry().take_spare(at, bytes)) {
             return Some(spare);
         }
-        evicting(|| ResultBuffer::new(self, bytes))
+        evicting(|| ResultBuffer::new(self, bytes, update))
     }
 
     /// Records the build of `inputs` into a result of its own, reusing one
@@ -228,7 +231,11 @@ impl<'a> Recorder<'a> {
         if sizes.ResultDataMaxSizeInBytes == 0 {
             return None;
         }
-        let result = self.result(at, sizes.ResultDataMaxSizeInBytes)?;
+        let update = source != 0;
+        let result = self.result(at, sizes.ResultDataMaxSizeInBytes, update)?;
+        if !update {
+            result.rebuilt();
+        }
         let mut scratch = self
             .list
             .rt_scratch
@@ -317,7 +324,10 @@ impl<'a> Recorder<'a> {
         // A replay may rebuild different geometry into the same source.
         // Its allocation bounds every execution, unlike a prior fence's measurement.
         let bytes = capacity;
-        let dest = self.result(Some(at), bytes)?;
+        let dest = self.result(Some(at), bytes, false)?;
+        // A copy writes the whole structure: whatever its destination's
+        // addresses held is replaced, as a full build's is.
+        dest.rebuilt();
         self.list.keep_rt_result(&dest);
         #[cfg(feature = "diagnostics")]
         self.list.note_op(|| {
@@ -1075,16 +1085,18 @@ fn flush_blas_chunk(
             None
         };
         let slot = registry().begin(item.dst, item.title_bytes);
-        let built = if slot.known_extent {
-            item.prepared.and_then(|p| {
-                let result = recorder.result(Some(item.dst), p.result_bytes)?;
-                Some((result, p))
+        // The plan before the result: an update's destination is chosen
+        // by it ([`Recorder::result`]).
+        let planned = if slot.known_extent {
+            item.prepared.map(|mut prepared| {
+                let plan = refit::plan(previous.as_ref(), prepared.identity.as_mut(), list);
+                (plan, prepared)
             })
         } else {
             None
         };
-        if let Some((result, mut prepared)) = built {
-            match refit::plan(previous.as_ref(), prepared.identity.as_mut(), list) {
+        if let Some((plan, prepared)) = planned {
+            match plan {
                 refit::Plan::Skip => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| {
@@ -1093,21 +1105,14 @@ fn flush_blas_chunk(
                             item.dst
                         )
                     });
-                    if let Some(prev) = previous {
-                        slot.submit(list, Some(prev.clone()));
-                        if registry().finish(item.dst, slot.generation, Some(prev)) {
-                            registered += 1;
-                        }
+                    let Some(prev) = previous else {
+                        refuse_blas_slot(Some(list), item.dst, slot);
                         continue;
+                    };
+                    slot.submit(list, Some(prev.clone()));
+                    if registry().finish(item.dst, slot.generation, Some(prev)) {
+                        registered += 1;
                     }
-                    valid.push(ValidBlas {
-                        dst: item.dst,
-                        slot,
-                        result,
-                        prepared,
-                        scratch_offset: 0,
-                        source: 0,
-                    });
                 }
                 refit::Plan::Refit(source) => {
                     // The refit reads the source on the GPU: kept for this
@@ -1116,23 +1121,36 @@ fn flush_blas_chunk(
                     if let Some(prev) = &previous {
                         prev.retain(list);
                     }
-                    valid.push(ValidBlas {
-                        dst: item.dst,
-                        slot,
-                        result,
-                        prepared,
-                        scratch_offset: 0,
-                        source,
-                    })
+                    match recorder.result(Some(item.dst), prepared.result_bytes, true) {
+                        Some(result) => valid.push(ValidBlas {
+                            dst: item.dst,
+                            slot,
+                            result,
+                            prepared,
+                            scratch_offset: 0,
+                            source,
+                        }),
+                        None => refuse_blas_slot(Some(list), item.dst, slot),
+                    }
                 }
-                refit::Plan::Build => valid.push(ValidBlas {
-                    dst: item.dst,
-                    slot,
-                    result,
-                    prepared,
-                    scratch_offset: 0,
-                    source: 0,
-                }),
+                refit::Plan::Build => {
+                    match recorder.result(Some(item.dst), prepared.result_bytes, false) {
+                        // A full build replaces whatever its destination's
+                        // addresses held: an update may build there later.
+                        Some(result) => {
+                            result.rebuilt();
+                            valid.push(ValidBlas {
+                                dst: item.dst,
+                                slot,
+                                result,
+                                prepared,
+                                scratch_offset: 0,
+                                source: 0,
+                            })
+                        }
+                        None => refuse_blas_slot(Some(list), item.dst, slot),
+                    }
+                }
             }
         } else {
             refuse_blas_slot(Some(list), item.dst, slot);
