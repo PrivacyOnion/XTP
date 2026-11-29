@@ -241,6 +241,14 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// The root arguments the host list has bound, graphics and compute: a
+    /// set that would repeat one exactly is skipped (the draws and
+    /// dispatches of a series bind the same). Forgotten when what the
+    /// bindings mean changes: the slot's root signature set again
+    /// ([`State::bind_pipeline`]), the heaps set ([`State::bind_host_heaps`],
+    /// the tables name them), a pass of ours between the title's commands
+    /// ([`State::forget_host`]), or a new list.
+    host_root_args: [Vec<(u32, ComputeRoot)>; 2],
     // Racines validées avant le bridage, posées après sa passe de calcul.
     pending_compute: Option<Vec<(u32, ComputeRoot)>>,
     host_heaps: [usize; 2],
@@ -287,6 +295,7 @@ pub(crate) struct State {
     own: Own,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 enum ComputeRoot {
     Constants(Vec<u32>),
     Cbv(u64),
@@ -297,18 +306,25 @@ enum ComputeRoot {
 }
 
 impl ComputeRoot {
-    fn set(self, list: &HostList, param: u32) {
+    fn set(self, list: &HostList, compute: bool, param: u32) {
         let l = &list.list;
         // SAFETY: bind a validé les ressources et la racine de ce pipeline.
         unsafe {
-            match self {
-                Self::Constants(v) => {
+            match (compute, self) {
+                (true, Self::Constants(v)) => {
                     l.SetComputeRoot32BitConstants(param, v.len() as u32, v.as_ptr().cast(), 0)
                 }
-                Self::Cbv(gpu) => l.SetComputeRootConstantBufferView(param, gpu),
-                Self::Srv(gpu) => l.SetComputeRootShaderResourceView(param, gpu),
-                Self::Table(handle) => l.SetComputeRootDescriptorTable(param, handle),
-                Self::Uav(gpu) => l.SetComputeRootUnorderedAccessView(param, gpu),
+                (true, Self::Cbv(gpu)) => l.SetComputeRootConstantBufferView(param, gpu),
+                (true, Self::Srv(gpu)) => l.SetComputeRootShaderResourceView(param, gpu),
+                (true, Self::Table(handle)) => l.SetComputeRootDescriptorTable(param, handle),
+                (true, Self::Uav(gpu)) => l.SetComputeRootUnorderedAccessView(param, gpu),
+                (false, Self::Constants(v)) => {
+                    l.SetGraphicsRoot32BitConstants(param, v.len() as u32, v.as_ptr().cast(), 0)
+                }
+                (false, Self::Cbv(gpu)) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                (false, Self::Srv(gpu)) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                (false, Self::Table(handle)) => l.SetGraphicsRootDescriptorTable(param, handle),
+                (false, Self::Uav(gpu)) => l.SetGraphicsRootUnorderedAccessView(param, gpu),
             }
         }
     }
@@ -630,6 +646,13 @@ impl Own {
 /// zeros (past the view's size), not what earlier lists left.
 fn padding(len: u64) -> u64 {
     len.next_multiple_of(256) - len
+}
+
+/// `XTP_ROOT_DEDUP=0` records every root argument again: the A/B of
+/// skipping a series' identical sets (on by default).
+fn root_dedup_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("XTP_ROOT_DEDUP").is_ok_and(|s| s == "0"))
 }
 
 /// Scratch memory of the list's holding `len` bytes of title memory at
@@ -1047,11 +1070,13 @@ impl State {
 
     /// Work of XTP's own bound its heaps, root signature and pipeline on
     /// the host list (`crate::list`'s upscale and UAV clears): the next draw
-    /// or dispatch binds the title's again.
+    /// or dispatch binds the title's again, its root arguments included
+    /// ([`State::bind_root`]).
     pub(crate) fn forget_host(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.host_root_args = Default::default();
     }
 
     /// A pass of ours was recorded between the title's commands
@@ -1516,6 +1541,8 @@ impl State {
         unsafe { list.list.SetDescriptorHeaps(&heaps) };
         self.host_heaps = wanted;
         self.host_roots = [0; 2];
+        // The tables the arguments bound name the heaps: bound again.
+        self.host_root_args = Default::default();
     }
 
     /// Title heap `key` has another host heap than this recording used
@@ -1548,7 +1575,35 @@ impl State {
         if let Some(pending) = &mut self.pending_compute {
             pending.push((param, value));
         } else {
-            value.set(list, param);
+            self.bind_root(list, true, param, value);
+        }
+    }
+
+    /// Binds a root argument of the slot unless the host list already has
+    /// exactly it: the draws and dispatches of a series bind the same
+    /// tables, views and constants again at each one, and the repeats
+    /// record nothing. What the clamp's own compute state replaced is not
+    /// confused with the title's: the slot's signature it replaced is set
+    /// again ([`State::bind_pipeline`]), which forgets the slot's
+    /// arguments. They are forgotten too when the heaps are set
+    /// ([`State::bind_host_heaps`]: the tables name them), when a pass of
+    /// ours ran between the title's commands ([`State::forget_host`]) and
+    /// on a new list.
+    /// `XTP_ROOT_DEDUP=0` records every set again (the A/B).
+    fn bind_root(&mut self, list: &HostList, compute: bool, param: u32, value: ComputeRoot) {
+        if root_dedup_off() {
+            value.set(list, compute, param);
+            return;
+        }
+        let bound = &mut self.host_root_args[usize::from(compute)];
+        if bound.iter().any(|(p, v)| *p == param && *v == value) {
+            return;
+        }
+        let tracked = value.clone();
+        value.set(list, compute, param);
+        match bound.iter().position(|(p, _)| *p == param) {
+            Some(at) => bound[at].1 = tracked,
+            None => bound.push((param, tracked)),
         }
     }
 
@@ -1557,17 +1612,22 @@ impl State {
             pending.push((param, ComputeRoot::Constants(values.to_vec())));
             return;
         }
-        let len = values.len() as u32;
-        // SAFETY: the open list copies the values into the bound root parameter.
-        unsafe {
-            if compute {
-                list.list
-                    .SetComputeRoot32BitConstants(param, len, values.as_ptr().cast(), 0);
-            } else {
-                list.list
-                    .SetGraphicsRoot32BitConstants(param, len, values.as_ptr().cast(), 0);
-            }
+        // A stage's constants, the same at every draw or dispatch of a
+        // series: the identical set is skipped, without copying the values.
+        if self.host_root_args[usize::from(compute)]
+            .iter()
+            .any(|(p, v)| {
+                *p == param && matches!(v, ComputeRoot::Constants(c) if c.as_slice() == values)
+            })
+        {
+            return;
         }
+        self.bind_root(
+            list,
+            compute,
+            param,
+            ComputeRoot::Constants(values.to_vec()),
+        );
     }
 
     fn bind_pipeline(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
@@ -1589,6 +1649,9 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            // A signature set again leaves its slot's arguments stale: they
+            // are bound again ([`State::bind_root`]).
+            self.host_root_args[usize::from(compute)].clear();
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -1662,7 +1725,6 @@ impl State {
         compute: bool,
         limits: [u32; 3],
     ) -> Result<(), &'static str> {
-        let l = &list.list;
         use xtp_shader::emit::{
             INDEXED_ADDRESS_SRV, PACKED_ADDRESS_SRV, SCALAR_ADDRESS_SRV, SELF_SIZED_RAW_SRV,
             SELF_SIZED_VIEW_BYTES, VECTOR_ADDRESS_SRV,
@@ -1726,13 +1788,11 @@ impl State {
                 };
                 let (handle, bias) = self.root_uav(list, address)?;
                 biases.push((slot, bias));
-                // SAFETY: le tas actif conserve cette vue pendant la soumission.
-                unsafe {
-                    if compute {
-                        self.compute_root(list, param, ComputeRoot::Table(handle));
-                    } else {
-                        l.SetGraphicsRootDescriptorTable(param, handle);
-                    }
+                // The live heap keeps this view for the submission.
+                if compute {
+                    self.compute_root(list, param, ComputeRoot::Table(handle));
+                } else {
+                    self.bind_root(list, false, param, ComputeRoot::Table(handle));
                 }
             }
             // XTP_DIAG_DIR_LIGHT: a directional light colour of ours written
@@ -1849,8 +1909,8 @@ impl State {
                             if compute {
                                 self.compute_root(list, param, ComputeRoot::Srv(gpu));
                             } else {
-                                // SAFETY: an open list; the list keeps the TLAS.
-                                unsafe { l.SetGraphicsRootShaderResourceView(param, gpu) };
+                                // The list keeps the structure alive.
+                                self.bind_root(list, false, param, ComputeRoot::Srv(gpu));
                             }
                         }
                         continue;
@@ -1869,27 +1929,27 @@ impl State {
                     let Some(gpu) = gpu else {
                         continue;
                     };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => self.compute_root(list, param, ComputeRoot::Cbv(gpu)),
-                            (true, true) => self.compute_root(list, param, ComputeRoot::Srv(gpu)),
-                        }
+                    // The address is in the memory the list keeps alive.
+                    let root = if srv {
+                        ComputeRoot::Srv(gpu)
+                    } else {
+                        ComputeRoot::Cbv(gpu)
+                    };
+                    if compute {
+                        self.compute_root(list, param, root);
+                    } else {
+                        self.bind_root(list, false, param, root);
                     }
                 }
             }
             if let Some(param) = stage.stride_table {
                 let gpu = self.stride_table(list)?;
-                // SAFETY: an open list; the table lives with its heap, which
-                // the list keeps, and the list keeps the table too.
-                unsafe {
-                    if compute {
-                        self.compute_root(list, param, ComputeRoot::Srv(gpu));
-                    } else {
-                        l.SetGraphicsRootShaderResourceView(param, gpu);
-                    }
+                // The table lives with its heap, which the list keeps, and
+                // the list keeps the table too.
+                if compute {
+                    self.compute_root(list, param, ComputeRoot::Srv(gpu));
+                } else {
+                    self.bind_root(list, false, param, ComputeRoot::Srv(gpu));
                 }
             }
         }
@@ -1897,13 +1957,11 @@ impl State {
         // counters, which its shaders add their stopped lanes to.
         if let Some((param, slot)) = p.loop_counter {
             let gpu = crate::loopstat::address(slot).ok_or("no loop-limit counter buffer")?;
-            // SAFETY: an open list; the counters' buffer lives for good.
-            unsafe {
-                if compute {
-                    self.compute_root(list, param, ComputeRoot::Uav(gpu));
-                } else {
-                    l.SetGraphicsRootUnorderedAccessView(param, gpu);
-                }
+            // The counter buffer lives forever.
+            if compute {
+                self.compute_root(list, param, ComputeRoot::Uav(gpu));
+            } else {
+                self.bind_root(list, false, param, ComputeRoot::Uav(gpu));
             }
         }
         crate::resource::decode::bound_writes(list);
@@ -2561,8 +2619,8 @@ impl State {
     ) -> Result<(), &'static str> {
         match crate::rt::descriptor_tlas_in(list, handle) {
             Some(gpu) if compute => self.compute_root(list, param, ComputeRoot::Srv(gpu)),
-            // SAFETY: an open list, which keeps the structure.
-            Some(gpu) => unsafe { list.list.SetGraphicsRootShaderResourceView(param, gpu) },
+            // The list keeps the structure alive.
+            Some(gpu) => self.bind_root(list, false, param, ComputeRoot::Srv(gpu)),
             None if compute => self.tlas_at_submission.push((handle, param)),
             None => return Err(NO_HOST_TLAS),
         }
@@ -2646,13 +2704,11 @@ impl State {
     ) -> Result<(), &'static str> {
         let (host, slot) = self.root_srv_slot(list, address)?;
         let handle = host.gpu_handle(slot);
-        // SAFETY: an open list; the slot is in the view heap set on it.
-        unsafe {
-            if compute {
-                self.compute_root(list, param, ComputeRoot::Table(handle));
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
-            }
+        // The slot is in the view heap set on the list.
+        if compute {
+            self.compute_root(list, param, ComputeRoot::Table(handle));
+        } else {
+            self.bind_root(list, false, param, ComputeRoot::Table(handle));
         }
         Ok(())
     }
@@ -4325,7 +4381,11 @@ impl State {
         self.bind_pipeline(list, p, compute);
         if let Some(roots) = roots {
             for (param, value) in roots {
-                value.set(list, param);
+                // The clamp replaced the compute state: its signature set
+                // again above forgets the slot's arguments, so the first op
+                // of a series sets all of them, and a later one, whose
+                // values the list still has, none of them again.
+                self.bind_root(list, true, param, value);
             }
         }
         list.keep(&signature);
@@ -9083,5 +9143,181 @@ float4 ps(V v) : SV_Target { return v.color; }
         drop(heap);
         release(queued);
         release(pre_staged);
+    }
+
+    /// A series' root arguments: a set that would repeat exactly what
+    /// the list already has is not set again (the tracked note is the
+    /// record, as `host_roots` is for signatures), another value is set
+    /// and recorded, and the compute slot keeps its own apart from
+    /// graphics.
+    #[test]
+    fn identical_root_arguments_are_not_set_again() {
+        let test = "draw::tests::identical_root_arguments_are_not_set_again";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let list = TitleList::new();
+        let l = list.host();
+        let mut state = State::default();
+        // A constant: set and recorded, then the same: nothing more.
+        state.host_constants(l, false, 2, &[3, 5, 7]);
+        assert_eq!(
+            state.host_root_args[0],
+            [(2, ComputeRoot::Constants(vec![3, 5, 7]))]
+        );
+        state.host_constants(l, false, 2, &[3, 5, 7]);
+        assert_eq!(
+            state.host_root_args[0],
+            [(2, ComputeRoot::Constants(vec![3, 5, 7]))],
+            "the same constants: nothing more"
+        );
+        // Another value: set and recorded.
+        state.host_constants(l, false, 2, &[3, 5, 8]);
+        assert_eq!(
+            state.host_root_args[0],
+            [(2, ComputeRoot::Constants(vec![3, 5, 8]))]
+        );
+        // A root view: set and recorded; the same: nothing more; another: set.
+        state.bind_root(l, false, 3, ComputeRoot::Cbv(0x1000));
+        state.bind_root(l, false, 3, ComputeRoot::Cbv(0x1000));
+        assert_eq!(
+            state.host_root_args[0].len(),
+            2,
+            "the identical view: nothing more"
+        );
+        state.bind_root(l, false, 3, ComputeRoot::Cbv(0x2000));
+        assert_eq!(state.host_root_args[0][1], (3, ComputeRoot::Cbv(0x2000)));
+        // The compute slot keeps its own apart.
+        state.bind_root(l, true, 3, ComputeRoot::Cbv(0x1000));
+        assert_eq!(state.host_root_args[1], [(3, ComputeRoot::Cbv(0x1000))]);
+        assert_eq!(state.host_root_args[0].len(), 2);
+    }
+
+    /// A root signature set again leaves its slot's arguments stale
+    /// (D3D12 ties them to the signature): forgotten, then set again.
+    /// The same signature at the next bind: they hold. This is what has
+    /// a series set its arguments once, and has the clamp (which
+    /// replaces the compute signature) set them again.
+    #[test]
+    fn a_root_signature_set_again_binds_its_arguments_again() {
+        use crate::pipeline::host::GraphicsState;
+        use xtp_shader::HwStage;
+        use xtp_shader::emit::HostShader;
+        use xtp_shader::emit::rect_gs::probe;
+        let test = "draw::tests::a_root_signature_set_again_binds_its_arguments_again";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let shader = |name, stage, dxil| {
+            crate::pipeline::test_shader(
+                name,
+                HostShader {
+                    stage,
+                    dxil,
+                    group_base: None,
+                    user_data: vec![],
+                    samplers: vec![],
+                    static_samplers: vec![],
+                    root_cbvs: vec![],
+                    root_srvs: vec![],
+                    root_uavs: vec![],
+                    stride_table: false,
+                    run_time_buffers: 0,
+                    table_slots: Vec::new(),
+                },
+            )
+        };
+        let vs = probe::vertex(
+            &[[-1., -1., 0., 1.], [-1., 3., 0., 1.], [3., -1., 0., 1.]],
+            &[[1.; 4]; 3],
+            &[1; 3],
+        );
+        let mut graphics = GraphicsState::default();
+        graphics.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        graphics.targets.NumRenderTargets = 2;
+        graphics.targets.RTFormats[0] = DXGI_FORMAT(10);
+        graphics.targets.RTFormats[1] = DXGI_FORMAT(28);
+        let pipeline = crate::pipeline::test_graphics_pipeline(
+            vec![
+                shader("vertex", HwStage::Vs, vs),
+                shader("pixel", HwStage::Ps, probe::pixel()),
+            ],
+            graphics,
+            &[0, 1],
+        );
+        let p = crate::pipeline::host_pipeline(pipeline).expect("the test pipeline");
+        let list = TitleList::new();
+        let l = list.host();
+        let mut state = State::default();
+        state.bind_pipeline(l, p, false);
+        // The slot's signature replaced (as the clamp does for the
+        // compute slot): the recorded arguments are stale, forgotten.
+        state.host_root_args[0].push((1, ComputeRoot::Cbv(0x40)));
+        state.host_roots[0] = 0;
+        state.bind_pipeline(l, p, false);
+        assert!(
+            state.host_root_args[0].is_empty(),
+            "signature set again: stale arguments forgotten"
+        );
+        // The series goes on, the signature holds: the recorded arguments hold.
+        state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40));
+        state.bind_pipeline(l, p, false);
+        assert_eq!(
+            state.host_root_args[0],
+            [(1, ComputeRoot::Cbv(0x40))],
+            "the same signature: the arguments hold"
+        );
+        crate::object::slot::<extern "system" fn(This) -> u32>(pipeline, 0x10)(pipeline);
+    }
+
+    /// A pass of ours between the title's commands replaced the heaps,
+    /// signature and pipeline: its root arguments did too, forgotten
+    /// (`forget_host`), and the next operation's bind sets the same
+    /// ones again and records them again.
+    #[test]
+    fn a_pass_of_ours_binds_the_root_arguments_again() {
+        let test = "draw::tests::a_pass_of_ours_binds_the_root_arguments_again";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let list = TitleList::new();
+        let l = list.host();
+        let mut state = State::default();
+        state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40));
+        state.bind_root(l, true, 2, ComputeRoot::Srv(0x80));
+        state.forget_host();
+        assert!(
+            state.host_root_args[0].is_empty() && state.host_root_args[1].is_empty(),
+            "the pass replaced everything"
+        );
+        state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40));
+        assert_eq!(state.host_root_args[0], [(1, ComputeRoot::Cbv(0x40))]);
+    }
+
+    /// Heaps set (a change) forget both slots' arguments: the tables
+    /// name them. The same heaps again: nothing, the arguments hold.
+    #[test]
+    fn heaps_set_again_bind_the_root_arguments_again() {
+        let test = "draw::tests::heaps_set_again_bind_the_root_arguments_again";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let heap = TestHeap::views(4);
+        let list = TitleList::new();
+        let l = list.host();
+        let mut state = state(heap.0);
+        state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40));
+        heaps(&mut state, l);
+        assert!(
+            state.host_root_args[0].is_empty(),
+            "heaps set: arguments forgotten"
+        );
+        state.bind_root(l, false, 1, ComputeRoot::Cbv(0x40));
+        heaps(&mut state, l);
+        assert_eq!(
+            state.host_root_args[0],
+            [(1, ComputeRoot::Cbv(0x40))],
+            "the same heaps: the arguments hold"
+        );
     }
 }
