@@ -153,6 +153,24 @@ const CLEAR: u32 = 0;
 const MAKE: u32 = 1;
 const ZERO_IF_FLAGGED: u32 = 2;
 
+/// Patches each geometry's decoded host formats (and non-zero transform
+/// placeholder when needed) so `GetRaytracingAccelerationStructurePrebuildInfo`
+/// sees the decoded vertex/index formats before `record_batch` sets GPU VAs.
+pub(super) fn apply_formats(geometries: &mut [Geometry], jobs: &[Job]) {
+    for job in jobs {
+        // SAFETY: `triangles` only constructs triangle geometry descriptors.
+        let t = unsafe { &mut geometries[job.geometry].Anonymous.Triangles };
+        match job.input {
+            Input::Indices => t.IndexFormat = DXGI_FORMAT_R32_UINT,
+            Input::Vertices { format, stride, .. } => {
+                t.VertexFormat = format;
+                t.VertexBuffer.StrideInBytes = stride;
+            }
+            Input::Transform => t.Transform3x4 = 16,
+        }
+    }
+}
+
 /// One BLAS entry in [`record_batch`].
 pub(super) struct BatchEntry<'a> {
     pub at: u64,

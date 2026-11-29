@@ -908,8 +908,9 @@ unsafe fn prepare_blas(
         ..*inputs
     };
     // SAFETY: the descriptors are borrowed from this title call only.
-    let (geometries, jobs) = unsafe { triangles(list, &clean) }?;
+    let (mut geometries, jobs) = unsafe { triangles(list, &clean) }?;
     let decode_bytes = indices::entry_bytes(&jobs)?;
+    indices::apply_formats(&mut geometries, &jobs);
     let array_inputs = Inputs {
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {

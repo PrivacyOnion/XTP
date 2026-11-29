@@ -2419,3 +2419,92 @@ fn rt_blas_batch_isolates_refused_entries_from_valid_siblings() {
         assert_eq!(out.words(), hit());
     }
 }
+
+/// Batched prebuild queries must see decoded R32_UINT index and R32G32B32_FLOAT
+/// vertex formats rather than the title's console-encoded R16_TYPELESS /
+/// R32G32_FLOAT placeholders.
+#[test]
+fn rt_blas_batch_prebuild_uses_decoded_console_formats() {
+    let test = "rt_blas_batch_prebuild_uses_decoded_console_formats";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    if !rays {
+        return;
+    }
+    let program = compiled("ray_console.hlsl", &[]);
+    let (_v0, first0) = quantized_mesh(2, 0, 0);
+    let (_v1, first1) = quantized_mesh(1, 0, 0);
+    let p0 = packed_mesh(13, true);
+    let p1 = packed_mesh(11, true);
+    let packed0 = title_bytes(p0.len().next_multiple_of(16), 0, &p0);
+    let packed1 = title_bytes(p1.len().next_multiple_of(16), 0, &p1);
+    let g0 = mesh_geometry(
+        (first0, DXGI_FORMAT_R32G32_FLOAT, 8),
+        (packed0.address(), DXGI_FORMAT_R16_TYPELESS),
+    );
+    let g1 = mesh_geometry(
+        (first1, DXGI_FORMAT_R32G32_FLOAT, 8),
+        (packed1.address(), DXGI_FORMAT_R16_TYPELESS),
+    );
+    let (blas0, blas1, tlas0, tlas1) = (
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+        TitleBuffer::new(1024),
+    );
+    let (inst0, inst1) = (
+        instances_of(&[blas0.address()]),
+        instances_of(&[blas1.address()]),
+    );
+    let descs = [
+        Build {
+            DestAccelerationStructureData: blas0.address(),
+            Inputs: blas_input(&g0),
+            ..Default::default()
+        },
+        Build {
+            DestAccelerationStructureData: blas1.address(),
+            Inputs: blas_input(&g1),
+            ..Default::default()
+        },
+    ];
+    let list = TitleList::new();
+    // SAFETY: title list, console mesh buffers, and instance arrays are live.
+    unsafe {
+        Builder.build_batch_sized(list.this(), descs.iter().map(|d| (d, Some(1024))));
+        assert!(Builder.build(list.this(), &tlas_desc(tlas0.address(), &inst0)));
+        assert!(Builder.build(list.this(), &tlas_desc(tlas1.address(), &inst1)));
+    }
+    list.run();
+    for (label, tlas) in [
+        ("batch console blas0", &tlas0),
+        ("batch console blas1", &tlas1),
+    ] {
+        let slot = Descriptor::new(tlas.address());
+        let output = TitleBuffer::new(128);
+        output.set_words(|_| 77);
+        let tracing = TitleList::new();
+        trace_program(
+            gpu.host(),
+            &tracing,
+            Scene::Descriptor(slot.handle()),
+            &output,
+            &program,
+        );
+        tracing.run();
+        let read: Vec<[u32; 4]> = output
+            .words()
+            .chunks(4)
+            .map(|w| [w[0], w[1], w[2], w[3]])
+            .collect();
+        assert_rays(label, &read, &MESH_READ);
+    }
+    let rehydrate_list = TitleList::new();
+    // SAFETY: title list and descriptors are live.
+    let count = unsafe {
+        rehydrate_batch_sized(rehydrate_list.this(), descs.iter().map(|d| (d, Some(1024))))
+    };
+    rehydrate_list.run();
+    assert_eq!(count, 2);
+}
