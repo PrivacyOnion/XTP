@@ -913,6 +913,22 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// With `XTP_NAN_SCRUB=1`, `f` or `0.0` where `f` is NaN or an infinity.
+    /// Applied to pixel shader colour outputs and float image stores so a bad
+    /// value cannot spread into black blocks through bloom, blur, or upscaling.
+    pub(super) fn scrub_nan(&mut self, f: V) -> V {
+        if !crate::emit::nan_scrub() {
+            return f;
+        }
+        // `|f| >= +inf` (unordered `UGE`) catches both NaN and +/-inf.
+        let c = self.cur;
+        let a = self.unary(6, f);
+        let inf = self.s.m.f32(0x7f80_0000);
+        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, bad, zero, f)
+    }
+
     pub(super) fn binary(&mut self, op: u32, a: V, b: V) -> V {
         self.s.op(
             self.cur,

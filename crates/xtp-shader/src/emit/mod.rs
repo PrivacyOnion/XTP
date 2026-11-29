@@ -317,6 +317,38 @@ pub fn with_loop_count<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Whether pixel colour outputs and float image stores scrub NaN and infinity
+/// to `0.0` (`XTP_NAN_SCRUB=1`; off by default).
+///
+/// Ported from `trustno1-coder/VIctory-NVIDIA` (`GPL-3.0`),
+/// `crates/victory-shader/src/emit/lower.rs`. One NaN or infinity written by a
+/// shader gets spread by the title's bloom, blur and temporal upscaler into dark
+/// patches in history. Part of the translation: the shader cache keys on it.
+pub fn nan_scrub() -> bool {
+    if let Some(on) = NAN_SCRUB_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XTP_NAN_SCRUB").is_ok_and(|v| v.trim() == "1"))
+}
+
+thread_local! {
+    /// [`nan_scrub`] override for this thread.
+    static NAN_SCRUB_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`nan_scrub`] set to `on` on this thread.
+pub fn with_nan_scrub<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NAN_SCRUB_HERE.set(self.0);
+        }
+    }
+    let _restore = Restore(NAN_SCRUB_HERE.replace(Some(on)));
+    f()
+}
+
 /// Every setting a translation depends on besides the container and the
 /// [`Target`], each in the value the translator uses (not its switch's
 /// spelling: `XTP_SHADER_LOOP_LIMIT` unset and set to 16384 give the same
@@ -341,6 +373,8 @@ pub struct Settings {
     pub loop_count: bool,
     /// [`water_tile_slots::enabled`] (`XTP_WATER_TILE_SLOTS=0` disables wave32 per-lane rewrites).
     pub water_tile_slots: bool,
+    /// [`nan_scrub`], on this thread.
+    pub nan_scrub: bool,
 }
 
 /// The [`Settings`] a translation made now on this thread runs with.
@@ -354,6 +388,7 @@ pub fn settings() -> Settings {
         raw_structured: raw_structured(),
         loop_count: loop_count(),
         water_tile_slots: water_tile_slots::enabled(),
+        nan_scrub: nan_scrub(),
     }
 }
 

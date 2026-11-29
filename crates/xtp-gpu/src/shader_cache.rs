@@ -164,6 +164,11 @@ fn announce(s: &xtp_shader::emit::Settings) {
     if !s.water_tile_slots {
         tracing::info!("XTP_WATER_TILE_SLOTS=0: wave32 per-lane tile-list rewrites disabled");
     }
+    if s.nan_scrub {
+        tracing::info!(
+            "XTP_NAN_SCRUB=1: NaN and infinity values scrubbed to 0 on colour and float image writes"
+        );
+    }
 }
 
 /// This file: how entries are encoded and decoded, and which translation
@@ -194,6 +199,7 @@ fn build_of(translator: &[u8; 32], settings: &xtp_shader::emit::Settings) -> [u8
         raw_structured,
         loop_count,
         water_tile_slots,
+        nan_scrub,
     } = *settings;
     let mut h = blake3::Hasher::new();
     h.update(translator);
@@ -206,6 +212,7 @@ fn build_of(translator: &[u8; 32], settings: &xtp_shader::emit::Settings) -> [u8
         ("raw structured", u32::from(raw_structured)),
         ("loop count", u32::from(loop_count)),
         ("water tile slots", u32::from(water_tile_slots)),
+        ("nan scrub", u32::from(nan_scrub)),
     ] {
         h.update(&(name.len() as u64).to_le_bytes());
         h.update(name.as_bytes());
