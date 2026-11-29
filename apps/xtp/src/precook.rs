@@ -70,6 +70,13 @@
 //!   session, and the note is not written, so the next precook goes on
 //!   (what this one made, it finds in the library). A pipeline whose
 //!   shaders no longer translate is refused at once, as in a session.
+//! - The pipeline library is saved while the pass makes pipelines: after
+//!   the compute pipelines, then every `XTP_PRECOOK_CHECKPOINT_PROGRAMS`
+//!   programs cooked (none by default) and every
+//!   `XTP_PRECOOK_CHECKPOINT_SECONDS` seconds of the pass (300 by
+//!   default). Each of them writes the whole library file. A pass stopped
+//!   before its end (its process killed) keeps what it had made; the next
+//!   pass finds it in the library.
 //! - `--no-wait` starts at once, without the lock (tests, or when you know
 //!   the machine is free).
 //! - The pack's effects (`xtp_gpu::pipeline::effects`) name the shaders of
@@ -123,6 +130,13 @@ const NOTE_FORMAT: &str = "xtp precook 5";
 /// The time the kept graphics and mesh pipelines may take by default, in
 /// seconds (`XTP_PRECOOK_SECONDS`).
 const REPLAY_SECONDS: u64 = 900;
+/// How often the pipeline library is saved after so many programs cooked,
+/// in programs (`XTP_PRECOOK_CHECKPOINT_PROGRAMS`; 0: only the seconds
+/// ask for it).
+const CHECKPOINT_PROGRAMS: usize = 0;
+/// How often the pipeline library is saved while the pass runs, in seconds
+/// (`XTP_PRECOOK_CHECKPOINT_SECONDS`; 0: not during the pass).
+const CHECKPOINT_SECONDS: u64 = 300;
 /// How often a waiting precook looks again, and a running one looks for a
 /// title that started anyway.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
@@ -295,6 +309,14 @@ fn precook(o: Options) -> Result<()> {
     let busy: Busy<'_> = o
         .wait
         .then_some(&look as &(dyn Fn() -> Option<String> + Sync));
+    // The library is saved while the pass runs, so a pass stopped before
+    // its end keeps what it had made.
+    let checkpoints = if o.pipelines {
+        Checkpoints::start(checkpoint_seconds())
+    } else {
+        None
+    };
+    let whole = plan == Plan::Whole;
     let pass = match plan {
         Plan::Whole => pass(
             &data,
@@ -307,10 +329,16 @@ fn precook(o: Options) -> Result<()> {
         // The containers are as the note says: the kept pipelines alone.
         Plan::Nothing | Plan::Kept => Pass::default(),
     };
+    if o.pipelines && whole {
+        checkpoint("after the compute pipelines");
+    }
     let counts = gpu::counts();
     let replay = o
         .pipelines
         .then(|| replay(threads, busy, replay_bound(), &data, derive_wanted()));
+    if let Some(checkpoints) = checkpoints {
+        checkpoints.stop();
+    }
     let save_started = Instant::now();
     let saved = gpu::finish();
     if o.pipelines {
@@ -662,6 +690,10 @@ fn pass<T: Send + Sync>(
         items.push(item);
     }
     if pipelines {
+        // The library is saved every so many programs cooked, so a pass
+        // stopped before its end keeps what it had made.
+        let cooked = AtomicUsize::new(0);
+        let every = checkpoint_programs();
         let ran = parallel(
             pending.len(),
             threads,
@@ -669,9 +701,16 @@ fn pass<T: Send + Sync>(
             "compute pipelines",
             None,
             |j| {
-                caught(|| compute(&pending[j].1))
+                let done = caught(|| compute(&pending[j].1))
                     .map(|o| Done::Cooked(Some(xtp_shader::HwStage::Cs), o))
-                    .unwrap_or_else(|panic| panic)
+                    .unwrap_or_else(|panic| panic);
+                if every > 0 && matches!(&done, Done::Cooked(_, Outcome::Ready)) {
+                    let count = cooked.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count.is_multiple_of(every) {
+                        checkpoint("while the compute pipelines are made");
+                    }
+                }
+                done
             },
         );
         paused_in += ran.paused;
@@ -880,6 +919,79 @@ fn replay_bound() -> Duration {
         }),
     };
     Duration::from_secs(seconds)
+}
+
+/// How often the pipeline library is saved after so many programs cooked:
+/// `XTP_PRECOOK_CHECKPOINT_PROGRAMS`, else [`CHECKPOINT_PROGRAMS`].
+fn checkpoint_programs() -> usize {
+    match std::env::var("XTP_PRECOOK_CHECKPOINT_PROGRAMS") {
+        Err(_) => CHECKPOINT_PROGRAMS,
+        Ok(text) => text.trim().parse().unwrap_or_else(|_| {
+            eprintln!("precook: XTP_PRECOOK_CHECKPOINT_PROGRAMS expects a number, not {text:?}");
+            CHECKPOINT_PROGRAMS
+        }),
+    }
+}
+
+/// How often the pipeline library is saved while the pass runs:
+/// `XTP_PRECOOK_CHECKPOINT_SECONDS`, else [`CHECKPOINT_SECONDS`].
+fn checkpoint_seconds() -> Duration {
+    let seconds = match std::env::var("XTP_PRECOOK_CHECKPOINT_SECONDS") {
+        Err(_) => CHECKPOINT_SECONDS,
+        Ok(text) => text.trim().parse().unwrap_or_else(|_| {
+            eprintln!("precook: XTP_PRECOOK_CHECKPOINT_SECONDS expects seconds, not {text:?}");
+            CHECKPOINT_SECONDS
+        }),
+    };
+    Duration::from_secs(seconds)
+}
+
+/// Saves the pipeline library, and says what it wrote (nothing, when the
+/// library holds nothing new).
+fn checkpoint(what: &str) {
+    let started = Instant::now();
+    match xtp_gpu::pipeline::precook::checkpoint() {
+        Ok(true) => println!(
+            "library      checkpoint {what} ({:.3} s)",
+            started.elapsed().as_secs_f64()
+        ),
+        Ok(false) => {}
+        Err(e) => eprintln!("library      checkpoint {what} failed: {e}"),
+    }
+}
+
+/// The thread that saves the pipeline library while the pass runs, so a
+/// pass stopped before its end keeps what it had made.
+struct Checkpoints {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Checkpoints {
+    /// Starts the thread, if the library is to be saved every `every`
+    /// seconds of the pass.
+    fn start(every: Duration) -> Option<Checkpoints> {
+        if every.is_zero() {
+            return None;
+        }
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("precook checkpoints".into())
+            .spawn(move || {
+                while stopped.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    checkpoint("during the pass");
+                }
+            })
+            .ok()?;
+        Some(Checkpoints { stop, thread })
+    }
+
+    /// Stops the thread and waits for it.
+    fn stop(self) {
+        let _ = self.stop.send(());
+        let _ = self.thread.join();
+    }
 }
 
 /// What became of the graphics and mesh pipelines sessions kept.

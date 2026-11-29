@@ -360,3 +360,29 @@ it for a run for the player, which keeps it by default.
 - **Next.** Precooking only what the last sessions bound (a list kept
   beside the cache), so that those pipelines are made before the title
   and only the rest at first use.
+
+## 8. The library saved while the pass makes pipelines
+
+A pass stopped before its end (its process killed) kept none of the
+pipelines it had made: the pipeline library was written at the end of the
+pass only. The 2,333 compute pipelines and the 73,378 replayed ones of a
+pass stopped 874 s into its replay were lost, and the next pass made them
+all again (issue 48).
+
+The library is now saved while the pass makes pipelines:
+
+- `xtp_gpu::pipeline::precook::checkpoint()` saves it, as `finish()` does
+  at the end of a pass;
+- the precook saves it after the compute pipelines, then every
+  `XTP_PRECOOK_CHECKPOINT_PROGRAMS` programs cooked (none by default)
+  and every `XTP_PRECOOK_CHECKPOINT_SECONDS` seconds of the pass (300 by
+  default).
+
+Each of them writes the whole library file, so a checkpoint of a big
+library is not free; one that has nothing to write says nothing, and one
+that waits for the save under way waits for it.
+
+The note is still written only when the pass is complete: a stopped pass
+leaves the library with what it had made, and the next pass finds those
+pipelines there (it loads them from the library instead of making them
+again).

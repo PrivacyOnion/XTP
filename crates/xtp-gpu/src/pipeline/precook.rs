@@ -813,10 +813,19 @@ pub fn replay(recorded: &Recorded, i: usize) -> Replayed {
 /// created here, so nothing else read it, and the save writes back what it
 /// holds.
 pub fn finish() -> Result<(), String> {
+    checkpoint().map(|_| ())
+}
+
+/// Saves the pipeline library the pass has made, so a pass stopped before
+/// its end (its process killed) keeps what it made. The list of title
+/// pipelines to start early is read first, as [`finish`] does. Whether the
+/// library was written (it holds something new), or why it was not.
+pub fn checkpoint() -> Result<bool, String> {
     let _ = super::library::wanted_early("");
     match super::library::save(true) {
         super::library::Saved::Failed(e) => Err(e),
-        super::library::Saved::Nothing | super::library::Saved::Written => Ok(()),
+        super::library::Saved::Nothing => Ok(false),
+        super::library::Saved::Written => Ok(true),
     }
 }
 

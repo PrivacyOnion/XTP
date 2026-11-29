@@ -5,8 +5,9 @@
 //! is for game sessions.
 #![cfg(windows)]
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// A console compute program in 32-lane waves that only
 /// ends (`s_endpgm`), as the console compiler stores it: FSSM record, XBCH
@@ -299,6 +300,114 @@ fn precook_fills_the_cache_once_for_every_build_of_the_translator() {
     let shared = precook(&other, dir.path(), &pack_path, &["--force"]).unwrap();
     assert_eq!(figure(&shared.out, "translated"), Some(0), "{}", shared.out);
     assert_eq!(figure(&shared.out, "from cache"), Some(1), "{}", shared.out);
+}
+
+/// Runs `exe precook <pack> --no-wait` with a cache of its own in `dir`,
+/// and stops it at its first checkpoint; what it wrote until then, and
+/// what it said on its error output. `None` (the test skipped) without a
+/// device.
+fn precook_stopped_at_a_checkpoint(
+    exe: &Path,
+    dir: &Path,
+    pack: &Path,
+) -> Option<(String, String)> {
+    let adapter = match std::env::var("XTP_TEST_ADAPTER").as_deref() {
+        Ok("none") => {
+            xtp_testkit::skip(xtp_testkit::reason::NO_GPU);
+            return None;
+        }
+        // The first hardware adapter, as in a run.
+        Ok("hardware") => "",
+        _ => "Microsoft Basic Render Driver",
+    };
+    let errors = dir.join("precook-errors.txt");
+    let error = std::fs::File::create(&errors).expect("the precook's error output");
+    let mut child = Command::new(exe)
+        .arg("precook")
+        .arg(pack)
+        .arg("--no-wait")
+        .arg("--jobs")
+        .arg("1")
+        .current_dir(dir)
+        .env("XTP_CACHE_DIR", dir.join("cache"))
+        .env("XTP_DATA_DIR", dir.join("data"))
+        .env("XTP_ADAPTER", adapter)
+        .env("XTP_PRECOOK_CHECKPOINT_PROGRAMS", "1")
+        .env_remove("XTP_CONFIG")
+        .env_remove("XTP_SESSION_LOCK")
+        .env_remove("XTP_HOST_LANES")
+        .env_remove("XTP_LOG")
+        .env_remove("RUST_LOG")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(error))
+        .spawn()
+        .expect("running xtp precook");
+    let mut out = String::new();
+    let stdout = child.stdout.take().expect("the precook's output");
+    for line in BufReader::new(stdout).lines() {
+        let line = line.expect("reading the precook's output");
+        out.push_str(&line);
+        out.push('\n');
+        if line.starts_with("library      checkpoint") {
+            break;
+        }
+    }
+    // The pass is stopped there, as a pass whose process is killed is.
+    let _ = child.kill();
+    let _ = child.wait();
+    let err = std::fs::read_to_string(&errors).unwrap_or_default();
+    if !out.contains("library      checkpoint") && err.contains("no host D3D12 device") {
+        xtp_testkit::skip(xtp_testkit::reason::NO_GPU);
+        return None;
+    }
+    Some((out, err))
+}
+
+/// A pass stopped after a checkpoint leaves the library holding the
+/// pipelines it had made, and the next pass makes only the rest.
+#[test]
+fn a_pass_stopped_after_a_checkpoint_keeps_what_it_made() {
+    let dir = tempfile::tempdir().unwrap();
+    // 8 distinct compute programs: a pipeline each.
+    let mut pack = b"SGD5".to_vec();
+    for i in 0..8u32 {
+        pack.extend(record(
+            &format!("CS_Synthetic_{i:04}_Wrapped"),
+            &compute_container(i + 1),
+        ));
+    }
+    let pack_path = dir.path().join("shaders.rpf");
+    std::fs::write(&pack_path, &pack).unwrap();
+    let xtp = PathBuf::from(env!("CARGO_BIN_EXE_xtp"));
+    let Some((stopped, err)) = precook_stopped_at_a_checkpoint(&xtp, dir.path(), &pack_path) else {
+        return;
+    };
+    assert!(
+        stopped.contains("library      checkpoint"),
+        "the pass made a checkpoint:\n{stopped}\n{err}"
+    );
+    // The pass did not end: it wrote no note.
+    assert!(
+        !dir.path().join("cache/shaders/precook.txt").is_file(),
+        "the stopped pass wrote no note:\n{stopped}"
+    );
+    // The checkpoint saved the library, with what the pass had made.
+    let (id, _) = generation(&stopped).expect("the library's generation");
+    let library = dir
+        .path()
+        .join("cache/pipelines")
+        .join(format!("host-pipelines-{id}.bin"));
+    assert!(library.is_file(), "the library was saved:\n{stopped}");
+    // The next pass makes only the rest: what the stopped pass made is in
+    // the library.
+    let next = precook(&xtp, dir.path(), &pack_path, &["--force"]).unwrap();
+    let (made, from_the_library, held) = pipelines(&next.out);
+    assert_eq!(made + from_the_library + held, 8, "{}", next.out);
+    assert!(
+        from_the_library + held >= 1,
+        "the library kept what the stopped pass made:\n{}",
+        next.out
+    );
 }
 
 /// The compute line's host pipelines: made, loaded from the library, and
