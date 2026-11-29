@@ -846,3 +846,81 @@ fn global_subword_loads_preserve_both_bytes_and_signedness() {
         }
     }
 }
+
+// General regression for the root-constant offset rule from VIctory #2154.
+// This local fixture uses two UAVs to verify the selected descriptor and an
+// untouched control on the physical adapter, for both SOFFSET and s_add paths.
+#[cfg(windows)]
+#[test]
+fn root_constant_zero_offsets_select_the_uav_on_hardware() {
+    use super::host::{Dispatch, Host, Root, View};
+    for added in [false, true] {
+        let mut words = vec![
+            if added { 0x8004_0002 } else { 0xBE84_0302 }, // s4 = s2 [+ s0]
+            0xBE85_0380,                                   // s5 = 0
+            0xF408_0202,
+            if added { 0xFA00_0000 } else { 0x0000_0000 }, // s[8:11] = table [+ s0]
+            0xBF8C_0070,                                   // s_waitcnt vmcnt(0) lgkmcnt(0)
+            0x7E02_02BF,                                   // v1 = 63
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, v0, s[8:11], 0
+        ];
+        words.push(END);
+        let mut n = native(
+            &words,
+            vec![
+                param(RootType::Constants, 0, 1, 0),
+                param(RootType::Table, 2, 1, 1),
+            ],
+        );
+        n.used.push(UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 2,
+            slot: 1,
+        });
+        let bytes = crate::dxbc::build(&[]);
+        let mut shader = translate_program(&Container::parse(&bytes).unwrap(), &n).unwrap();
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .expect("DXIL validator required");
+        validator.validate(&mut shader.dxil).unwrap();
+        let Some(host) = Host::test_device() else {
+            return;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).unwrap();
+        for offset in [0, 32] {
+            let mut constants = vec![0; shader.user_data_dwords() as usize];
+            for u in &shader.user_data {
+                constants[u.index as usize] = match (u.slot, u.dword) {
+                    (0, 0) => offset,
+                    (1, 0) => 0,
+                    other => panic!("unexpected binding {other:?}"),
+                };
+            }
+            let output = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(constants))],
+                        groups: [1, 1, 1],
+                        samplers: &[],
+                        views: &[View::RawUav(1), View::RawUav(1)],
+                    },
+                )
+                .unwrap();
+            let want = if offset == 0 {
+                vec![vec![63], vec![0]]
+            } else {
+                vec![vec![0], vec![63]]
+            };
+            assert_eq!(output, want, "added={added}, offset={offset}");
+        }
+    }
+}
