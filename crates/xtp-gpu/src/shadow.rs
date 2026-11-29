@@ -654,11 +654,6 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        // SAFETY: inside the mapping; GPU work in flight does not write it
-        // (a step declaring a range first finishes the submissions whose
-        // GPU work writes it).
-        let host =
-            |a: usize, b: usize| unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
         let mut snapshots = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let Snapshots { live, spare } = &mut *snapshots;
         let i = match live.iter().position(|b| b.submission == submission) {
@@ -677,25 +672,7 @@ impl Shadow {
             }
         };
         let _took = live[i].cover_gaps(from, to, |mirror, a, b| {
-            if self.versions.is_empty() {
-                mirror.bytes[a..b].copy_from_slice(host(a, b));
-                return b - a;
-            }
-            mirror.versions.resize(self.versions.len(), 0);
-            let start = self.start as usize;
-            let mut at = a;
-            let mut bytes = 0;
-            while at < b {
-                let page = (start + at) / PAGE;
-                let next = b.min((page + 1) * PAGE - start);
-                let index = page - start / PAGE;
-                if mirror.versions[index] != self.versions[index].load(Ordering::Acquire) {
-                    mirror.bytes[at..next].copy_from_slice(host(at, next));
-                    bytes += next - at;
-                }
-                at = next;
-            }
-            bytes
+            self.snapshot_gap(mirror, a, b, crate::workers::wide())
         });
         #[cfg(feature = "diagnostics")]
         {
@@ -703,6 +680,83 @@ impl Shadow {
             add(C::Snapshots, 1);
             add(C::SnapshotBytes, _took as u64);
             add(C::SnapshotUs, started.elapsed().as_micros() as u64);
+        }
+    }
+
+    fn snapshot_gap(&self, mirror: &mut Mirror, a: usize, b: usize, wide: bool) -> usize {
+        if a >= b {
+            return 0;
+        }
+        let start = self.start as usize;
+        if self.versions.is_empty() {
+            let src_base = self.data as usize;
+            let dst_base = mirror.bytes.as_mut_ptr() as usize;
+            if wide && b - a >= WIDE_COPY_MIN {
+                let chunks = page_chunk_count(start + a, start + b);
+                crate::workers::each_wide(chunks, &|idx| {
+                    let (lo, hi) = page_chunk_bounds(start + a, start + b, idx);
+                    let (c_from, c_to) = (lo - start, hi - start);
+                    // SAFETY: `self.data` is read-only over `[a, b)` during snapshotting
+                    // and each chunk `[c_from, c_to)` is disjoint inside `mirror.bytes`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (src_base as *const u8).add(c_from),
+                            (dst_base as *mut u8).add(c_from),
+                            c_to - c_from,
+                        );
+                    }
+                });
+            } else {
+                // SAFETY: `self.data` and `mirror.bytes` both cover `[a, b)`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.data.add(a),
+                        mirror.bytes.as_mut_ptr().add(a),
+                        b - a,
+                    );
+                }
+            }
+            return b - a;
+        }
+        mirror.versions.resize(self.versions.len(), 0);
+        if wide && b - a >= WIDE_COPY_MIN {
+            let chunks = page_chunk_count(start + a, start + b);
+            let copied = AtomicUsize::new(0);
+            let src_base = self.data as usize;
+            let dst_base = mirror.bytes.as_mut_ptr() as usize;
+            let mirror_versions = &mirror.versions;
+            crate::workers::each_wide(chunks, &|idx| {
+                let (lo, hi) = page_chunk_bounds(start + a, start + b, idx);
+                let (c_from, c_to) = (lo - start, hi - start);
+                // SAFETY: chunks partition `[a, b)` on page boundaries with disjoint
+                // writes to `mirror.bytes`; `self.data` and version slices are shared
+                // read-only.
+                let mine = unsafe {
+                    snapshot_versioned_run(
+                        start,
+                        src_base as *const u8,
+                        dst_base as *mut u8,
+                        &self.versions,
+                        mirror_versions,
+                        c_from,
+                        c_to,
+                    )
+                };
+                copied.fetch_add(mine, Ordering::Relaxed);
+            });
+            return copied.into_inner();
+        }
+        // SAFETY: `[a, b)` lies inside both `self.data` and `mirror.bytes`.
+        unsafe {
+            snapshot_versioned_run(
+                start,
+                self.data,
+                mirror.bytes.as_mut_ptr(),
+                &self.versions,
+                &mirror.versions,
+                a,
+                b,
+            )
         }
     }
 
@@ -1605,6 +1659,10 @@ impl Shadow {
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy
     /// (zeros for what cannot be read). Returns the bytes copied.
     fn copy(&self, from: usize, to: usize) -> usize {
+        self.copy_with(from, to, crate::workers::wide())
+    }
+
+    fn copy_with(&self, from: usize, to: usize, wide: bool) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         if from >= to {
@@ -1615,10 +1673,21 @@ impl Shadow {
             // Up to the card side before the next submission's lists.
             lock(&card.dirty).push((from - start, to - start));
         }
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let host = unsafe { self.data.add(from - start) };
         if !plain() {
-            crate::host::copy_mapped(host, from as *const u8, to - from, false);
+            if wide && to - from >= WIDE_COPY_MIN {
+                let chunks = page_chunk_count(from, to);
+                let dst_base = self.data as usize;
+                crate::workers::each_wide(chunks, &|idx| {
+                    let (lo, hi) = page_chunk_bounds(from, to, idx);
+                    // SAFETY: disjoint `[lo - start, hi - start)` host copy writes.
+                    let host = unsafe { (dst_base as *mut u8).add(lo - start) };
+                    crate::host::copy_mapped(host, lo as *const u8, hi - lo, false);
+                });
+            } else {
+                // SAFETY: inside the mapping (`from` and `to` are within the buffer).
+                let host = unsafe { self.data.add(from - start) };
+                crate::host::copy_mapped(host, from as *const u8, to - from, false);
+            }
             return to - from;
         }
         #[cfg(feature = "diagnostics")]
@@ -1627,7 +1696,22 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         let moved = std::time::Instant::now();
-        let zeros = read_title(host, from, to - from);
+        let zeros = if wide && to - from >= WIDE_COPY_MIN {
+            let chunks = page_chunk_count(from, to);
+            let zeros = AtomicUsize::new(0);
+            let dst_base = self.data as usize;
+            crate::workers::each_wide(chunks, &|idx| {
+                let (lo, hi) = page_chunk_bounds(from, to, idx);
+                // SAFETY: disjoint `[lo - start, hi - start)` host copy writes.
+                let host = unsafe { (dst_base as *mut u8).add(lo - start) };
+                zeros.fetch_add(read_title(host, lo, hi - lo), Ordering::Relaxed);
+            });
+            zeros.into_inner()
+        } else {
+            // SAFETY: inside the mapping (`from` and `to` are within the buffer).
+            let host = unsafe { self.data.add(from - start) };
+            read_title(host, from, to - from)
+        };
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
@@ -1638,6 +1722,78 @@ impl Shadow {
         let _ = zeros;
         to - from
     }
+}
+
+/// Minimum range size (256 KiB) fanned out across worker threads for
+/// snapshots and title refreshes.
+const WIDE_COPY_MIN: usize = 256 << 10;
+/// Chunk size (512 KiB) per worker job for parallel snapshots and refreshes.
+const WIDE_COPY_CHUNK: usize = 512 << 10;
+const WIDE_CHUNK_PAGES: usize = WIDE_COPY_CHUNK / PAGE;
+
+fn page_chunk_count(from: usize, to: usize) -> usize {
+    let first_page = from / PAGE;
+    let last_page = (to - 1) / PAGE;
+    (last_page - first_page + 1).div_ceil(WIDE_CHUNK_PAGES)
+}
+
+fn page_chunk_bounds(from: usize, to: usize, idx: usize) -> (usize, usize) {
+    let first_page = from / PAGE;
+    let p0 = first_page + idx * WIDE_CHUNK_PAGES;
+    let p1 = p0 + WIDE_CHUNK_PAGES;
+    ((p0 * PAGE).max(from), (p1 * PAGE).min(to))
+}
+
+/// Copies stale pages in `[a, b)` (coalesced into contiguous runs) from `src_base`
+/// into `dst_base`.
+///
+/// # Safety
+/// `src_base` and `dst_base` must be valid for reads/writes across `[a, b)`, and
+/// no concurrent writer may touch `dst_base[a..b]`.
+unsafe fn snapshot_versioned_run(
+    start: usize,
+    src_base: *const u8,
+    dst_base: *mut u8,
+    shadow_versions: &[AtomicU64],
+    mirror_versions: &[u64],
+    a: usize,
+    b: usize,
+) -> usize {
+    let base_page = start / PAGE;
+    let mut at = a;
+    let mut bytes = 0;
+    while at < b {
+        let page = (start + at) / PAGE;
+        let next = b.min((page + 1) * PAGE - start);
+        let index = page - base_page;
+        if mirror_versions[index] != shadow_versions[index].load(Ordering::Acquire) {
+            let run_start = at;
+            let mut run_end = next;
+            while run_end < b {
+                let p = (start + run_end) / PAGE;
+                let p_next = b.min((p + 1) * PAGE - start);
+                let idx = p - base_page;
+                if mirror_versions[idx] == shadow_versions[idx].load(Ordering::Acquire) {
+                    break;
+                }
+                run_end = p_next;
+            }
+            let len = run_end - run_start;
+            // SAFETY: `[run_start, run_end)` is within `[a, b)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src_base.add(run_start),
+                    dst_base.add(run_start),
+                    len,
+                );
+            }
+            bytes += len;
+            at = run_end;
+        } else {
+            at = next;
+        }
+    }
+    bytes
 }
 
 /// The first offset from `at` where `a` and `b` differ (their length if
@@ -8843,5 +8999,81 @@ mod tests {
             shadow_wide.host_bytes(base_wide, total_len),
             shadow_seq.host_bytes(base_seq, total_len)
         );
+    }
+
+    #[test]
+    fn wide_refresh_copy_matches_sequential_across_large_unaligned_range() {
+        let test =
+            "shadow::tests::wide_refresh_copy_matches_sequential_across_large_unaligned_range";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = (1 << 20) + 17 * PAGE;
+        let buf_wide = crate::testgpu::TitleBuffer::new(total_len);
+        let buf_seq = crate::testgpu::TitleBuffer::new(total_len);
+        let pattern = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9) ^ 0x55aa_1234;
+        buf_wide.set_words(pattern);
+        buf_seq.set_words(pattern);
+        let shadow_wide = buf_wide.shadow();
+        let shadow_seq = buf_seq.shadow();
+        let base_wide = buf_wide.address() as usize;
+        let base_seq = buf_seq.address() as usize;
+
+        let from_off = 333usize;
+        let to_off = (1 << 20) + 9 * PAGE + 777;
+        let copied_wide = shadow_wide.copy_with(base_wide + from_off, base_wide + to_off, true);
+        let copied_seq = shadow_seq.copy_with(base_seq + from_off, base_seq + to_off, false);
+        assert_eq!(copied_wide, to_off - from_off);
+        assert_eq!(copied_wide, copied_seq);
+        assert_eq!(
+            shadow_wide.host_bytes(base_wide, total_len),
+            shadow_seq.host_bytes(base_seq, total_len)
+        );
+    }
+
+    #[test]
+    fn wide_snapshot_versioned_and_unversioned_match_sequential() {
+        let test = "shadow::tests::wide_snapshot_versioned_and_unversioned_match_sequential";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = (1 << 20) + 32 * PAGE;
+        let buf = crate::testgpu::TitleBuffer::new(total_len);
+        buf.set_words(|i| (i as u32).wrapping_mul(0x85eb_ca6b) ^ 0x0f0f_a5a5);
+        let shadow = buf.shadow();
+        let base = buf.address() as usize;
+        assert_eq!(shadow.update(base, total_len), total_len);
+
+        let a = 517usize;
+        let b = total_len - 123;
+        if shadow.versions.is_empty() {
+            let mut m_wide = Mirror::new(total_len);
+            let mut m_seq = Mirror::new(total_len);
+            let bytes_wide = shadow.snapshot_gap(&mut m_wide, a, b, true);
+            let bytes_seq = shadow.snapshot_gap(&mut m_seq, a, b, false);
+            assert_eq!(bytes_wide, b - a);
+            assert_eq!(bytes_wide, bytes_seq);
+            assert_eq!(m_wide.bytes[..], m_seq.bytes[..]);
+            return;
+        }
+
+        // With read-watch versions active, verify both coalesced runs and sparse dirty pages.
+        let mut m_wide = Mirror::new(total_len);
+        let mut m_seq = Mirror::new(total_len);
+        let page_count = shadow.versions.len();
+        m_wide.versions.resize(page_count, 0);
+        m_seq.versions.resize(page_count, 0);
+        // Mark dense chunk-crossing runs and sparse tail pages as stale.
+        for p in (2..135).chain([160, 200, page_count - 2]) {
+            if p < page_count {
+                shadow.versions[p].fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        // Force an empty unversioned copy comparison via identical version arrays except marked pages.
+        let bytes_wide = shadow.snapshot_gap(&mut m_wide, a, b, true);
+        let bytes_seq = shadow.snapshot_gap(&mut m_seq, a, b, false);
+        assert_eq!(bytes_wide, bytes_seq);
+        assert!(bytes_wide > 0);
+        assert_eq!(m_wide.bytes[..], m_seq.bytes[..]);
     }
 }
