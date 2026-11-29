@@ -134,6 +134,9 @@ struct Card {
     /// it goes up before the next submission's lists. Ranges refreshes
     /// copied, and the title's bytes a copy-back's merge kept.
     dirty: Mutex<Vec<(usize, usize)>>,
+    /// `CopyBufferRegion` uploads currently reading `staging` on the GPU, as
+    /// `(host_fence, from, to)` offsets in the copy.
+    uploading: Mutex<Vec<(u64, usize, usize)>>,
     /// The work of submissions not copied back yet on this copy.
     parts: Mutex<Vec<Part>>,
     /// The card side's bytes, held against [`card_limits`]' budget.
@@ -4110,17 +4113,17 @@ fn card_for(
     staging: &ID3D12Resource,
 ) -> Option<(ID3D12Resource, Card)> {
     let (least, most) = card_limits();
-    if !cards() || size < least || size >= 1 << 32 {
+    if !cards() || size < least || size > 0xFFFF_0000 {
         return None;
     }
     let work = work()?;
     // `size` bytes of the budget, if they fit.
     let reserve = || {
-        let fits = CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size <= most;
-        if !fits {
-            CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-        }
-        fits
+        CARD_BYTES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(size).filter(|&next| next <= most)
+            })
+            .is_ok()
     };
     let mut reserved = reserve();
     if !reserved {
@@ -4150,6 +4153,7 @@ fn card_for(
         // The card side's bytes are undefined until the CPU side's have
         // gone up: all of them first.
         dirty: Mutex::new(vec![(0, size as usize)]),
+        uploading: Mutex::default(),
         parts: Mutex::default(),
         bytes: size,
     };
@@ -4365,6 +4369,39 @@ impl Shadow {
         }
     }
 
+    /// The newest in-flight host fence whose `CopyBufferRegion` upload still
+    /// reads `Card::staging` over a dirty overlap with `[from, to)` (title
+    /// addresses), so a refresh does not overwrite staging bytes on the CPU
+    /// while the GPU copies them to the card.
+    pub(crate) fn card_upload_conflict(
+        &self,
+        from: usize,
+        to: usize,
+        completed: u64,
+        stale: impl Fn(usize, usize) -> bool,
+    ) -> Option<u64> {
+        let card = self.card.as_ref()?;
+        let (rel_from, rel_to) = self.inside(from, to.saturating_sub(from));
+        if rel_from >= rel_to {
+            return None;
+        }
+        let start = self.start as usize;
+        let mut matches: Vec<(u64, usize, usize)> = {
+            let mut uploading = lock(&card.uploading);
+            uploading.retain(|&(fence, ..)| fence > completed);
+            uploading
+                .iter()
+                .filter(|&&(_, a, b)| a < rel_to && b > rel_from)
+                .map(|&(fence, a, b)| (fence, start + a.max(rel_from), start + b.min(rel_to)))
+                .collect()
+        };
+        matches.sort_unstable_by_key(|m| std::cmp::Reverse(m.0));
+        matches
+            .into_iter()
+            .find(|&(_, a, b)| stale(a, b))
+            .map(|(fence, ..)| fence)
+    }
+
     /// `ranges` (offsets, sorted, apart) cut at the pages of title memory:
     /// the copy-back's pieces.
     fn pieces(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
@@ -4381,8 +4418,9 @@ impl Shadow {
     }
 }
 
-/// `ranges` sorted, those that overlap or touch merged.
+/// `ranges` sorted, empty ones dropped, those that overlap or touch merged.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|&(a, b)| a < b);
     ranges.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (a, b) in ranges {
@@ -4392,6 +4430,16 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// Command lists recorded for a submission's card-backed copies, together with
+/// the [`CardWork`] slot whose lifetime stays pinned until the submission's
+/// host fence completes.
+#[derive(Default)]
+pub(crate) struct CardLists {
+    pub(crate) first: Option<ID3D12CommandList>,
+    pub(crate) last: Option<ID3D12CommandList>,
+    pub(crate) slot: Option<usize>,
 }
 
 /// One copy's work in a submission's plan ([`cards_around`]).
@@ -4411,9 +4459,9 @@ struct Job {
     pair_count: u32,
 }
 
-/// For a submission about to run, the lists of ours that go first and last
-/// in its `ExecuteCommandLists` (`Host::run_as`), for the copies in the
-/// card's memory ([`cards`]); `(None, None)` when there is nothing to do.
+/// For a submission about to run, the lists of ours that go before and after
+/// its title lists (`Host::run_part`), for the copies in the card's memory
+/// ([`cards`]); empty when there is nothing to do.
 ///
 /// - First: what their CPU side took since the last submission goes up to
 ///   their card side, then each piece of the ranges its shaders may write
@@ -4424,18 +4472,14 @@ struct Job {
 ///
 /// Its copy-back then has what shaders changed, and only that, when the
 /// submission's fence is reached ([`Shadow::card_back`]): no snapshot, no
-/// compare on the CPU, no wait for the card. In one `ExecuteCommandLists`,
-/// lists run one after the other with nothing between them, so the hashes
-/// tell the card's bytes at the start and at the end of the submission's
-/// lists. Hashing each submission's pieces both times, rather than keeping
-/// a hash per piece across submissions, leaves each submission's result to
-/// its own bytes: a later submission may write other bytes of a piece
-/// before this one is copied back.
-pub(crate) fn cards_around(
-    submission: u64,
-) -> (Option<ID3D12CommandList>, Option<ID3D12CommandList>) {
+/// compare on the CPU, no wait for the card. Lists run in queue order, so the
+/// hashes tell the card's bytes at the start and at the end of the
+/// submission's lists. Hashing each submission's pieces both times, rather than
+/// keeping a hash per piece across submissions, leaves each submission's
+/// result to its own bytes.
+pub(crate) fn cards_around(submission: u64) -> CardLists {
     if !cards() {
-        return (None, None);
+        return CardLists::default();
     }
     let shadows: Vec<Arc<Shadow>> = {
         let mut all = lock(&CARDED);
@@ -4473,13 +4517,21 @@ pub(crate) fn cards_around(
         });
     }
     if jobs.is_empty() {
-        return (None, None);
+        return CardLists::default();
     }
     // Copies are in the card's memory only once the passes are made.
     let Some(work) = work() else {
-        return (None, None);
+        return CardLists::default();
     };
-    lock(work).plan(submission, jobs)
+    lock(work).plan_with(submission, jobs, true)
+}
+
+/// Associates `slot`'s recorded card work with the host queue `fence` signaled
+/// after its submission so the slot stays pinned until the GPU reaches `fence`.
+pub(crate) fn cards_submitted(slot: usize, fence: u64) {
+    if let Some(work) = work() {
+        lock(work).submitted(slot, fence);
+    }
 }
 
 /// The record of a piece the card's passes take, in a slot's memory: its
@@ -4693,6 +4745,20 @@ struct CardWork {
     ticket: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotFence {
+    /// Recorded for a host submission whose queue fence has not yet been signaled.
+    Pending,
+    /// Signaled on the host queue at this fence value.
+    Submitted(u64),
+    /// Direct `CardWork::plan` call in unit tests without a host queue fence.
+    Unfenced,
+}
+
+/// Pending `CopyBufferRegion` upload ranges `(from, to)` for one carded
+/// `Shadow` awaiting `cards_submitted` to attach its host fence.
+type SlotUpload = (Arc<Shadow>, Vec<(usize, usize)>);
+
 /// The lists and records of one plan at a time.
 struct Slot {
     /// The first list and the last (with their allocators).
@@ -4706,6 +4772,11 @@ struct Slot {
     ran: [bool; 2],
     /// Copies whose part of the last plan is not done with yet.
     parts: usize,
+    /// Host queue fence state for the plan last recorded into this slot.
+    fence: SlotFence,
+    /// `CopyBufferRegion` upload ranges awaiting `cards_submitted` so
+    /// `Card::uploading` can record the submission's fence.
+    uploads: Vec<SlotUpload>,
     /// The copies its last plan's lists name, kept until they have run.
     keep: Vec<Arc<Shadow>>,
 }
@@ -4776,13 +4847,42 @@ impl CardWork {
         }
     }
 
-    /// Whether slot `i` is free: the card has ended its last plan's lists,
-    /// and that plan's parts are done with.
+    /// Whether slot `i` is free: the submission's host fence (or card mark in
+    /// unfenced unit tests) has completed and that plan's parts are done with.
     fn free(&self, i: usize) -> bool {
         let s = &self.slots[i];
-        // SAFETY: words inside the marks' mapping, which the card writes.
-        let mark = |word: usize| unsafe { self.marks.1.add(word).read_volatile() };
-        s.parts == 0 && (0..2).all(|l| !s.ran[l] || mark(2 * i + l) == s.ticket)
+        if s.parts != 0 {
+            return false;
+        }
+        match s.fence {
+            // Never reuse or drop resources between recording and `Signal`.
+            SlotFence::Pending => false,
+            // Wait for the queue fence, not just an early shader mark write:
+            // upload-only plans have `parts == 0`, and `cards_first` writes its
+            // mark before its allocator retires and before title lists finish.
+            SlotFence::Submitted(fence) => host().is_some_and(|h| h.completed() >= fence),
+            SlotFence::Unfenced => {
+                // SAFETY: words inside the marks' mapping, which the card writes.
+                let mark = |word: usize| unsafe { self.marks.1.add(word).read_volatile() };
+                (0..2).all(|l| !s.ran[l] || mark(2 * i + l) == s.ticket)
+            }
+        }
+    }
+
+    /// Associates slot `slot` with `fence` right after `queue.Signal`.
+    fn submitted(&mut self, slot: usize, fence: u64) {
+        let Some(s) = self.slots.get_mut(slot) else {
+            return;
+        };
+        s.fence = SlotFence::Submitted(fence);
+        let completed = host().map_or(0, crate::host::Host::completed);
+        for (shadow, ranges) in s.uploads.drain(..) {
+            if let Some(card) = &shadow.card {
+                let mut uploading = lock(&card.uploading);
+                uploading.retain(|&(f, ..)| f > completed);
+                uploading.extend(ranges.into_iter().map(|(a, b)| (fence, a, b)));
+            }
+        }
     }
 
     /// Lets go of the copies that free slots still hold.
@@ -4797,14 +4897,15 @@ impl CardWork {
     /// The lists of `submission`'s plan, `jobs` ([`cards_around`]). A
     /// failure to record them ends the run: the copies' card sides would
     /// hold what the GPU did not write, or miss what the title did.
-    fn plan(
-        &mut self,
-        submission: u64,
-        jobs: Vec<Job>,
-    ) -> (Option<ID3D12CommandList>, Option<ID3D12CommandList>) {
+    #[cfg(test)]
+    fn plan(&mut self, submission: u64, jobs: Vec<Job>) -> CardLists {
+        self.plan_with(submission, jobs, false)
+    }
+
+    fn plan_with(&mut self, submission: u64, jobs: Vec<Job>, pending_fence: bool) -> CardLists {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        let planned = self.record(submission, jobs);
+        let planned = self.record(submission, jobs, pending_fence);
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
@@ -4822,7 +4923,8 @@ impl CardWork {
         &mut self,
         submission: u64,
         mut jobs: Vec<Job>,
-    ) -> windows::core::Result<(Option<ID3D12CommandList>, Option<ID3D12CommandList>)> {
+        pending_fence: bool,
+    ) -> windows::core::Result<CardLists> {
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
@@ -4916,6 +5018,9 @@ impl CardWork {
         let last = jobs
             .iter()
             .any(|j| !j.spans.is_empty() || !j.fetches.is_empty());
+        if !first && !last {
+            return Ok(CardLists::default());
+        }
         let slot = &self.slots[i];
         let mut up = None;
         let mut back = None;
@@ -4938,7 +5043,11 @@ impl CardWork {
             }
         }
         let mut parts = 0;
+        let mut uploads = Vec::new();
         for job in &jobs {
+            if pending_fence && !job.uploads.is_empty() {
+                uploads.push((job.shadow.clone(), job.uploads.clone()));
+            }
             let Some(card) = &job.shadow.card else {
                 continue;
             };
@@ -4963,11 +5072,18 @@ impl CardWork {
         slot.ticket = ticket;
         slot.ran = [up.is_some(), back.is_some()];
         slot.parts = parts;
+        slot.fence = if pending_fence {
+            SlotFence::Pending
+        } else {
+            SlotFence::Unfenced
+        };
+        slot.uploads = uploads;
         slot.keep = jobs.into_iter().map(|j| j.shadow).collect();
-        Ok((
-            up.and_then(|l| l.cast().ok()),
-            back.and_then(|l| l.cast().ok()),
-        ))
+        Ok(CardLists {
+            first: up.and_then(|l| l.cast().ok()),
+            last: back.and_then(|l| l.cast().ok()),
+            slot: Some(i),
+        })
     }
 
     /// A free slot for a plan of `records` records and `pairs` scatter pairs:
@@ -4988,6 +5104,8 @@ impl CardWork {
                     ticket: 0,
                     ran: [false; 2],
                     parts: 0,
+                    fence: SlotFence::Unfenced,
+                    uploads: Vec::new(),
                     keep: Vec::new(),
                 });
                 self.slots.len() - 1
@@ -4996,6 +5114,7 @@ impl CardWork {
         let slot = &mut self.slots[i];
         // Its lists have run: what they named may go.
         slot.keep.clear();
+        slot.uploads.clear();
         if slot.records.as_ref().is_none_or(|r| r.2 < records) {
             let n = records.max(2048).next_power_of_two();
             let (buffer, data) = host()
@@ -6298,7 +6417,7 @@ mod tests {
             "taken: nothing missed now"
         );
         assert!(
-            lists.0.is_none() && lists.1.is_none(),
+            lists.first.is_none() && lists.last.is_none(),
             "no copy on the card"
         );
         let all =
@@ -6523,6 +6642,7 @@ mod tests {
             after,
             after_data,
             dirty: Mutex::default(),
+            uploading: Mutex::default(),
             parts: Mutex::default(),
             bytes: SIZE,
         };
@@ -6554,8 +6674,8 @@ mod tests {
             first_pair: 0,
             pair_count: 0,
         };
-        let (up, back) = work.plan(1, vec![job]);
-        let lists = [up, back];
+        let planned = work.plan(1, vec![job]);
+        let lists = [planned.first, planned.last];
         // SAFETY: both lists are closed and keep their resources alive via `slot.keep`.
         unsafe { host.queue().ExecuteCommandLists(&lists) };
         host.submit(&[]);
@@ -6568,6 +6688,313 @@ mod tests {
         let parts = lock(&card.parts);
         assert_eq!(parts.len(), 1);
         assert!(parts[0].spans.iter().all(|&(_, _, i)| !parts[0].changed(i)));
+    }
+
+    /// An upload-only card plan (`parts == 0`) must stay pinned until the host
+    /// submission fence completes, even if `cards_first` already wrote its
+    /// shader mark and another thread hits the card budget and calls `let_go()`.
+    #[test]
+    fn card_upload_only_slot_stays_pinned_until_host_fence_completes() {
+        let test = "shadow::tests::card_upload_only_slot_stays_pinned_until_host_fence_completes";
+        alone_with(
+            test,
+            &[
+                ("XTP_CARD_BUFFERS", "1"),
+                ("XTP_CARD_BUFFERS_MIN_KB", "64"),
+                ("XTP_CARD_BUFFERS_MB", "1"),
+                ("XTP_FRAMES_IN_FLIGHT", "1"),
+            ],
+            || {
+                let _serial = crate::host::submissions::serial();
+                let Some(gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                let host = gpu.host();
+                let a = crate::testgpu::TitleBuffer::new(512 << 10);
+                let b = crate::testgpu::TitleBuffer::new(512 << 10);
+                assert!(a.shadow().carded() && b.shadow().carded());
+                // Upload initial card state before opening the in-flight window so
+                // `list1` only touches `a` and `list2` only touches `b`.
+                let init = host.new_list().unwrap();
+                a.shadow().refresh(&init, a.address(), 1024);
+                b.shadow().refresh(&init, b.address(), 1024);
+                init.close();
+                host.execute(&[&init]);
+                host.drain();
+
+                a.set_words(|i| 0x4400_0000 + i as u32);
+                let list1 = host.new_list().unwrap();
+                a.shadow().refresh(&list1, a.address(), 1024);
+                list1.close();
+
+                let mut gate = crate::host::submissions::Gate::close(host);
+                host.execute(&[&list1]);
+
+                // Simulate `cards_first`'s MARK dispatch finishing before the
+                // submission's host fence completes (`parts == 0`).
+                let slot0_ticket = {
+                    let mut w = lock(work().expect("card work"));
+                    assert!(!w.slots.is_empty());
+                    let s = &w.slots[0];
+                    assert_eq!(s.parts, 0);
+                    assert!(matches!(s.fence, SlotFence::Submitted(_)));
+                    let ticket = s.ticket;
+                    // SAFETY: slot 0's first mark word is inside `marks`.
+                    unsafe { w.marks.1.write_volatile(ticket) };
+                    assert!(!w.free(0), "slot must stay pinned while fence is in flight");
+                    w.let_go();
+                    assert!(
+                        !w.slots[0].keep.is_empty(),
+                        "let_go must not drop in-flight shadow resources"
+                    );
+                    ticket
+                };
+                let _ = slot0_ticket;
+
+                // Exceeding the 1 MiB budget invokes `let_go()` on another path
+                // while submission 1 is still running; `a` stays alive and `c`
+                // falls back to system memory.
+                let c = crate::testgpu::TitleBuffer::new(512 << 10);
+                assert!(!c.shadow().carded());
+
+                // A second upload-only submission in flight must take a new slot
+                // rather than resetting slot 0's command allocator in flight.
+                b.set_words(|i| 0x5500_0000 + i as u32);
+                let list2 = host.new_list().unwrap();
+                b.shadow().refresh(&list2, b.address(), 1024);
+                list2.close();
+                host.execute(&[&list2]);
+                assert!(
+                    lock(work().expect("card work")).slots.len() >= 2,
+                    "second in-flight upload must not reuse slot 0"
+                );
+
+                gate.open();
+                host.drain();
+
+                let mut w = lock(work().expect("card work"));
+                assert!(w.free(0) && w.free(1));
+                w.let_go();
+                assert!(w.slots[0].keep.is_empty() && w.slots[1].keep.is_empty());
+            },
+        );
+    }
+
+    /// Overlapping `XTP_FRAMES_IN_FLIGHT=1` submissions must not race on a
+    /// carded buffer's shared `Card::after` piece or `Card::staging` upload.
+    #[test]
+    fn card_in_flight_disjoint_writes_in_same_piece_and_staging_uploads_do_not_race() {
+        use crate::testgpu::{Kernel, Pass, TitleBuffer, pattern};
+        let test = "shadow::tests::card_in_flight_disjoint_writes_in_same_piece_and_staging_uploads_do_not_race";
+        alone_with(
+            test,
+            &[
+                ("XTP_CARD_BUFFERS", "1"),
+                ("XTP_CARD_BUFFERS_MIN_KB", "64"),
+                ("XTP_CARD_BUFFERS_MB", "4"),
+                ("XTP_FRAMES_IN_FLIGHT", "1"),
+            ],
+            || {
+                let _serial = crate::host::submissions::serial();
+                let Some(gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                let host = gpu.host();
+                let kernel = Kernel::new(host);
+                let buf = TitleBuffer::new(256 << 10);
+                let shadow = buf.shadow();
+                assert!(shadow.carded());
+                let at = buf.address();
+
+                // 1) Disjoint shader writes in the same 64 KiB piece (`at + 0x1_0000`):
+                // sub 2 shares `Card::after` for that piece and must wait for sub 1.
+                let (s1, s2) = (host.new_list().unwrap(), host.new_list().unwrap());
+                kernel.dispatch(&s1, Pass::Fill, at, at + (1 << 16));
+                s1.close();
+                kernel.dispatch(&s2, Pass::Fill, at, at + (1 << 16) + 512);
+                s2.close();
+
+                struct SendList(HostList);
+                // SAFETY: D3D12 command lists are free-threaded; test submits one at a time.
+                unsafe impl Send for SendList {}
+
+                let mut gate = crate::host::submissions::Gate::close(host);
+                host.execute(&[&s1]);
+                let (done, rx) = std::sync::mpsc::channel();
+                let s2 = SendList(s2);
+                std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        let s2 = s2;
+                        host.execute(&[&s2.0]);
+                        let _ = done.send(());
+                    });
+                    assert!(
+                        rx.recv_timeout(std::time::Duration::from_millis(200))
+                            .is_err(),
+                        "disjoint write in the same 64 KiB card piece must wait for sub 1"
+                    );
+                    gate.open();
+                    rx.recv().unwrap();
+                });
+                host.drain();
+                let want: Vec<u32> = (0..64).map(pattern).collect();
+                let words = buf.words();
+                assert_eq!(&words[(1 << 14)..][..64], &want[..]);
+                assert_eq!(&words[(1 << 14) + 128..][..64], &want[..]);
+
+                // 2) `CopyBufferRegion` upload from `Card::staging` (> 256 bytes) in
+                // flight while the next submission refreshes dirty title bytes in the
+                // same staging range: sub 2 must settle sub 1 before overwriting staging.
+                buf.set_words(|i| if i < 1024 { 0x1111_0000 + i as u32 } else { 0 });
+                let (u1, u2) = (host.new_list().unwrap(), host.new_list().unwrap());
+                shadow.refresh(&u1, at, 4096);
+                kernel.dispatch(&u1, Pass::Copy, at, at + (2 << 16));
+                u1.close();
+                shadow.refresh(&u2, at, 4096);
+                kernel.dispatch(&u2, Pass::Copy, at, at + (3 << 16));
+                u2.close();
+
+                let mut gate = crate::host::submissions::Gate::close(host);
+                host.execute(&[&u1]);
+                buf.set_words(|i| if i < 1024 { 0x2222_0000 + i as u32 } else { 0 });
+                let (done, rx) = std::sync::mpsc::channel();
+                let u2 = SendList(u2);
+                std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        let u2 = u2;
+                        host.execute(&[&u2.0]);
+                        let _ = done.send(());
+                    });
+                    assert!(
+                        rx.recv_timeout(std::time::Duration::from_millis(200))
+                            .is_err(),
+                        "dirty staging refresh must wait for in-flight CopyBufferRegion"
+                    );
+                    gate.open();
+                    rx.recv().unwrap();
+                });
+                host.drain();
+                let words = buf.words();
+                let expected1: Vec<u32> = (0..64).map(|i| 0x1111_0000 + i).collect();
+                let expected2: Vec<u32> = (0..64).map(|i| 0x2222_0000 + i).collect();
+                assert_eq!(&words[(2 << 14)..][..64], &expected1[..]);
+                assert_eq!(&words[(3 << 14)..][..64], &expected2[..]);
+            },
+        );
+    }
+
+    /// A title list that promotes a carded `Shadow::buffer` to a read-only
+    /// state (such as `VERTEX_AND_CONSTANT_BUFFER`) while also declaring shader
+    /// writes must decay back to `COMMON` before `cards_last` binds it as UAV.
+    #[test]
+    fn card_last_survives_title_list_promoting_shadow_to_read_state() {
+        let test = "shadow::tests::card_last_survives_title_list_promoting_shadow_to_read_state";
+        alone_with(
+            test,
+            &[
+                ("XTP_CARD_BUFFERS", "1"),
+                ("XTP_CARD_BUFFERS_MIN_KB", "64"),
+                ("XTP_CARD_BUFFERS_MB", "4"),
+                ("XTP_FRAMES_IN_FLIGHT", "1"),
+            ],
+            || {
+                let Some(gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                let host = gpu.host();
+                let buf = crate::testgpu::TitleBuffer::new(128 << 10);
+                let shadow = buf.shadow();
+                assert!(shadow.carded());
+                let list = host.new_list().unwrap();
+                shadow.refresh(&list, buf.address(), 4096);
+                shadow.gpu_writes(&list, buf.address() + (1 << 16), 256);
+                let vb = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(buf.address()),
+                    SizeInBytes: 256,
+                    StrideInBytes: 16,
+                };
+                // SAFETY: `list` is open and `shadow.buffer` is live for the submission.
+                unsafe { list.list.IASetVertexBuffers(0, Some(&[vb])) };
+                list.close();
+                host.execute(&[&list]);
+                host.drain();
+            },
+        );
+    }
+
+    /// Mixing carded buffers at the `XTP_CARD_BUFFERS_MB` cap with fallback
+    /// system-memory buffers, unregistering a carded buffer while in flight,
+    /// and copying between them under `XTP_FRAMES_IN_FLIGHT=1` succeeds cleanly.
+    #[test]
+    fn card_budget_pressure_with_mixed_carded_and_system_shadows_in_flight() {
+        use crate::testgpu::{Kernel, Pass, TitleBuffer, pattern};
+        let test =
+            "shadow::tests::card_budget_pressure_with_mixed_carded_and_system_shadows_in_flight";
+        alone_with(
+            test,
+            &[
+                ("XTP_CARD_BUFFERS", "1"),
+                ("XTP_CARD_BUFFERS_MIN_KB", "64"),
+                ("XTP_CARD_BUFFERS_MB", "1"),
+                ("XTP_FRAMES_IN_FLIGHT", "1"),
+            ],
+            || {
+                let _serial = crate::host::submissions::serial();
+                let Some(gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                let host = gpu.host();
+                let kernel = Kernel::new(host);
+
+                let c1 = TitleBuffer::new(512 << 10);
+                let c2 = TitleBuffer::new(512 << 10);
+                assert!(c1.shadow().carded() && c2.shadow().carded());
+                // Upload both buffers' initial card images before overlapping `l1` and `l2`.
+                let init = host.new_list().unwrap();
+                c1.shadow().refresh(&init, c1.address(), 4096);
+                c2.shadow().refresh(&init, c2.address(), 4096);
+                init.close();
+                host.execute(&[&init]);
+                host.drain();
+                // Past the 1 MiB card budget: falls back to system memory.
+                let sys = TitleBuffer::new(512 << 10);
+                assert!(!sys.shadow().carded());
+
+                let l1 = host.new_list().unwrap();
+                kernel.dispatch(&l1, Pass::Fill, c1.address(), c1.address() + (1 << 16));
+                assert!(copy(
+                    &l1,
+                    sys.address() + (1 << 16),
+                    c1.address() + (1 << 16),
+                    256
+                ));
+                l1.close();
+
+                let l2 = host.new_list().unwrap();
+                kernel.dispatch(&l2, Pass::Fill, c2.address(), c2.address() + (1 << 16));
+                l2.close();
+
+                let mut gate = crate::host::submissions::Gate::close(host);
+                host.execute(&[&l1]);
+                host.execute(&[&l2]);
+                // Unregister and drop `c2` while its submission is still in flight;
+                // budget check (`let_go()`) must keep `c2`'s card resources alive until drain.
+                drop(c2);
+                let sys2 = TitleBuffer::new(512 << 10);
+                assert!(!sys2.shadow().carded());
+
+                gate.open();
+                host.drain();
+
+                let want: Vec<u32> = (0..64).map(pattern).collect();
+                assert_eq!(&c1.words()[(1 << 14)..][..64], &want[..]);
+                assert_eq!(&sys.words()[(1 << 14)..][..64], &want[..]);
+                drop((c1, sys, sys2, init, l1, l2));
+                // Once all carded shadows and in-flight slots release them, budget is free again.
+                let c3 = TitleBuffer::new(512 << 10);
+                assert!(c3.shadow().carded());
+            },
+        );
     }
 
     /// The ranges a plan of the card's passes takes are each byte once:

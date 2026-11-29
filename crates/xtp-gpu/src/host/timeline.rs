@@ -229,6 +229,25 @@ impl<W> Timeline<W> {
             .map(|e| e.value)
     }
 
+    /// The newest submission not finished yet whose shaders or GPU copies
+    /// write `[from, to)` through the host copy `copy`: card-backed copies
+    /// share `Card::after` across submissions at 64 KiB piece granularity.
+    pub(crate) fn copy_piece_conflict(&self, copy: usize, from: usize, to: usize) -> Option<u64> {
+        if from >= to {
+            return None;
+        }
+        self.entries()
+            .iter()
+            .rev()
+            .find(|e| {
+                e.shaders
+                    .iter()
+                    .chain(&e.copies)
+                    .any(|&(c, a, b)| c == copy && a < to && b > from)
+            })
+            .map(|e| e.value)
+    }
+
     /// The newest submission not finished yet whose GPU copies read the
     /// texture staging buffer `staging` (by address).
     pub(crate) fn staging_conflict(&self, staging: usize) -> Option<u64> {

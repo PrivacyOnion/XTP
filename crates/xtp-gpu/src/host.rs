@@ -2215,16 +2215,13 @@ impl Host {
         // Copies of big title buffers in the card's memory
         // (`shadow::cards_around`): what their CPU side took goes up first,
         // and what the shaders wrote is found on the card after the lists,
-        // in the same submission.
-        let (cards_first, cards_last) = {
+        // in the same submission. Submitted in separate `ExecuteCommandLists`
+        // batches so buffers implicitly promoted by title lists decay back to
+        // `COMMON` before `cards.last` binds them as root UAVs.
+        let mut cards = {
             let _copy = crate::shadow::cards().then(|| Phase::Copies.enter());
             crate::shadow::cards_around(batch.submission)
         };
-        if let Some(first) = cards_first {
-            lists.insert(0, Some(first));
-            firsts.iter_mut().skip(1).for_each(|at| *at += 1);
-        }
-        lists.extend(cards_last.map(Some));
         let (mut pending, touches) = Pending::of(runs, batch.submission);
         // Wait for the background descriptor heap sync before sending the
         // command lists to the GPU (counted in preparing if it was not
@@ -2244,7 +2241,7 @@ impl Host {
         // Diagnostics: each list on its own, timed and waited for
         // (`XTP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() && !firsts.is_empty() {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -2255,14 +2252,24 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
+        if let Some(first) = cards.first.take() {
+            // SAFETY: closed list, not running; queued before the submission's lists.
+            unsafe { self.queue.ExecuteCommandLists(&[Some(first)]) };
+        }
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             // Before the GPU may start on it (`Host::executing`).
             self.executing.store(*submitted, Ordering::SeqCst);
             let started = std::time::Instant::now();
+            let last_group = i + 1 == groups.len();
             // SAFETY: closed lists, not running (waited for above); our fence.
             let signalled = unsafe {
-                self.queue.ExecuteCommandLists(group);
+                if !group.is_empty() {
+                    self.queue.ExecuteCommandLists(group);
+                }
+                if last_group && let Some(last) = cards.last.take() {
+                    self.queue.ExecuteCommandLists(&[Some(last)]);
+                }
                 self.queue.Signal(&self.fence, *submitted)
             };
             if let Some(awake) = &self.awake {
@@ -2301,6 +2308,9 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        if let Some(slot) = cards.slot {
+            crate::shadow::cards_submitted(slot, *submitted);
+        }
         for list in runs {
             list.last.store(*submitted, Ordering::Release);
             list.ours.store(!is_title, Ordering::Release);
@@ -3931,6 +3941,7 @@ impl HostList {
                     // an earlier submission's GPU work may still be writing;
                     // the shaders start from the title's data.
                     batch.settle(*address, *len, false);
+                    batch.settle_card_piece(shadow, *address, *len);
                     batch.flush_before_copy(shadow, *address, *len);
                     let _snapshot = (!shadow.carded()).then(|| Phase::Snapshots.enter());
                     shadow.writing_by(batch.submission, *address, *len, *writer);
@@ -3946,6 +3957,7 @@ impl HostList {
                     } else {
                         batch.settle_shaders(shadow, *address, *len);
                     }
+                    batch.settle_card_piece(shadow, *address, *len);
                     // Le bridage ou le titre peut avoir lu la destination avant la
                     // copie. Installer ses données initiales avant de la marquer occupée.
                     batch.flush_before_copy(shadow, *address, *len);
@@ -4003,8 +4015,10 @@ impl HostList {
                         batch.add(shadow, address, len);
                     }
                     if !writes.is_empty() {
-                        for (_, from, to) in &writes {
-                            batch.settle(*from as usize, (to - from) as usize, false);
+                        for (shadow, from, to) in &writes {
+                            let (address, len) = (*from as usize, (to - from) as usize);
+                            batch.settle(address, len, false);
+                            batch.settle_card_piece(shadow, address, len);
                         }
                         batch.flush_before_writes(&writes);
                         for (shadow, from, to) in &writes {
@@ -4063,6 +4077,32 @@ impl Batch<'_> {
     fn settle(&self, address: usize, len: usize, writing: bool) {
         if let Some(host) = self.host {
             host.settle_range(address, len, writing);
+        }
+    }
+
+    /// Before a GPU write or copy to `[address, address + len)` of a carded
+    /// `shadow`: `cards_around` compares and fetches whole 64 KiB pieces into a
+    /// single `Card::after` buffer, so any in-flight submission writing to the
+    /// same piece of `shadow` must finish first.
+    #[track_caller]
+    fn settle_card_piece(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        let Some(host) = self.host else { return };
+        if !shadow.carded() || len == 0 {
+            return;
+        }
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let from = address & !(crate::watch::PAGE - 1);
+        let to = address
+            .saturating_add(len)
+            .saturating_add(crate::watch::PAGE - 1)
+            & !(crate::watch::PAGE - 1);
+        if let Some(value) = host.timeline.copy_piece_conflict(copy, from, to) {
+            host.settle(value);
         }
     }
 
@@ -4328,17 +4368,22 @@ impl Batch<'_> {
         };
         let (mut polled_now, mut unwatched) = poll_ranges(ranges);
         if let Some(host) = self.host {
+            let completed = host.completed();
             let mut max_settle: Option<u64> = None;
             for (shadow, from, to) in ranges {
                 let copy = std::sync::Arc::as_ptr(shadow) as usize;
                 let can_stale_polled = is_polled(shadow, *from, *to, polled_now, &unwatched);
-                if let Some(value) = host.timeline.refresh_conflict(copy, *from, *to, |a, b| {
+                let is_stale = |a, b| {
                     if can_stale_polled {
                         shadow.stale_polled(a, b)
                     } else {
                         shadow.stale(a, b)
                     }
-                }) {
+                };
+                if let Some(value) = host.timeline.refresh_conflict(copy, *from, *to, is_stale) {
+                    max_settle = Some(max_settle.map_or(value, |cur| cur.max(value)));
+                }
+                if let Some(value) = shadow.card_upload_conflict(*from, *to, completed, is_stale) {
                     max_settle = Some(max_settle.map_or(value, |cur| cur.max(value)));
                 }
             }
