@@ -19,8 +19,8 @@
 //! after the first are blended as premultiplied alpha (#211's choice); their
 //! source and destination rectangles, colour space and flags are not read.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -106,12 +106,13 @@ fn raw(planes: *const u8, i: usize) -> Vec<u64> {
     words.iter().map(|&w| u64::from_le_bytes(w)).collect()
 }
 
-/// Shows a present of several planes as one image, frame `frame`: its
-/// first plane's resource and, in diagnostics builds, whether it was black.
-/// `None` if there are fewer than two planes of ours, or they cannot be
-/// composed (the caller shows plane 0 as before).
+/// Shows a present of several planes as one image, frame `frame` (or a single
+/// scene plane when [`shadow_lift`] is enabled): its first plane's resource
+/// and, in diagnostics builds, whether it was black. `None` when composition
+/// is unneeded or cannot run (the caller shows plane 0 as before).
 pub(crate) fn present(count: u32, planes: *const u8, frame: u64) -> Option<(This, Option<bool>)> {
-    if count < 2 || planes.is_null() {
+    let lift = shadow_lift();
+    if (count < 2 && lift <= 0.0) || planes.is_null() {
         if count == 1 && !planes.is_null() && LAST.load(Ordering::Relaxed) != 1 {
             // Logs the planes when they become one.
             resources(count, planes);
@@ -125,7 +126,7 @@ pub(crate) fn present(count: u32, planes: *const u8, frame: u64) -> Option<(This
         .copied()
         .filter(|&r| crate::resource::host_resource(r).is_some())
         .collect();
-    if sources.len() < 2 {
+    if sources.is_empty() || (sources.len() < 2 && lift <= 0.0) {
         return None;
     }
     let mut compositor = COMPOSITOR.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,9 +139,14 @@ pub(crate) fn present(count: u32, planes: *const u8, frame: u64) -> Option<(This
             }
         }
     }
-    let image = compositor.as_mut()?.compose(host, &sources)?;
+    let image = compositor
+        .as_mut()?
+        .compose_with_lift(host, &sources, lift)?;
     const RENDER_TARGET: u32 = 0x4;
-    let overlay = crate::resource::host_copy(sources[1])
+    let overlay = sources
+        .get(1)
+        .copied()
+        .and_then(crate::resource::host_copy)
         .map(|copy| (copy.texture.clone(), copy.state.load(Ordering::Relaxed)));
     let shown = host.present_with_planes(
         &image,
@@ -176,10 +182,37 @@ pub(crate) fn plain(format: u32) -> Option<DXGI_FORMAT> {
 
 static COMPOSITOR: Mutex<Option<Compositor>> = Mutex::new(None);
 
+/// Parses `XTP_SHADOW_LIFT` (`0.0..=6.0`, off when unset or non-positive).
+fn parse_shadow_lift(val: &str) -> f32 {
+    val.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 6.0))
+}
+
+/// Optional post-tonemap shadow lift for plane 0 (`XTP_SHADOW_LIFT`, read
+/// once). Leaves scene auto-exposure and UI overlay planes untouched.
+fn shadow_lift() -> f32 {
+    static LIFT: OnceLock<f32> = OnceLock::new();
+    *LIFT.get_or_init(|| {
+        let lift = parse_shadow_lift(&std::env::var("XTP_SHADOW_LIFT").unwrap_or_default());
+        if lift > 0.0 {
+            tracing::warn!(
+                lift,
+                "scene shadow lift active in display composer (XTP_SHADOW_LIFT)"
+            );
+        }
+        lift
+    })
+}
+
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL), " \
+#define RS "RootConstants(num32BitConstants=1, b0, visibility = SHADER_VISIBILITY_PIXEL), " \
+    "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL), " \
     "StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR, addressU = TEXTURE_ADDRESS_CLAMP, " \
     "addressV = TEXTURE_ADDRESS_CLAMP, visibility = SHADER_VISIBILITY_PIXEL)"
+cbuffer Tone : register(b0) { float shadow_lift; };
 Texture2D plane : register(t0);
 SamplerState linear_clamp : register(s0);
 [RootSignature(RS)]
@@ -189,7 +222,13 @@ void vs(uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv 
 }
 [RootSignature(RS)]
 float4 ps(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    return plane.Sample(linear_clamp, uv);
+    float4 c = plane.Sample(linear_clamp, uv);
+    if (shadow_lift > 0.0) {
+        float l = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
+        float boost = 1.0 + shadow_lift * pow(1.0 - saturate(l), 3.0);
+        c.rgb = saturate(c.rgb * boost);
+    }
+    return c;
 }
 "#;
 
@@ -413,7 +452,17 @@ impl Compositor {
 
     /// Draws `planes` (title resources with host copies, plane 0 first)
     /// into the image and runs it; the image, in the render target state.
+    #[cfg(test)]
     fn compose(&mut self, host: &Host, planes: &[This]) -> Option<ID3D12Resource> {
+        self.compose_with_lift(host, planes, shadow_lift())
+    }
+
+    fn compose_with_lift(
+        &mut self,
+        host: &Host,
+        planes: &[This],
+        lift: f32,
+    ) -> Option<ID3D12Resource> {
         let textures: Vec<(This, ID3D12Resource, DXGI_FORMAT)> = planes
             .iter()
             .filter_map(|&r| {
@@ -494,8 +543,16 @@ impl Compositor {
             l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             for i in 0..textures.len() {
                 l.SetPipelineState(if i == 0 { &opaque } else { &blend });
-                l.SetGraphicsRootDescriptorTable(
+                // Only lift the 3D scene (plane 0); overlays/UI keep their exact values.
+                let plane_lift = if i == 0 { lift } else { 0.0f32 };
+                l.SetGraphicsRoot32BitConstants(
                     0,
+                    1,
+                    (&plane_lift.to_bits() as *const u32).cast(),
+                    0,
+                );
+                l.SetGraphicsRootDescriptorTable(
+                    1,
                     D3D12_GPU_DESCRIPTOR_HANDLE {
                         ptr: gpu.ptr + (i * self.view_size) as u64,
                     },
@@ -634,6 +691,89 @@ mod tests {
         assert!(near(at(1, 1), [153, 102, 0]), "{:?}", at(1, 1));
         // Elsewhere: the scene's red.
         assert!(near(at(6, 6), [255, 0, 0]), "{:?}", at(6, 6));
+        for r in [scene, ui] {
+            slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
+        }
+    }
+
+    #[test]
+    fn shadow_lift_parsing_clamps_and_rejects_invalid() {
+        assert_eq!(parse_shadow_lift(""), 0.0);
+        assert_eq!(parse_shadow_lift("0"), 0.0);
+        assert_eq!(parse_shadow_lift("-1"), 0.0);
+        assert_eq!(parse_shadow_lift("nan"), 0.0);
+        assert_eq!(parse_shadow_lift("inf"), 0.0);
+        assert_eq!(parse_shadow_lift("0.8"), 0.8);
+        assert_eq!(parse_shadow_lift("10.0"), 6.0);
+    }
+
+    #[test]
+    fn shadow_lift_brightens_dark_scene_plane_without_altering_overlay() {
+        let test =
+            "dxgi::planes::tests::shadow_lift_brightens_dark_scene_plane_without_altering_overlay";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        use crate::object::slot;
+        let null = std::ptr::null();
+        let make = |w: u64, h: u32| {
+            let desc = crate::resource::tests_support::target(w, h, 28);
+            crate::resource::tests_support::committed(&desc)
+        };
+        // Dark gray scene on plane 0 (~0.25 -> byte 64) under a dark-red
+        // opaque top-left quarter on plane 1 (~0.25, 0, 0 -> byte 64).
+        let (scene, ui) = (make(4, 4), make(8, 8));
+        let rtv = [[0u64; 16]; 2];
+        crate::descriptor::create_rtv(null, scene, null.cast(), rtv[0].as_ptr() as u64);
+        crate::descriptor::create_rtv(null, ui, null.cast(), rtv[1].as_ptr() as u64);
+        let list = crate::testgpu::TitleList::new();
+        type Clear = extern "system" fn(This, u64, *const [f32; 4], u32, *const RECT);
+        let clear = slot::<Clear>(list.this(), 0x1a0);
+        clear(
+            list.this(),
+            rtv[0].as_ptr() as u64,
+            &[0.25, 0.25, 0.25, 1.0],
+            0,
+            null.cast(),
+        );
+        clear(
+            list.this(),
+            rtv[1].as_ptr() as u64,
+            &[0.0; 4],
+            0,
+            null.cast(),
+        );
+        let corner = RECT {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        clear(
+            list.this(),
+            rtv[1].as_ptr() as u64,
+            &[0.25, 0.0, 0.0, 1.0],
+            1,
+            &corner,
+        );
+        list.run();
+
+        let mut compositor = Compositor::new(host).unwrap();
+        let image = compositor
+            .compose_with_lift(host, &[scene, ui], 0.8)
+            .unwrap();
+        let texels = crate::resource::tests_support::read_back(host, &image, 0x4);
+        let at = |x: usize, y: usize| &texels[y * 256 + x * 4..][..4];
+        // Scene pixel outside the overlay: 0.25 * (1 + 0.8 * 0.75^3) ~= 0.334 (~85/255).
+        assert!(at(6, 6)[0] > 75 && at(6, 6)[1] > 75, "{:?}", at(6, 6));
+        // Opaque overlay pixel: keeps exact 0.25 red (~64/255), unlifted.
+        assert!(
+            at(1, 1)[0].abs_diff(64) <= 1 && at(1, 1)[1] == 0,
+            "{:?}",
+            at(1, 1)
+        );
+
         for r in [scene, ui] {
             slot::<extern "system" fn(This) -> u32>(r, 0x10)(r);
         }
