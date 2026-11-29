@@ -2072,6 +2072,29 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Whether placed resource & view descriptions are normalized (ABI padding
+/// and inactive union words zeroed) before they become records
+/// (`XTP_PLACED_NORMAL`, on by default; `=0` keeps every word, as before).
+fn placed_normal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XTP_PLACED_NORMAL").is_none_or(|v| v != "0"))
+}
+
+/// The words of a placed view's resource description, its padding words (1
+/// and 13) zeroed. The title leaves whatever was in its memory there:
+/// distinct padding alone would make distinct records, and each record a
+/// descriptor slot and host slot the run keeps.
+// Ported from vix0e0e/VIctory-LITE f234022 (GPL-3.0-or-later), from
+// VIctory-NVIDIA 4eead678 before it.
+fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
+    let mut d = words(desc)?;
+    if placed_normal() {
+        d[1] = 0;
+        d[13] = 0;
+    }
+    Some(d)
+}
+
 /// The words of a placed view's description with unused padding and union-tail
 /// words set to zero. The first ten words are the host view description: for a
 /// shader resource view, format, dimension, shader4 component mapping, one
@@ -2103,7 +2126,9 @@ fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16
 }
 
 fn record_placed(handle: u64, unordered: bool, resource: *const [u32; 14], desc: *const [u32; 16]) {
-    if let (Some(resource), Some(desc)) = (words(resource), placed_view_words(desc, unordered)) {
+    if let Some(resource) = placed_resource_words(resource)
+        && let Some(desc) = placed_view_words(desc, unordered)
+    {
         record(handle, View::Placed(unordered, resource, desc));
     }
 }
@@ -3420,6 +3445,67 @@ mod tests {
         tex[3] = 0;
         (tex[8], tex[9]) = (0, 0);
         assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
+    }
+
+    /// Two placed views alike apart from the resource description's padding
+    /// words (1 and 13) share one descriptor record; changing a word the
+    /// console uses makes a new record. The title leaves whatever was in its
+    /// memory in the padding: distinct padding alone would grow the records
+    /// (issue #172).
+    #[test]
+    fn placed_views_ignore_unused_resource_words() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        let resource = [1, 0, 0, 0, 0x4000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        let srv = [
+            0, 1, 0x1688, 0, 16, 0, 64, 16, 0, 0, 0x1000, 0x6, 0, 0, 0, 0,
+        ];
+        create_placed_srv(null, &resource, &srv, handle);
+        let first = slot;
+        assert_eq!(view(handle), Some(View::Placed(false, resource, srv)));
+        let mut noisy = resource;
+        (noisy[1], noisy[13]) = (0xdead_beef, 0xfeed_face);
+        create_placed_srv(null, &noisy, &srv, handle);
+        assert_eq!(slot, first, "padding words left out");
+        assert_eq!(
+            view(handle),
+            Some(View::Placed(false, resource, srv)),
+            "the record keeps the clean words"
+        );
+        let mut other = resource;
+        other[2] += 1;
+        create_placed_srv(null, &other, &srv, handle);
+        assert_ne!(slot, first, "a used word counts");
+    }
+
+    /// Many placed views whose resource descriptions differ in their padding
+    /// words alone record one shape; with `XTP_PLACED_NORMAL=0` they record
+    /// one each, as before the normalization.
+    #[test]
+    fn placed_padding_noise_makes_one_record_a_session() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        let srv = [
+            0, 1, 0x1688, 0, 16, 0, 64, 16, 0, 0, 0x1000, 0x6, 0, 0, 0, 0,
+        ];
+        let noisy = |n: u64| {
+            let mut resource = [1, 0, 0, 0, 0x4000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+            // The title's memory where a description is copied from: its
+            // padding words carry what was there.
+            (resource[1], resource[13]) = (n as u32, (n >> 32) as u32);
+            resource
+        };
+        for n in 0..100u64 {
+            create_placed_srv(null, &noisy(n), &srv, handle);
+        }
+        let records = || VIEWS.read().unwrap().list.len();
+        let after = records();
+        for n in 0..100u64 {
+            create_placed_srv(null, &noisy(n + 100), &srv, handle);
+        }
+        assert_eq!(records(), after, "padding alone makes no new record");
     }
 
     /// With `XTP_HEAP_SYNC` unset (the default), `begin_sync_heaps` does
