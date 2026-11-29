@@ -6293,6 +6293,22 @@ mod tests {
         );
         assert_eq!(made, S_OK);
         resident(rt);
+        // Wait for the alias to register the target's copy: the background
+        // descriptor mirror may not have observed it yet. This is a wait for
+        // the right condition, not a retry: the alias is expected to pick up
+        // the target's copy once it is resident.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let after = crate::resource::texture_at(address, &resource).unwrap();
+            if host_of(after) == host_of(rt) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "texture_at did not pick up the target's copy"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(matches!(
             host.mirror(1, handle, true),
             Some(View::Shader(..))
