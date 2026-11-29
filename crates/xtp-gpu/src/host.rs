@@ -1498,6 +1498,11 @@ pub(crate) struct HostList {
     /// an earlier list in the submission before any barrier) may have
     /// un-barriered UAV writes pending (`list::barrier`, `barrier_groups`).
     uav_dirty: std::sync::atomic::AtomicBool,
+    /// The UAV barriers this list's copy paths recorded: emitted (scoped to
+    /// the buffer they order) and global ones skipped, since the list was
+    /// made or reset ([`Self::barrier_recorded`], `take_barriers`). The
+    /// frame line reads the mirror of every list's ([`barriers`]).
+    barriers: [AtomicU64; 2],
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads:
     /// shared like `pipelines`.
@@ -2322,6 +2327,7 @@ impl Host {
                 ours: std::sync::atomic::AtomicBool::new(false),
                 upscale_id: AtomicU64::new(0),
                 uav_dirty: std::sync::atomic::AtomicBool::new(true),
+                barriers: Default::default(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -3373,6 +3379,38 @@ impl HostList {
         self.uav_dirty.swap(false, Ordering::AcqRel)
     }
 
+    /// Whether an un-barriered UAV write may be pending on this list,
+    /// without clearing it: a barrier scoped to one resource orders that
+    /// resource's writes alone, so the others' stay pending for the next
+    /// global flush ([`Self::take_uav_dirty`]).
+    pub(crate) fn uav_dirty(&self) -> bool {
+        self.uav_dirty.load(Ordering::Acquire)
+    }
+
+    /// Counts a UAV barrier a copy path of this list recorded: `emitted`
+    /// (scoped to the buffer it orders), or a global one skipped because
+    /// nothing was pending. This list's own counts, and the frame line's
+    /// mirror of every list's ([`barriers`]).
+    pub(crate) fn barrier_recorded(&self, emitted: bool) {
+        let [emitted_count, skipped] = &self.barriers;
+        let own = if emitted { emitted_count } else { skipped };
+        own.fetch_add(1, Ordering::Relaxed);
+        if emitted {
+            barriers::emitted();
+        } else {
+            barriers::skipped();
+        }
+    }
+
+    /// The UAV barriers this list's copy paths emitted and skipped since
+    /// the last call (or the list was made).
+    #[cfg(test)]
+    pub(crate) fn take_barriers(&self) -> [u64; 2] {
+        self.barriers
+            .each_ref()
+            .map(|c| c.swap(0, Ordering::Relaxed))
+    }
+
     /// Opens the list for recording again. D3D12 lets a list be reset as
     /// soon as it is submitted (titles record the next frame into it while
     /// the GPU runs this one): what its running submission uses (allocator,
@@ -3450,6 +3488,9 @@ impl HostList {
         self.writer.store(0, Ordering::Relaxed);
         self.upscale_id.store(0, Ordering::Relaxed);
         self.uav_dirty.store(true, Ordering::Relaxed);
+        for count in &self.barriers {
+            count.store(0, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         {
             *self.notes.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
@@ -5559,7 +5600,9 @@ impl Meter {
         let [back_ms, back_mb] =
             [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
-        let [cbv_copies, cbv_hits] = crate::draw::take_cbv_copies().map(|n| n as f64 / frames);
+        let [cbv_copies, cbv_hits, cbv_flushes] =
+            crate::draw::take_cbv_copies().map(|n| n as f64 / frames);
+        let [uav_barriers, uav_barriers_skipped] = barriers::take().map(|n| n as f64 / frames);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let heap_sync = crate::descriptor::take_synced(frames);
         // The title's threads spend `cpu` and `waited` in submissions; the
@@ -5614,7 +5657,8 @@ impl Meter {
                  longest {longest:.1} ms ({longest_gpu:.1} on the GPU, {longest_lists} lists), \
                  buffer copies {gpu_copies:.0} on the GPU {gpu_copy_mb:.1} MB and \
                  {cpu_copies:.0} on the CPU {cpu_copy_mb:.1} MB, {gpu_writes:.0} in-list writes \
-                 on the GPU, {cbv_copies:.1} GPU CBV copies/frame ({cbv_hits:.1} cache hits/frame), \
+                 on the GPU, {cbv_copies:.1} GPU CBV copies/frame ({cbv_hits:.1} cache \
+                 hits/frame, {cbv_flushes:.1} of them behind an unflushed write), \
                  {draws:.0} draws/frame, dropped {dropped:.0} without a host \
                  pipeline ({making} being made) and {indirect:.0} indirect",
                 submissions = title.submissions,
@@ -5625,6 +5669,10 @@ impl Meter {
                 making = crate::pipeline::making()
             );
             tracing::info!("snapshots per frame: {snapshot_ms:.3} ms");
+            tracing::info!(
+                "UAV barriers per frame for the copy paths: {uav_barriers:.1} emitted \
+                 ({uav_barriers_skipped:.1} skipped, no shader writes pending)"
+            );
             #[cfg(feature = "diagnostics")]
             tracing::info!(
                 calls = SPLITS[0].load(Ordering::Relaxed),
@@ -6202,6 +6250,34 @@ pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
                 pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
+    }
+}
+
+/// The copy paths' UAV barriers since the last frame line: ones emitted
+/// (global ones and ones scoped to the buffer they order), and global ones
+/// skipped because the list had no pending un-barriered shader writes
+/// ([`HostList::uav_dirty`]), so nothing was left for them to order. A
+/// mirror of every list's own counts ([`HostList::barrier_recorded`]): the
+/// tests read a list's own, which other tests' lists do not touch.
+pub(crate) mod barriers {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static EMITTED: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+    /// Counts a barrier a copy path emitted on some list.
+    pub(crate) fn emitted() {
+        EMITTED.fetch_add(1, Relaxed);
+    }
+
+    /// Counts a global barrier a copy path left out on some list.
+    pub(crate) fn skipped() {
+        SKIPPED.fetch_add(1, Relaxed);
+    }
+
+    /// Emitted and skipped since the last call.
+    pub(crate) fn take() -> [u64; 2] {
+        [EMITTED.swap(0, Relaxed), SKIPPED.swap(0, Relaxed)]
     }
 }
 

@@ -855,7 +855,7 @@ fn copy_source(
     address: u64,
     bytes: u64,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
-    use crate::host::{transition, uav_barrier};
+    use crate::host::{transition, uav_barrier_for};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -878,20 +878,36 @@ fn copy_source(
     let b = &copy.buffer;
     // SAFETY: an open list and live buffers (the refresh keeps the host
     // copy until the list is reset, the list its own buffer); the range is
-    // inside both.
+    // inside both. While shader writes may be pending, a barrier scoped to
+    // the copy orders them for what it reads alone (a global one would
+    // serialize every other resource too); a list with none pending takes
+    // none. Its own state moves by `buffer_to`.
     unsafe {
         match through {
             None => {
-                if let Some(barrier) = list.buffer_to(b, source) {
-                    list.list.ResourceBarrier(&[uav_barrier(), barrier]);
+                let mut before = Vec::with_capacity(2);
+                if list.uav_dirty() {
+                    before.push(uav_barrier_for(b));
+                    list.barrier_recorded(true);
                 } else {
-                    list.list.ResourceBarrier(&[uav_barrier()]);
+                    list.barrier_recorded(false);
+                }
+                if let Some(barrier) = list.buffer_to(b, source) {
+                    before.push(barrier);
+                }
+                if !before.is_empty() {
+                    list.list.ResourceBarrier(&before);
                 }
                 Some((b.clone(), offset))
             }
             Some(through) => {
                 let mut before = Vec::with_capacity(3);
-                before.push(uav_barrier());
+                if list.uav_dirty() {
+                    before.push(uav_barrier_for(b));
+                    list.barrier_recorded(true);
+                } else {
+                    list.barrier_recorded(false);
+                }
                 if let Some(barrier) = list.buffer_to(b, source) {
                     before.push(barrier);
                 }
@@ -1100,13 +1116,23 @@ fn read_back(
     let (common, dest) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     // SAFETY: an open list; both locations in the host's layout, naming a
     // live texture and the host copy the list keeps (`gpu_copies`), the
-    // footprint inside it; the box is the title's (same layout).
+    // footprint inside it; the box is the title's (same layout). While
+    // shader writes to the copy may be pending, a barrier scoped to it
+    // orders them before the copy overwrites it; a list with none pending
+    // takes none. Its own state moves by `buffer_to`.
     unsafe {
-        if let Some(barrier) = list.buffer_to(&copy.buffer, dest) {
-            list.list
-                .ResourceBarrier(&[crate::host::uav_barrier(), barrier]);
+        let mut before = Vec::with_capacity(2);
+        if list.uav_dirty() {
+            before.push(crate::host::uav_barrier_for(&copy.buffer));
+            list.barrier_recorded(true);
         } else {
-            list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
+            list.barrier_recorded(false);
+        }
+        if let Some(barrier) = list.buffer_to(&copy.buffer, dest) {
+            before.push(barrier);
+        }
+        if !before.is_empty() {
+            list.list.ResourceBarrier(&before);
         }
         list.list.CopyTextureRegion(
             (&raw const to).cast(),
@@ -3826,13 +3852,6 @@ mod tests {
             assert_eq!(b.words(), want, "after the second list");
         }
 
-        /// A four-byte write-back after a refresh survives its submission:
-        /// a first submission's read-back (four 16-byte rows, 784 B) the
-        /// shadow lives through, then a second submission reads the buffer
-        /// as a copy source (a declared refresh, `copy_source`) and reads
-        /// back one texel — a single four-byte span (0, 4) written back.
-        /// (Issue #161: the second submission failed fast on WARP,
-        /// 0xc0000409, with no Rust panic.)
         #[test]
         fn a_four_byte_write_back_after_a_refresh_survives_the_submission() {
             let test =
@@ -3884,6 +3903,73 @@ mod tests {
             let mut after = want;
             after[512] = 0;
             assert_eq!(b.words(), after, "after the second submission");
+        }
+
+        /// The copy paths (a buffer copied to a texture from its host copy,
+        /// a read-back into it) take their UAV barrier scoped to the copy
+        /// they order while shader writes may be pending, and none while
+        /// none may; the list runs without a debug-layer error either way
+        /// (the device guard fails the test on one), and the counts say
+        /// which barrier each copy took. The dispatch-written reads' order
+        /// itself is `read_backs_into_a_buffer_the_gpu_wrote_and_read`'s.
+        #[test]
+        fn copy_paths_barrier_scoped_to_the_copy_while_writes_may_be_pending() {
+            let test = "list::tests::gpu::copy_paths_barrier_scoped_to_the_copy_while_writes_may_be_pending";
+            let Some(_gpu) = device(test) else { return };
+            let t = texture(4, 4);
+            let b = TitleBuffer::new(6144);
+            // The host copy the copies go through (as a draw's earlier use
+            // would have made).
+            b.shadow();
+            let list = TitleList::new();
+            let host = list.host();
+            // A fresh list starts dirty: an earlier list's writes may be
+            // pending, so the first copy of each path takes its barrier,
+            // scoped to the copy (a global one would serialize the rest).
+            copy_region(
+                &list,
+                &subresource(t, 0),
+                [0, 0, 0],
+                &placed(&b, 512, RGBA8, [4, 4, 1], 256),
+                None,
+            );
+            assert_eq!(host.take_barriers(), [1, 0], "buffer to texture");
+            copy_region(
+                &list,
+                &placed(&b, 2048, RGBA8, [4, 4, 1], 256),
+                [0, 0, 0],
+                &subresource(t, 0),
+                None,
+            );
+            assert_eq!(host.take_barriers(), [1, 0], "the read-back");
+            assert!(
+                host.uav_dirty(),
+                "the scoped barrier leaves other resources' writes pending"
+            );
+            list.run();
+            // A list whose shader writes were flushed already (as one after
+            // a global barrier in the list would be): the copies take none.
+            let list = TitleList::new();
+            let host = list.host();
+            host.take_uav_dirty();
+            assert!(!host.uav_dirty());
+            copy_region(
+                &list,
+                &subresource(t, 0),
+                [0, 0, 0],
+                &placed(&b, 3072, RGBA8, [4, 4, 1], 256),
+                None,
+            );
+            copy_region(
+                &list,
+                &placed(&b, 4096, RGBA8, [4, 4, 1], 256),
+                [0, 0, 0],
+                &subresource(t, 0),
+                None,
+            );
+            assert_eq!(host.take_barriers(), [0, 2], "the clean list's copies");
+            list.run();
+            release(t);
         }
 
         /// A title resource description (`D3D12_RESOURCE_DESC`), as the
@@ -4531,6 +4617,28 @@ void main(uint3 id : SV_DispatchThreadID) {
         host.close();
         host.reset();
         assert!(host.take_uav_dirty());
+    }
+
+    /// A barrier scoped to one resource must not clear the pending-writes
+    /// state: writes to every other resource stay pending for the next
+    /// global flush, which only `take_uav_dirty` (a global flush) consumes.
+    #[cfg(windows)]
+    #[test]
+    fn uav_dirty_peek_keeps_the_flag_for_the_next_global_flush() {
+        use crate::testgpu::{TitleList, device};
+        let test = "list::tests::uav_dirty_peek_keeps_the_flag_for_the_next_global_flush";
+        let Some(_gpu) = device(test) else { return };
+        let list = TitleList::new();
+        let host = list.host();
+        host.take_uav_dirty();
+        assert!(!host.uav_dirty());
+        host.mark_uav_dirty();
+        // The peek leaves it set, again and again.
+        assert!(host.uav_dirty());
+        assert!(host.uav_dirty());
+        // And a global flush still takes it.
+        assert!(host.take_uav_dirty());
+        assert!(!host.uav_dirty());
     }
 
     #[cfg(windows)]
