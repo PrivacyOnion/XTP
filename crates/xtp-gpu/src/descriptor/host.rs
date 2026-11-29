@@ -976,11 +976,6 @@ impl MadeMeta {
     }
 }
 
-/// Views of a host copy closer than this are refreshed as one run: the
-/// write watch and the copies work in pages of this size
-/// ([`crate::watch::PAGE`]), so a gap under it costs a page at most.
-const RUN_GAP: u64 = crate::watch::PAGE as u64;
-
 /// The title memory the buffer views of a heap's title slots read and
 /// write, by host copy, for shaders that pick slots when they run
 /// ([`HostHeap::picked_spans`]); kept as the views come and go
@@ -1121,8 +1116,8 @@ impl Due {
                 .map_or(start, |(&a, &b)| if b > start { a } else { start });
             for (&from, &to) in runs.range(first..end as u64) {
                 let i = writes.partition_point(|&(_, b)| b as u64 <= from);
-                if writes.get(i).is_some_and(|&(a, _)| (a as u64) < to) {
-                    reads.push((copy.clone(), from, to));
+                for &(a, b) in writes[i..].iter().take_while(|&&(a, _)| (a as u64) < to) {
+                    reads.push((copy.clone(), from.max(a as u64), to.min(b as u64)));
                 }
             }
         }
@@ -1139,7 +1134,7 @@ struct Copied {
 }
 
 /// The title memory views read in one host copy: their ranges, merged into
-/// runs where they overlap or lie less than [`RUN_GAP`] apart.
+/// runs where they overlap or touch.
 #[derive(Default)]
 struct Runs {
     /// Each view's range, counted (views of the same range).
@@ -1158,15 +1153,13 @@ impl Runs {
         if self.stale {
             return;
         }
-        // The runs it reaches, and those only: runs lie more than the gap
-        // apart, so they are the last ones starting before its end and
-        // gap, back to the first ending after its start less the gap.
+        // Walk back through the touching runs, starting at the last one.
         let (mut first, mut end) = (from, to);
         let near: Vec<(u64, u64)> = self
             .runs
-            .range(..=to.saturating_add(RUN_GAP))
+            .range(..=to)
             .rev()
-            .take_while(|&(_, &e)| e.saturating_add(RUN_GAP) >= from)
+            .take_while(|&(_, &e)| e >= from)
             .map(|(&s, &e)| (s, e))
             .collect();
         for (s, e) in near {
@@ -1198,7 +1191,7 @@ impl Runs {
             let mut run: Option<(u64, u64)> = None;
             for &(from, to) in self.views.keys() {
                 match &mut run {
-                    Some((_, end)) if from <= end.saturating_add(RUN_GAP) => {
+                    Some((_, end)) if from <= *end => {
                         *end = (*end).max(to);
                     }
                     _ => {
@@ -1339,7 +1332,14 @@ impl Listing {
         if !all {
             reads.sort_unstable_by_key(order);
             // A run can both change in the listing and overlap a title write.
-            reads.dedup_by(|a, b| order(a) == order(b));
+            reads.dedup_by(|next, prev| {
+                if Arc::ptr_eq(&next.0, &prev.0) && next.1 <= prev.2 {
+                    prev.2 = prev.2.max(next.2);
+                    true
+                } else {
+                    false
+                }
+            });
         }
         let mut writes = Vec::new();
         if writing {
@@ -7337,8 +7337,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         let reads: Vec<(u64, u64)> = picked.reads().iter().map(|&(_, a, b)| (a, b)).collect();
         assert_eq!(
             reads,
-            [(base + 20, base + (1 << 16))],
-            "both, cut to the copy"
+            [
+                (base + 20, base + 68),
+                (base + (1 << 16) - 24, base + (1 << 16))
+            ],
+            "both views, clipped to the buffer and excluding the gap"
         );
         // The title writes the buffer; the list that picks refreshes what
         // the listing says, and only that.
@@ -8202,7 +8205,7 @@ void main() {
                 assert_eq!(actual, expected);
             }
         };
-        let apart = 2 * RUN_GAP;
+        let apart = 2 * crate::watch::PAGE as u64;
         add(&mut listing, apart);
         check(listing.due(1, 0, true), &[apart]);
         add(&mut listing, 0);
@@ -8226,7 +8229,7 @@ void main() {
         RUN_TIME_VIEWS_TEST.set(Some(true));
         let heap = HostHeap::new_with(false, 16, true).expect("a host view heap");
         // Views two pages apart: a run each.
-        let apart = 2 * RUN_GAP as usize;
+        let apart = 2 * crate::watch::PAGE;
         let buffer = TitleBuffer::new(N * apart);
         let slots = vec![0u64; 16 * 4];
         let at = |i: usize| slots.as_ptr() as u64 + 32 * i as u64;
@@ -8267,7 +8270,7 @@ void main() {
         };
         RUN_TIME_VIEWS_TEST.set(Some(true));
         let heap = HostHeap::new_with(false, 16, true).expect("a host view heap");
-        let apart = 2 * RUN_GAP as usize;
+        let apart = 2 * crate::watch::PAGE;
         let buffer = TitleBuffer::new(2 * apart);
         let slots = vec![0u64; 16 * 4];
         let at = |i: usize| slots.as_ptr() as u64 + 32 * i as u64;
@@ -8309,7 +8312,7 @@ void main() {
         else {
             return;
         };
-        let buffer = crate::testgpu::TitleBuffer::new(2 * RUN_GAP as usize + 256);
+        let buffer = crate::testgpu::TitleBuffer::new(2 * crate::watch::PAGE + 256);
         let shadow = buffer.shadow();
         let mut listing = Listing::default();
         let read = |from| Read {
@@ -8319,8 +8322,8 @@ void main() {
             unordered: false,
         };
         let a = buffer.address();
-        let b = a + RUN_GAP + 64;
-        let c = b + RUN_GAP + 64;
+        let b = a + crate::watch::PAGE as u64 + 64;
+        let c = b + crate::watch::PAGE as u64 + 64;
         listing.add(&shadow, &read(a));
         listing.add(&shadow, &read(c));
         listing.due_within(1, 0, Some(&[]), false);
@@ -8335,7 +8338,10 @@ void main() {
         ]
         .map(|(from, to)| (from as usize, to as usize));
         let (reads, _) = listing.due_within(1, writes.len() as u64, Some(&writes), false);
-        assert_eq!(reads.iter().map(|r| r.1).collect::<Vec<_>>(), [a, b]);
+        assert_eq!(
+            reads.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(),
+            [(a + 1, a + 8), (b, b + 16)]
+        );
     }
 
     /// Codex review of 8612e27, P2 (a new bug): a closed list submitted
@@ -8534,38 +8540,19 @@ void main() {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
-    /// What a pick refreshes of a host copy is its views' runs: ranges that
-    /// overlap or lie less than a page apart merge, ranges farther apart
-    /// stay apart (the span from the first view to the last refreshed what
-    /// no view reads between them, unmapped memory among it). Runs merged
-    /// as views come are the ones made afresh from the views, and a view
-    /// that goes splits them again.
     #[test]
-    fn views_merge_into_runs_closer_than_a_page() {
-        const GAP: u64 = RUN_GAP;
+    fn picked_runs_cover_only_viewed_bytes() {
+        const GAP: u64 = crate::watch::PAGE as u64;
         let mut runs = Runs::default();
         let list = |r: &mut Runs| r.runs().iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>();
-        runs.add(0x10_0000, 0x10_0100);
-        runs.add(0x10_0100 + GAP, 0x10_0200 + GAP);
-        runs.add(0x40_0000, 0x40_0010);
-        assert_eq!(
-            list(&mut runs),
-            [(0x10_0000, 0x10_0200 + GAP), (0x40_0000, 0x40_0010)],
-            "a page apart: one run; far: two"
-        );
-        // One past the gap from both: its own run.
-        runs.add(0x10_0201 + 2 * GAP, 0x10_0300 + 2 * GAP);
-        assert_eq!(list(&mut runs).len(), 3);
-        // Bridging them all.
-        runs.add(0x10_0000, 0x40_0000);
-        assert_eq!(list(&mut runs), [(0x10_0000, 0x40_0010)]);
-        // The bridge goes: the runs of before.
-        runs.remove(0x10_0000, 0x40_0000);
-        assert_eq!(list(&mut runs).len(), 3);
-        // The same range twice goes once: still there.
-        runs.add(0x40_0000, 0x40_0010);
-        runs.remove(0x40_0000, 0x40_0010);
-        assert_eq!(list(&mut runs).len(), 3);
+        runs.add(16, 32);
+        runs.add(33, 64);
+        runs.add(64, 80);
+        assert_eq!(list(&mut runs), [(16, 32), (33, 80)]);
+        runs.add(24, 40);
+        assert_eq!(list(&mut runs), [(16, 80)]);
+        runs.remove(24, 40);
+        assert_eq!(list(&mut runs), [(16, 32), (33, 80)]);
         // Merged as they come or made afresh, the same runs, whatever the
         // order (a fixed pseudo-random sequence of adds and removes).
         let mut seed = 0x2545_f491_4f6c_dd1du64;
