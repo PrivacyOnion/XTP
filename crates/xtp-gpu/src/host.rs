@@ -791,6 +791,33 @@ mod tests {
     }
 
     #[test]
+    fn picked_write_spanning_disjoint_refreshes_flushes_each_hit() {
+        let Some(_gpu) =
+            crate::testgpu::device("picked_write_spanning_disjoint_refreshes_flushes_each_hit")
+        else {
+            return;
+        };
+        let buffer = crate::testgpu::TitleBuffer::new(256);
+        let base = buffer.address();
+        let shadow = buffer.shadow();
+        let mut batch = Batch::default();
+        for offset in (0..96).step_by(16) {
+            batch.add(&shadow, base as usize + offset, 8);
+        }
+        let writes = [(8, 16), (18, 48), (56, 64), (65, 66)]
+            .map(|(a, b)| (shadow.clone(), base + a, base + b));
+        batch.flush_before_writes(&writes);
+        assert_eq!(
+            batch
+                .refreshes
+                .iter()
+                .map(|r| r.1 - base as usize)
+                .collect::<Vec<_>>(),
+            [0, 48, 80]
+        );
+    }
+
+    #[test]
     fn wide_fills_finish_before_a_host_callback_and_keep_overlapping_fill_order() {
         let Some(gpu) = crate::testgpu::device("wide_fills_finish_before_a_host_callback") else {
             return;
@@ -4355,8 +4382,8 @@ impl Batch<'_> {
         self.flush_ranges(&drained, crate::workers::wide());
     }
 
-    /// Flushes only pending refreshes that overlap any `(shadow, from, to)`
-    /// range about to be written on the GPU.
+    /// Both lists are ordered by copy and start. Keep a write in play until
+    /// every pending refresh it overlaps has been flushed.
     fn flush_before_writes(
         &mut self,
         writes: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)],
@@ -4364,24 +4391,22 @@ impl Batch<'_> {
         if self.refreshes.is_empty() || writes.is_empty() {
             return;
         }
-        let mut drained = Vec::new();
-        let mut i = 0;
-        while i < self.refreshes.len() {
-            let overlaps = {
-                let (ref s, r_from, r_to) = self.refreshes[i];
-                let s_ptr = std::sync::Arc::as_ptr(s);
-                writes.iter().any(|(w_s, w_from, w_to)| {
-                    std::sync::Arc::as_ptr(w_s) == s_ptr
-                        && (*w_from as usize) < r_to
-                        && r_from < (*w_to as usize)
-                })
-            };
-            if overlaps {
-                drained.push(self.refreshes.remove(i));
-            } else {
-                i += 1;
-            }
-        }
+        let mut writes = writes.iter().peekable();
+        let drained: Vec<_> = self
+            .refreshes
+            .extract_if(.., |(shadow, from, to)| {
+                let key = std::sync::Arc::as_ptr(shadow);
+                while let Some(&(copy, start, end)) = writes.peek() {
+                    let other = std::sync::Arc::as_ptr(copy);
+                    if (other, *end) <= (key, *from as u64) {
+                        writes.next();
+                    } else {
+                        return other == key && *start < *to as u64;
+                    }
+                }
+                false
+            })
+            .collect();
         self.flush_ranges(&drained, crate::workers::wide());
     }
 

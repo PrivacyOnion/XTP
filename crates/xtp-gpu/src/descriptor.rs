@@ -1019,7 +1019,7 @@ struct SyncPart {
     changed: Vec<(u32, u64)>,
 }
 
-/// Of slots `slots` of a placed heap from `start` (`step` bytes each),
+/// Of consecutive page ranges of a placed heap from `start` (`step` bytes each),
 /// appends those whose record is not the one noted there ([`Watch::noted`])
 /// into `part.changed`, noting them now using [`host::changed_records`]'s
 /// 16-record fast skip. Slots and notes are read in one shared read of
@@ -1032,9 +1032,10 @@ fn changed_slots_into(
     watch: &Watch,
     bytes: &mut Vec<u8>,
     (start, step): (usize, usize),
-    slots: Range<usize>,
+    pages: &[Range<usize>],
     part: &mut SyncPart,
 ) {
+    let slots = pages[0].start..pages[pages.len() - 1].end;
     bytes.resize(slots.len() * step, 0);
     let at = |slot: usize| start + slot * step;
     let into = |bytes: &mut Vec<u8>, piece: &Range<usize>| {
@@ -1047,7 +1048,7 @@ fn changed_slots_into(
     if let Some(between) = LOOK_BETWEEN.with(|b| b.borrow_mut().take()) {
         between();
     }
-    let mut read = |bytes: &[u8], piece: Range<usize>| {
+    let mut read = |bytes: &[u8], piece: &Range<usize>| {
         part.found.slots += piece.len() as u64;
         let offset = (piece.start - slots.start) * step;
         let len = piece.len() * step;
@@ -1060,22 +1061,29 @@ fn changed_slots_into(
         );
     };
     if whole {
-        read(bytes, slots.clone());
-        part.found.pages += 1;
+        read(bytes, &slots);
+        part.found.pages += pages.len() as u64;
     } else {
         let mut missed = 0;
-        let mut any = false;
-        for piece in kernel_pieces(start, step, slots.clone()) {
-            if into(bytes, &piece) {
-                read(bytes, piece);
-                any = true;
-            } else {
-                missed += piece.len() as u64;
-                part.unread
-                    .extend(piece.map(|slot| at(slot) / crate::watch::PAGE));
+        for page in pages {
+            if pages.len() > 1 && into(bytes, page) {
+                read(bytes, page);
+                part.found.pages += 1;
+                continue;
             }
+            let mut any = false;
+            for piece in kernel_pieces(start, step, page.clone()) {
+                if into(bytes, &piece) {
+                    read(bytes, &piece);
+                    any = true;
+                } else {
+                    missed += piece.len() as u64;
+                    part.unread
+                        .extend(piece.map(|slot| at(slot) / crate::watch::PAGE));
+                }
+            }
+            part.found.pages += u64::from(any);
         }
-        part.found.pages += u64::from(any);
         part.found.unread += missed;
     }
 }
@@ -1134,8 +1142,9 @@ impl Heap {
         each_sync(read_parts.len(), &|n| {
             let mut out = SyncPart::default();
             let mut bytes = Vec::new();
-            for slots in ranges.chunks(SYNC_PAGES).nth(n).unwrap_or_default() {
-                changed_slots_into(watch, &mut bytes, (start, step), slots.clone(), &mut out);
+            let pages = ranges.chunks(SYNC_PAGES).nth(n).unwrap_or_default();
+            for run in pages.chunk_by(|a, b| a.end == b.start) {
+                changed_slots_into(watch, &mut bytes, (start, step), run, &mut out);
             }
             *read_parts[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
@@ -2923,6 +2932,33 @@ mod tests {
         let mut found = Copies::default();
         title.look_for_copies(&mut found, false);
         found
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn heap_scan_batches_adjacent_pages_and_skips_clean_gaps() {
+        let Some(_gpu) =
+            crate::testgpu::device("heap_scan_batches_adjacent_pages_and_skips_clean_gaps")
+        else {
+            return;
+        };
+        let memory = TitlePages::new(4, 0);
+        let per_page = (crate::watch::PAGE / 32) as u32;
+        let h = placed_views(memory.at as u64, 4 * per_page);
+        let title = heap(h);
+        title.host().expect("a host heap");
+        look(title);
+        let record = constant_record(256);
+        for slot in [per_page - 1, per_page, 3 * per_page] {
+            store_record(title, &record, slot);
+        }
+        let found = look(title);
+        assert_eq!(
+            (found.pages, found.slots, found.copied),
+            (3, 3 * u64::from(per_page), 3)
+        );
+        assert_eq!(look(title).copied, 0);
+        release_placed(h);
     }
 
     /// Copies the 32 bytes of title slot `from` into slot `to` with plain

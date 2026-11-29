@@ -1096,6 +1096,37 @@ impl Due {
             .flat_map(|(copy, runs)| runs.iter().map(|(&from, &to)| (copy.clone(), from, to)))
             .collect()
     }
+
+    /// Seek to the first run a write could touch in each copy. Merging
+    /// the writes gives increasing ends as well as starts, so one search
+    /// finds the first possible overlap for each disjoint run.
+    fn touched(&self, written: &[(usize, usize)], reads: &mut Vec<Span>) {
+        let mut writes: Vec<_> = written.iter().copied().filter(|(a, b)| a < b).collect();
+        writes.sort_unstable();
+        writes.dedup_by(|next, prev| {
+            if next.0 > prev.1 {
+                return false;
+            }
+            prev.1 = prev.1.max(next.1);
+            true
+        });
+        let (Some(&(start, _)), Some(&(_, end))) = (writes.first(), writes.last()) else {
+            return;
+        };
+        for (copy, runs) in self.reads.values() {
+            let start = start as u64;
+            let first = runs
+                .range(..start)
+                .next_back()
+                .map_or(start, |(&a, &b)| if b > start { a } else { start });
+            for (&from, &to) in runs.range(first..end as u64) {
+                let i = writes.partition_point(|&(_, b)| b as u64 <= from);
+                if writes.get(i).is_some_and(|&(a, _)| (a as u64) < to) {
+                    reads.push((copy.clone(), from, to));
+                }
+            }
+        }
+    }
 }
 
 /// The views of one host copy in a [`Listing`], which keeps the copy alive
@@ -1301,27 +1332,14 @@ impl Listing {
             let from_idx = usize::try_from(due.written)
                 .unwrap_or(ranges.len())
                 .min(ranges.len());
-            let new_writes = &ranges[from_idx..];
-            if new_writes.iter().any(|&(a, b)| a < b) {
-                for (copy, runs) in due.reads.values() {
-                    for (&from, &to) in runs {
-                        let (a, b) = (from as usize, to as usize);
-                        let touched = new_writes.iter().any(|&(wa, wb)| wa < b && wb > a);
-                        if touched
-                            && !reads
-                                .iter()
-                                .any(|(c, rf, rt)| Arc::ptr_eq(c, copy) && *rf == from && *rt == to)
-                        {
-                            reads.push((copy.clone(), from, to));
-                        }
-                    }
-                }
-            }
+            due.touched(&ranges[from_idx..], &mut reads);
             due.written = written;
         }
         let order = |(copy, from, _): &Span| (Arc::as_ptr(copy) as usize, *from);
         if !all {
             reads.sort_unstable_by_key(order);
+            // A run can both change in the listing and overlap a title write.
+            reads.dedup_by(|a, b| order(a) == order(b));
         }
         let mut writes = Vec::new();
         if writing {
@@ -8266,6 +8284,42 @@ void main() {
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].1, (base + apart) as u64);
         RUN_TIME_VIEWS_TEST.set(None);
+    }
+
+    #[test]
+    fn picked_reads_merge_new_views_and_overlapping_title_writes() {
+        let Some(_gpu) =
+            crate::testgpu::device("picked_reads_merge_new_views_and_overlapping_title_writes")
+        else {
+            return;
+        };
+        let buffer = crate::testgpu::TitleBuffer::new(2 * RUN_GAP as usize + 256);
+        let shadow = buffer.shadow();
+        let mut listing = Listing::default();
+        let read = |from| Read {
+            copy: Arc::as_ptr(&shadow) as usize,
+            from,
+            to: from + 16,
+            unordered: false,
+        };
+        let a = buffer.address();
+        let b = a + RUN_GAP + 64;
+        let c = b + RUN_GAP + 64;
+        listing.add(&shadow, &read(a));
+        listing.add(&shadow, &read(c));
+        listing.due_within(1, 0, Some(&[]), false);
+        listing.add(&shadow, &read(b));
+        let writes = [
+            (b + 2, b + 7),
+            (c - 1, c),
+            (a + 1, a + 8),
+            (a + 2, a + 3),
+            (b + 4, b + 9),
+            (c + 2, c + 2),
+        ]
+        .map(|(from, to)| (from as usize, to as usize));
+        let (reads, _) = listing.due_within(1, writes.len() as u64, Some(&writes), false);
+        assert_eq!(reads.iter().map(|r| r.1).collect::<Vec<_>>(), [a, b]);
     }
 
     /// Codex review of 8612e27, P2 (a new bug): a closed list submitted
