@@ -1630,6 +1630,14 @@ impl State {
         );
     }
 
+    /// A split dispatch or mesh dispatch ([`indirect::direct`]) set the
+    /// last chunk's origin in the pipeline's root constants: what is
+    /// tracked for that parameter is stale, forgotten — the next
+    /// identical set is made again.
+    fn forget_group_base(&mut self, compute: bool, param: u32) {
+        self.host_root_args[usize::from(compute)].retain(|(bound, _)| *bound != param);
+    }
+
     fn bind_pipeline(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
         let l = &list.list;
         // Heaps first: a root signature with directly indexed heaps must be
@@ -2659,6 +2667,12 @@ impl State {
             unsafe { list.list.ResourceBarrier(&[crate::host::uav_barrier()]) };
         }
         if crate::rt::dispatch_descriptors_tlas_in(list, &bindings, &p.root, groups) {
+            // The TLAS root SRVs went out as the indirect arguments' own
+            // SHADER_RESOURCE_VIEW words: what is tracked for those
+            // parameters is stale, forgotten.
+            for &(_, param) in &bindings {
+                self.host_root_args[1].retain(|(bound, _)| *bound != param);
+            }
             list.mark_uav_dirty();
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -3104,15 +3118,20 @@ impl State {
         let _timed = crate::timestamps::command(list, crate::timestamps::What::Dispatch, Some(p));
         // SAFETY: an open list with everything set; the barrier names no
         // resource.
-        unsafe {
+        let split = unsafe {
             if std::mem::take(&mut self.dropped_dispatch) {
                 let _ = list.take_uav_dirty();
                 list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
             }
             crate::indirect::direct(list, [x, y, z], p.group_base(), false, |[x, y, z]| {
                 list.list.Dispatch(x, y, z)
-            });
+            })
         };
+        // A split dispatch set the last chunk's origin in the root
+        // constants: the tracked value for that parameter is stale.
+        if split && let Some((param, _)) = p.group_base() {
+            self.forget_group_base(true, param);
+        }
         list.mark_uav_dirty();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if ![x, y, z].contains(&0)
@@ -3604,9 +3623,15 @@ impl State {
                 crate::pipeline::host_pipeline(self.pipeline as This).ok_or(Unready::NoPipeline)?;
             let _timed = crate::timestamps::command(list, crate::timestamps::What::Mesh, Some(p));
             // SAFETY: la liste est ouverte et le pipeline mesh est lié.
-            crate::indirect::direct(list, groups, p.group_base(), true, |[x, y, z]| unsafe {
-                l6.DispatchMesh(x, y, z)
-            });
+            let split =
+                crate::indirect::direct(list, groups, p.group_base(), true, |[x, y, z]| unsafe {
+                    l6.DispatchMesh(x, y, z)
+                });
+            // A split dispatch set the last chunk's origin in the root
+            // constants: the tracked value for that parameter is stale.
+            if split && let Some((param, _)) = p.group_base() {
+                self.forget_group_base(false, param);
+            }
             list.mark_uav_dirty();
             DRAWN.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -4252,6 +4277,7 @@ impl State {
                 indexed_expansion,
             ) {
                 Ok(()) => {
+                    list.mark_uav_dirty();
                     #[cfg(feature = "diagnostics")]
                     if indexed_rect {
                         crate::list::cuts::INDIRECT_RECT_RECORDED.fetch_add(1, Ordering::Relaxed);
@@ -9201,6 +9227,96 @@ float4 ps(V v) : SV_Target { return v.color; }
         });
         assert_eq!(state.host_root_args[1], [(3, ComputeRoot::Cbv(0x1000))]);
         assert_eq!(state.host_root_args[0].len(), 2);
+    }
+
+    /// A split dispatch left the last chunk's origin in the pipeline's root
+    /// constants (`indirect::direct`): what is tracked for that parameter
+    /// is stale, forgotten — the identical small dispatch after it has its
+    /// constants set again, and its groups run with their guest ids from 0
+    /// (each of the big one's groups still ran once).
+    #[test]
+    fn a_split_dispatch_binds_the_identical_small_one_after_it_again() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+        let test = "draw::tests::a_split_dispatch_binds_the_identical_small_one_after_it_again";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let p = crate::pipeline::host::indirect_dispatch_tests::counting(0);
+        let (param, dwords) = p.stages[0].user_data.expect("root constants");
+        let base = p.group_base().expect("a group base");
+        let big = 70000u32;
+        let small = 3u32;
+        let list = host.new_list().unwrap();
+        let (output, data) = host.shared_buffer(u64::from(big) * 8).unwrap();
+        let l = &list.list;
+        // The heaps live past the drain, as the list's execution reads them.
+        let [views, samplers]: [ID3D12DescriptorHeap; 2] = [
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+        ]
+        .map(|kind| {
+            // SAFETY: a description bounded, the heap kept until after the drain.
+            unsafe {
+                host.device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .unwrap()
+            }
+        });
+        // SAFETY: mapped buffers, bounded descriptions, objects alive
+        // through the drain().
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                &output,
+                None,
+                Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            NumElements: 2 * big,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                }),
+                views.GetCPUDescriptorHandleForHeapStart(),
+            );
+            l.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
+            l.SetComputeRootSignature(&p.root);
+            l.SetPipelineState(&p.pso);
+        }
+        let user = vec![0u32; dwords as usize];
+        let mut state = State::default();
+        state.host_constants(&list, true, param, &user);
+        // The big dispatch splits; its last chunk's origin stays bound.
+        let split = crate::indirect::direct(&list, [big, 1, 1], Some(base), false, |[x, y, z]| {
+            // SAFETY: an open list with the pipeline and its arguments set.
+            unsafe { l.Dispatch(x, y, z) };
+        });
+        assert!(split, "{big} groups split");
+        state.forget_group_base(true, param);
+        // The small dispatch, identical: its constants are set again (the
+        // tracked ones were forgotten), so it runs from 0.
+        state.host_constants(&list, true, param, &user);
+        crate::indirect::direct(&list, [small, 1, 1], Some(base), false, |[x, y, z]| {
+            // SAFETY: an open list with the pipeline and its arguments set.
+            unsafe { l.Dispatch(x, y, z) };
+        });
+        list.close();
+        host.execute(&[&list]);
+        host.drain();
+        // SAFETY: the GPU finished writing the mapped output.
+        let words = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), 2 * big as usize) };
+        for (id, &pair) in words.as_chunks::<2>().0.iter().enumerate() {
+            let runs = u32::from(id < small as usize) + 1;
+            assert_eq!(pair, [id as u32, runs], "group {id}");
+        }
     }
 
     /// A root signature set again leaves its slot's arguments stale
