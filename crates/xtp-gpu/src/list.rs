@@ -663,8 +663,7 @@ extern "system" fn copy_texture_region(
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{
-            D3D12_BOX, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_TEXTURE_COPY_LOCATION, ID3D12Resource,
+            D3D12_BOX, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_COPY_LOCATION, ID3D12Resource,
         };
         use windows::core::Interface;
         const FOOTPRINT: u32 = 1;
@@ -806,12 +805,10 @@ extern "system" fn copy_texture_region(
                 (&raw const from).cast(),
                 host_box,
             );
-            if let Some(buffer) = &reading {
-                list.list.ResourceBarrier(&[crate::host::transition(
-                    buffer,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                )]);
+            if let Some(buffer) = &reading
+                && let Some(barrier) = list.buffer_to(buffer, D3D12_RESOURCE_STATE_COMMON)
+            {
+                list.list.ResourceBarrier(&[barrier]);
             }
         };
     }
@@ -885,21 +882,28 @@ fn copy_source(
     unsafe {
         match through {
             None => {
-                list.list
-                    .ResourceBarrier(&[uav_barrier(), transition(b, common, source)]);
+                if let Some(barrier) = list.buffer_to(b, source) {
+                    list.list.ResourceBarrier(&[uav_barrier(), barrier]);
+                } else {
+                    list.list.ResourceBarrier(&[uav_barrier()]);
+                }
                 Some((b.clone(), offset))
             }
             Some(through) => {
-                list.list.ResourceBarrier(&[
-                    uav_barrier(),
-                    transition(b, common, source),
-                    transition(&through, common, dest),
-                ]);
+                let mut before = Vec::with_capacity(3);
+                before.push(uav_barrier());
+                if let Some(barrier) = list.buffer_to(b, source) {
+                    before.push(barrier);
+                }
+                before.push(transition(&through, common, dest));
+                list.list.ResourceBarrier(&before);
                 list.list.CopyBufferRegion(&through, 0, b, offset, bytes);
-                list.list.ResourceBarrier(&[
-                    transition(b, source, common),
-                    transition(&through, dest, source),
-                ]);
+                let mut after = Vec::with_capacity(2);
+                if let Some(barrier) = list.buffer_to(b, common) {
+                    after.push(barrier);
+                }
+                after.push(transition(&through, dest, source));
+                list.list.ResourceBarrier(&after);
                 Some((through, 0))
             }
         }
@@ -1052,10 +1056,12 @@ fn read_back(
     // live texture and the host copy the list keeps (`gpu_copies`), the
     // footprint inside it; the box is the title's (same layout).
     unsafe {
-        list.list.ResourceBarrier(&[
-            crate::host::uav_barrier(),
-            crate::host::transition(&copy.buffer, common, dest),
-        ]);
+        if let Some(barrier) = list.buffer_to(&copy.buffer, dest) {
+            list.list
+                .ResourceBarrier(&[crate::host::uav_barrier(), barrier]);
+        } else {
+            list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
+        }
         list.list.CopyTextureRegion(
             (&raw const to).cast(),
             at[0],
@@ -1064,8 +1070,9 @@ fn read_back(
             (&raw const from).cast(),
             host_box,
         );
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&copy.buffer, dest, common)]);
+        if let Some(barrier) = list.buffer_to(&copy.buffer, common) {
+            list.list.ResourceBarrier(&[barrier]);
+        }
     }
 }
 
@@ -1581,6 +1588,7 @@ fn clear_uav(
                             D3D12_RESOURCE_STATE_COMMON,
                         ),
                     ]);
+                    list.note_buffer_common(&target);
                 } else {
                     list.list
                         .ResourceBarrier(&[crate::host::uav_barrier_for(&target)]);

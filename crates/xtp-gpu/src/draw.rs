@@ -556,21 +556,25 @@ impl Own {
         // as common, as every other use takes it (see `shadow`), after an
         // unordered access barrier so that shader writes before are done.
         unsafe {
-            list.list.ResourceBarrier(&[
-                uav_barrier(),
-                transition(from, common, source),
-                transition(&c.buffer, c.state, dest),
-            ]);
+            let mut before = Vec::with_capacity(3);
+            before.push(uav_barrier());
+            if let Some(b) = list.buffer_to(from, source) {
+                before.push(b);
+            }
+            before.push(transition(&c.buffer, c.state, dest));
+            list.list.ResourceBarrier(&before);
             list.list.CopyBufferRegion(&c.buffer, at, from, offset, len);
             if let Some((zeros, zeros_at)) = &zeros {
                 // Within the 256-byte steps `place` gives.
                 list.list
                     .CopyBufferRegion(&c.buffer, at + len, zeros, *zeros_at, pad);
             }
-            list.list.ResourceBarrier(&[
-                transition(from, source, common),
-                transition(&c.buffer, dest, read),
-            ]);
+            let mut after = Vec::with_capacity(2);
+            if let Some(b) = list.buffer_to(from, common) {
+                after.push(b);
+            }
+            after.push(transition(&c.buffer, dest, read));
+            list.list.ResourceBarrier(&after);
         }
         c.state = read;
         Some((c.buffer.clone(), at))
@@ -951,6 +955,12 @@ fn root_srv_direct(list: &HostList, address: u64) -> Option<u64> {
     let shadow = crate::shadow::find(address, 1)?;
     let len = shadow.left(address).min(MISALIGNED_SPAN);
     shadow.refresh(list, address, len);
+    list.note_buffer_read(
+        &shadow.buffer,
+        (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+            .0 as u32,
+    );
     Some(shadow.gpu(address))
 }
 
@@ -1353,6 +1363,10 @@ impl State {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
+            list.note_buffer_read(
+                &shadow.buffer,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32,
+            );
             #[cfg(feature = "diagnostics")]
             crate::meshstat::read(
                 crate::meshstat::What::Vertex { stride: v.stride },
@@ -1378,6 +1392,7 @@ impl State {
                 return Err("index buffer outside title buffers".into());
             };
             shadow.refresh(list, v.address, u64::from(v.size));
+            list.note_buffer_read(&shadow.buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER.0 as u32);
             #[cfg(feature = "diagnostics")]
             crate::meshstat::read(
                 crate::meshstat::What::Index { format: v.format },
@@ -2875,6 +2890,10 @@ impl State {
         // SAFETY: a live buffer.
         if aligned && s.offset(address) + CBV_SPAN <= unsafe { s.buffer.GetDesc() }.Width {
             s.refresh(list, address, len);
+            list.note_buffer_read(
+                &s.buffer,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32,
+            );
             return Ok(gpu);
         }
         let mut input = CbvInput::at(list, address, len, Some(&s));

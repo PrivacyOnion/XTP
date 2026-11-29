@@ -5743,31 +5743,49 @@ pub(crate) fn copy(list: &HostList, dst: u64, src: u64, len: u64) -> bool {
     unsafe {
         if let Some(through) = &through {
             let b = &from.buffer;
-            list.list.ResourceBarrier(&[
-                uav_barrier(),
-                transition(b, common, source),
-                transition(through, common, dest),
-            ]);
+            let mut step1 = Vec::with_capacity(3);
+            step1.push(uav_barrier());
+            if let Some(barrier) = list.buffer_to(b, source) {
+                step1.push(barrier);
+            }
+            step1.push(transition(through, common, dest));
+            list.list.ResourceBarrier(&step1);
             list.list.CopyBufferRegion(through, 0, b, from_at, len);
-            list.list.ResourceBarrier(&[
-                transition(b, source, dest),
-                transition(through, dest, source),
-            ]);
+            let mut step2 = Vec::with_capacity(2);
+            if let Some(barrier) = list.buffer_to(b, dest) {
+                step2.push(barrier);
+            }
+            step2.push(transition(through, dest, source));
+            list.list.ResourceBarrier(&step2);
             list.list.CopyBufferRegion(b, at, through, 0, len);
-            list.list.ResourceBarrier(&[
-                transition(b, dest, common),
-                transition(through, source, common),
-            ]);
+            let mut step3 = Vec::with_capacity(2);
+            if let Some(barrier) = list.buffer_to(b, common) {
+                step3.push(barrier);
+            }
+            step3.push(transition(through, source, common));
+            list.list.ResourceBarrier(&step3);
         } else {
             let (a, b) = (&from.buffer, &to.buffer);
-            list.list.ResourceBarrier(&[
-                uav_barrier(),
-                transition(a, common, source),
-                transition(b, common, dest),
-            ]);
+            let mut before = Vec::with_capacity(3);
+            before.push(uav_barrier());
+            if let Some(barrier) = list.buffer_to(a, source) {
+                before.push(barrier);
+            }
+            if let Some(barrier) = list.buffer_to(b, dest) {
+                before.push(barrier);
+            }
+            list.list.ResourceBarrier(&before);
             list.list.CopyBufferRegion(b, at, a, from_at, len);
-            list.list
-                .ResourceBarrier(&[transition(a, source, common), transition(b, dest, common)]);
+            let mut after = Vec::with_capacity(2);
+            if let Some(barrier) = list.buffer_to(a, common) {
+                after.push(barrier);
+            }
+            if let Some(barrier) = list.buffer_to(b, common) {
+                after.push(barrier);
+            }
+            if !after.is_empty() {
+                list.list.ResourceBarrier(&after);
+            }
         }
     }
     true
@@ -5810,20 +5828,15 @@ pub(crate) fn write(list: &HostList, address: u64, value: u64, bytes: usize) -> 
     // SAFETY: an open list, a live buffer (kept until the list is reset)
     // and destinations inside it.
     unsafe {
-        list2.ResourceBarrier(&[
-            uav_barrier(),
-            transition(
-                b,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            ),
-        ]);
+        if let Some(barrier) = list.buffer_to(b, D3D12_RESOURCE_STATE_COPY_DEST) {
+            list2.ResourceBarrier(&[uav_barrier(), barrier]);
+        } else {
+            list2.ResourceBarrier(&[uav_barrier()]);
+        }
         list2.WriteBufferImmediate(params.len() as u32, params.as_ptr(), None);
-        list2.ResourceBarrier(&[transition(
-            b,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COMMON,
-        )]);
+        if let Some(barrier) = list.buffer_to(b, D3D12_RESOURCE_STATE_COMMON) {
+            list2.ResourceBarrier(&[barrier]);
+        }
     }
     true
 }
@@ -6974,6 +6987,51 @@ mod tests {
                 };
                 // SAFETY: `list` is open and `shadow.buffer` is live for the submission.
                 unsafe { list.list.IASetVertexBuffers(0, Some(&[vb])) };
+                list.close();
+                host.execute(&[&list]);
+                host.drain();
+            },
+        );
+    }
+
+    /// A carded buffer promoted to `VERTEX_AND_CONSTANT_BUFFER` by a draw's
+    /// vertex-buffer bind keeps surviving `shadow::write` and `shadow::copy` in
+    /// the same list without `ResourceBarrier` `Before` state mismatches.
+    #[test]
+    fn card_copy_and_write_after_vb_bind_survive_barrier_validation() {
+        let test = "shadow::tests::card_copy_and_write_after_vb_bind_survive_barrier_validation";
+        alone_with(
+            test,
+            &[
+                ("XTP_CARD_BUFFERS", "1"),
+                ("XTP_CARD_BUFFERS_MIN_KB", "64"),
+                ("XTP_CARD_BUFFERS_MB", "4"),
+                ("XTP_FRAMES_IN_FLIGHT", "1"),
+            ],
+            || {
+                let Some(gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                let host = gpu.host();
+                let _watched = crate::testgpu::watch(host);
+                let buf = crate::testgpu::TitleBuffer::new(128 << 10);
+                let shadow = buf.shadow();
+                assert!(shadow.carded());
+                let list = host.new_list().unwrap();
+                shadow.refresh(&list, buf.address(), 4096);
+                let vb = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(buf.address()),
+                    SizeInBytes: 256,
+                    StrideInBytes: 16,
+                };
+                // SAFETY: `list` is open and `shadow.buffer` is live for the submission.
+                unsafe { list.list.IASetVertexBuffers(0, Some(&[vb])) };
+                list.note_buffer_read(
+                    &shadow.buffer,
+                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32,
+                );
+                shadow.gpu_writes(&list, buf.address() + (1 << 16), 256);
+                assert!(copy(&list, buf.address(), buf.address() + 4096, 256));
                 list.close();
                 host.execute(&[&list]);
                 host.drain();

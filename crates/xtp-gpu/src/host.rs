@@ -1344,6 +1344,11 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// Tracks host buffer states within this open list (keyed by raw
+    /// `ID3D12Resource` pointer; `0` means `D3D12_RESOURCE_STATE_COMMON`), so
+    /// copy/write barriers emit the real `Before` state after earlier draws
+    /// implicitly promoted the buffer (e.g. to `VERTEX_AND_CONSTANT_BUFFER`).
+    buffer_states: Mutex<std::collections::HashMap<usize, u32>>,
     /// The list that runs those transitions just before this one.
     prelude: Mutex<Prelude>,
     /// What the list does with depth textures that have a colour twin, by
@@ -2030,6 +2035,7 @@ impl Host {
                 scratch: Mutex::default(),
                 query_resolves: Default::default(),
                 states: Mutex::default(),
+                buffer_states: Mutex::default(),
                 prelude: Mutex::new((prelude_allocator, prelude)),
                 twins: Mutex::default(),
                 twins_due: Default::default(),
@@ -3150,6 +3156,10 @@ impl HostList {
         self.decode_pipeline.store(false, Ordering::Relaxed);
         *self.clamps.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.buffer_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         // New ones: a submission in flight keeps its own (`Recorded`).
         *self.pipelines.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         self.writer.store(0, Ordering::Relaxed);
@@ -3165,6 +3175,58 @@ impl HostList {
             fail(format_args!("a host command list did not reset ({e})"));
         }
         crate::timestamps::open(self);
+    }
+
+    /// Records an implicit read promotion of `buffer` (such as
+    /// `VERTEX_AND_CONSTANT_BUFFER`, `INDEX_BUFFER`, or `SHADER_RESOURCE`) on
+    /// this open list so later explicit transition barriers name the true
+    /// `Before` state instead of assuming `COMMON`.
+    pub(crate) fn note_buffer_read(&self, buffer: &ID3D12Resource, read_bits: u32) {
+        let write_mask =
+            (D3D12_RESOURCE_STATE_COPY_DEST.0 | D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0) as u32;
+        let key = buffer.as_raw() as usize;
+        let mut states = self.buffer_states.lock().unwrap_or_else(|e| e.into_inner());
+        let state = states.entry(key).or_insert(0);
+        if (*state & write_mask) == 0 {
+            *state |= read_bits;
+        }
+    }
+
+    /// Returns a transition barrier moving `buffer` from its tracked state on
+    /// this list (`0` = `COMMON`) to `wanted`, or `None` if already in
+    /// `wanted`. Updates the tracked state to `wanted` (`0` when returning to
+    /// `COMMON`).
+    pub(crate) fn buffer_to(
+        &self,
+        buffer: &ID3D12Resource,
+        wanted: D3D12_RESOURCE_STATES,
+    ) -> Option<D3D12_RESOURCE_BARRIER> {
+        let key = buffer.as_raw() as usize;
+        let mut states = self.buffer_states.lock().unwrap_or_else(|e| e.into_inner());
+        let before = states.get(&key).copied().unwrap_or(0);
+        let after = wanted.0 as u32;
+        if before == after {
+            return None;
+        }
+        if after == 0 {
+            states.remove(&key);
+        } else {
+            states.insert(key, after);
+        }
+        Some(transition(
+            buffer,
+            D3D12_RESOURCE_STATES(before as i32),
+            wanted,
+        ))
+    }
+
+    /// Clears tracked buffer state for `buffer` after an external transition
+    /// back to `COMMON` (e.g. after `ClearUnorderedAccessView`).
+    pub(crate) fn note_buffer_common(&self, buffer: &ID3D12Resource) {
+        self.buffer_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(buffer.as_raw() as usize));
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this

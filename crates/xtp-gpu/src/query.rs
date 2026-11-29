@@ -106,8 +106,14 @@ impl ResolveBatch {
         let common = D3D12_RESOURCE_STATE_COMMON;
         let write = D3D12_RESOURCE_STATE_COPY_DEST;
         let read = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        let mut before = vec![uav_barrier(), transition(&self.dst, common, write)];
-        let mut after = vec![transition(&self.dst, write, common)];
+        let mut before = vec![uav_barrier()];
+        if let Some(barrier) = list.buffer_to(&self.dst, write) {
+            before.push(barrier);
+        }
+        let mut after = Vec::new();
+        if let Some(barrier) = list.buffer_to(&self.dst, common) {
+            after.push(barrier);
+        }
         match &self.source {
             Source::Occlusion(results) => {
                 list.keep(results);
@@ -138,7 +144,9 @@ impl ResolveBatch {
                     ),
                 }
             }
-            list.list.ResourceBarrier(&after);
+            if !after.is_empty() {
+                list.list.ResourceBarrier(&after);
+            }
         }
     }
 }
