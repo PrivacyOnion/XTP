@@ -184,6 +184,7 @@ pub(super) fn build_valu_cs_with_mode(body: &[u32], float_mode: u8) -> HostShade
         root_uavs: lowered.root_uavs,
         stride_table: lowered.stride_table,
         run_time_buffers: lowered.run_time_buffers,
+        table_slots: lowered.table_slots,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {

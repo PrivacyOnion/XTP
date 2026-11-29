@@ -389,6 +389,7 @@ fn vertex_shader(ps: &HostShader) -> HostShader {
         root_uavs: Vec::new(),
         stride_table: false,
         run_time_buffers: 0,
+        table_slots: Vec::new(),
     }
 }
 

@@ -1319,6 +1319,44 @@ mod tests {
     /// the range is no twin: its count comes from the view its entry says
     /// the range holds (`unused_descriptor`), and with no entry it stops
     /// (`emit::desc_data_tests`).
+    /// A descriptor loaded inside a range, past the last range start its
+    /// used-resource entry names (the shape of face-animation.md's §6: a
+    /// program whose blend-shape input's descriptor is loaded from dword
+    /// 16 of its table while the entry names dword 0): the lowering notes
+    /// the place (`Lowered::table_slots`), which the host's tables made
+    /// afresh count too, so the load reads the copy of the title's own
+    /// slot instead of whatever the next allocation put in the slot
+    /// behind the copied range — a face deformed for a frame.
+    #[test]
+    fn a_descriptor_loaded_past_the_last_named_start_counts_as_a_slot() {
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0020, // s_load_dwordx4 s[8:11], s[4:5], 0x20
+            0xF408_0302,
+            0xFA00_0040, // s_load_dwordx4 s[12:15], s[4:5], 0x40
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE030_2000,
+            0x8002_0200, // buffer_load_dword v2, v0, s[12:15], 0 idxen
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_2000,
+            0x8003_0200, // buffer_store_dword v2, v0, s[8:11], 0 idxen
+            S_ENDPGM,
+        ];
+        // Entries at dwords 0 and 8: the load's slot, dword 16, is past
+        // the last start.
+        let l = lowered(
+            &words,
+            vec![
+                entry(ResourceType::Srv, 0, 4, 4),
+                entry(ResourceType::Uav, 8, 4, 4),
+            ],
+        )
+        .unwrap();
+        assert_eq!(l.table_slots, [(0, 3)]);
+    }
+
     #[test]
     fn a_descriptor_read_as_data_takes_the_view_of_its_twin_load() {
         let twin = |offset: u32| {

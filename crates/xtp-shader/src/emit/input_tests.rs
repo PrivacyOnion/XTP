@@ -385,6 +385,7 @@ fn draw_pixels(ps: &HostShader) -> Option<Vec<[f32; 4]>> {
         root_uavs: vec![],
         stride_table: false,
         run_time_buffers: 0,
+        table_slots: Vec::new(),
     };
     let (root, pso) = host.pipeline(&vs, ps).unwrap();
     Some(

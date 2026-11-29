@@ -610,7 +610,10 @@ pub(crate) fn wave64_program(
 /// reads the runtime stride table (VIctory #193) and the buffers it reads
 /// through slots picked at run time.
 /// Version 3 ajoute la base XYZ des dispatches fractionnés.
-const MAGIC: &[u8; 4] = b"VSH4";
+/// Version 4 adds, per table, the places the program loads a descriptor at
+/// past the range starts its entries name (`HostShader::table_slots`):
+/// tables made afresh count those slots too.
+const MAGIC: &[u8; 4] = b"VSH5";
 /// A refusal's entry: this, then the text's length (little endian, 4 bytes),
 /// then a checksum of the text (4 bytes), then the error's text (UTF-8). The
 /// length tells a cut-short entry from a shorter error, and the checksum
@@ -727,6 +730,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
     word(&mut out, u32::from(s.stride_table));
     word(&mut out, u32::from(s.run_time_buffers));
     word(&mut out, s.group_base.unwrap_or(u32::MAX));
+    word(&mut out, s.table_slots.len() as u32);
+    for (slot, slots) in &s.table_slots {
+        word(&mut out, u32::from(*slot));
+        word(&mut out, *slots);
+    }
     out
 }
 
@@ -795,6 +803,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         n if n <= 60 && n.is_multiple_of(4) => Some(n),
         _ => return None,
     };
+    let n = r.word()? as usize;
+    let mut table_slots = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        table_slots.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         group_base,
         stage,
@@ -807,6 +820,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         stride_table,
         run_time_buffers,
+        table_slots,
     })
 }
 
@@ -883,6 +897,7 @@ mod tests {
             stride_table: true,
             run_time_buffers: 3,
             group_base: Some(12),
+            table_slots: vec![(1, 4)],
         }
     }
 

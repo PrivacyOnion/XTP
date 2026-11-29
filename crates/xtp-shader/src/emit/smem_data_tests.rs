@@ -85,6 +85,7 @@ fn build(words: &[u32]) -> HostShader {
         root_uavs: lowered.root_uavs,
         stride_table: lowered.stride_table,
         run_time_buffers: lowered.run_time_buffers,
+        table_slots: lowered.table_slots,
     };
     validate(&shader);
     shader
@@ -769,6 +770,7 @@ fn fullscreen_vs() -> HostShader {
         group_base: None,
         stride_table: false,
         run_time_buffers: 0,
+        table_slots: Vec::new(),
     }
 }
 

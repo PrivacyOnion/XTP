@@ -140,6 +140,7 @@ fn vertex_shader() -> HostShader {
         group_base: None,
         stride_table: false,
         run_time_buffers: 0,
+        table_slots: Vec::new(),
     }
 }
 

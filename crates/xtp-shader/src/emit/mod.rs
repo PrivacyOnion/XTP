@@ -444,6 +444,14 @@ pub struct HostShader {
     /// lane. No used-resource entry names such a slot, so the host makes and
     /// refreshes its views another way (`xtp-gpu`'s `XTP_RUN_TIME_VIEWS`).
     pub run_time_buffers: u8,
+    /// Per table root parameter (by its root signature slot): one past the
+    /// furthest slot of the table the program loads a descriptor from when
+    /// no used-resource entry names that slot (a load inside a range, past
+    /// its last start). The host counts these slots in its tables made
+    /// afresh too (`xtp-gpu`'s `draw.rs` `tables`), so such a load reads
+    /// the copy of the title's own slot, not whatever the next allocation
+    /// put in the slot behind the copied range.
+    pub table_slots: Vec<(u8, u32)>,
 }
 
 /// Whether buffers read by element with a stride known at translation are
@@ -1012,6 +1020,7 @@ pub fn emit_for(
         root_uavs: l.root_uavs,
         stride_table: l.stride_table,
         run_time_buffers: l.run_time_buffers,
+        table_slots: l.table_slots,
     })
 }
 
@@ -1300,6 +1309,7 @@ mod tests {
             root_uavs: Vec::new(),
             stride_table: false,
             run_time_buffers: 0,
+            table_slots: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1314,6 +1324,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 stride_table: false,
                 run_time_buffers: 0,
+                table_slots: Vec::new(),
             })
         };
         let ps = file("XTP_REF_PS", crate::HwStage::Ps).unwrap_or(ps);

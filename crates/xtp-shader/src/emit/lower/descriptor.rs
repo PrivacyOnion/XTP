@@ -172,6 +172,37 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Notes the place, in its table's slots, of the descriptor dword
+    /// `first` of what the scalar load at `load` reads. The host's tables
+    /// made afresh (`xtp-gpu`'s `draw.rs` `tables`) count their slots one
+    /// past the last range start the used-resource entries name; a
+    /// descriptor loaded inside a range, past that start, would read a
+    /// slot not copied — whatever the next allocation puts there (a face
+    /// deformed for a frame). The place's static part is a bound below
+    /// what a run-time part of the address adds; the run-time views cover
+    /// what a picked slot reads.
+    fn note_table_load(&mut self, load: Site, first: u8) {
+        let Some(a) = self.scalar.get(&load) else {
+            return;
+        };
+        self.note_table_place(a.param, a.offset.wrapping_add(4 * u32::from(first)));
+    }
+
+    /// [`Self::note_table_load`] from a table byte offset known whole.
+    fn note_table_place(&mut self, param: usize, byte: u32) {
+        let Some(rp) = self.x.native.layout.get(param) else {
+            return;
+        };
+        if rp.root != RootType::Table {
+            return;
+        }
+        let slots = byte / 32 + 1;
+        self.table_loads
+            .entry(rp.slot)
+            .and_modify(|n| *n = (*n).max(slots))
+            .or_insert(slots);
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     pub(super) fn handle(
         &mut self,
@@ -282,6 +313,10 @@ impl<'a> Lower<'a> {
         if args.iter().any(|arg| matches!(arg, Source::Phi { .. }))
             && let Some((param, offset)) = self.common_table_address(args)
         {
+            // The loads behind the phi are read through the rebuilt
+            // address alone: note the place here, their own loads make no
+            // handle of their own (`note_table_place`).
+            self.note_table_place(param, offset);
             let Val::I32(base) = self.user(param, 0) else {
                 return Err("a descriptor outside the heaps");
             };
@@ -605,6 +640,7 @@ impl<'a> Lower<'a> {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
+        self.note_table_load(load, first);
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Flat {
             addr: Some(Operand::Vector { reg, .. }),
@@ -679,7 +715,11 @@ impl<'a> Lower<'a> {
     ///
     /// The table's slots are those the host makes afresh (`draw.rs`
     /// `tables`): one per descriptor up to the last its root parameter's
-    /// used-resource entries name, the same entries the program has here.
+    /// used-resource entries name, and the places the program loads a
+    /// descriptor at past it (`Lowered::table_slots`, the host counts
+    /// them too, so a load inside a range past its last start reads the
+    /// copy of the title's own slot) — the same entries the program has
+    /// here.
     /// The descriptor's place in the table is `at` less the root
     /// parameter's address: the offset alone, bounded by the table's slots
     /// before any slot is formed of it. A title table (not marked) is left
@@ -713,6 +753,7 @@ impl<'a> Lower<'a> {
             .iter()
             .filter(|u| u.root == RootType::Table && u.slot == rp.slot)
             .map(|u| u.table_offset_dwords / 8 + 1)
+            .chain(self.table_loads.get(&rp.slot).copied())
             .max()
             .unwrap_or(1);
         let Val::I32(base) = self.user(at.param, 0) else {
@@ -769,6 +810,7 @@ impl<'a> Lower<'a> {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
+        self.note_table_load(load, first);
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,

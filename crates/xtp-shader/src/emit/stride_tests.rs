@@ -143,6 +143,7 @@ fn host_shader(mut l: super::lower::Lowered) -> HostShader {
         root_uavs: l.root_uavs,
         stride_table: l.stride_table,
         run_time_buffers: l.run_time_buffers,
+        table_slots: l.table_slots,
     }
 }
 
@@ -799,6 +800,7 @@ fn known_strides_read_raw_views_with_xtp_raw_structured() {
         root_uavs: plain.root_uavs,
         stride_table: false,
         run_time_buffers: plain.run_time_buffers,
+        table_slots: plain.table_slots,
     };
     // With the table: its raw views (each slot's own here), stride 16.
     let table = {
@@ -821,6 +823,7 @@ fn known_strides_read_raw_views_with_xtp_raw_structured() {
             root_uavs: l.root_uavs,
             stride_table: true,
             run_time_buffers: l.run_time_buffers,
+            table_slots: l.table_slots,
         }
     };
     let own = |slot| StrideEntry {
@@ -861,6 +864,11 @@ fn known_strides_read_raw_views_with_xtp_raw_structured() {
 /// remapped) is not: its slots are the title's own, past the entries too.
 /// Whether a table is remapped is its base's, before an index large enough
 /// to wrap the 32-bit address is added (Codex review of a090f22, point 1).
+/// A place the program loads a descriptor at counts as a slot of its own
+/// (`Lowered::table_slots`): the constant shader loads A[2], so the host
+/// makes A a third slot and A[2] reads its own copy, not B's first slot;
+/// the index-known-when-it-runs shader's loads all sit inside the named
+/// ranges, so its A[2] is still nowhere.
 #[test]
 fn remapped_tables_are_read_inside_their_own_slots() {
     // The table: an unordered view at dword 0 (A[0]), a shader view at
@@ -904,16 +912,26 @@ fn remapped_tables_are_read_inside_their_own_slots() {
             host_shader(lowered_using(&constant, used(), ONE_THREAD, TABLE).unwrap()),
         ),
     ];
-    let (a, b): (Vec<u32>, Vec<u32>) = ((100..164).collect(), (200..264).collect());
-    // Table A in slots 0 and 1, table B after it in slots 2 and 3, as the
-    // host makes adjacent remapped tables; the raw views of A[1] and B[0]
-    // in slots 4 and 5.
-    let (raw_a, entry_a) = raw_view_of(1, 4, (0, 16, 16));
-    let (raw_b, entry_b) = raw_view_of(2, 5, (0, 16, 16));
+    let (a, b, c): (Vec<u32>, Vec<u32>, Vec<u32>) = (
+        (100..164).collect(),
+        (200..264).collect(),
+        (300..364).collect(),
+    );
+    // Table A in slots 0, 1 and 2 — the constant shader loads A[2], and
+    // the host counts the places its program loads a descriptor at, so
+    // A[2] is its own slot — and table B after it in slots 3 and 4; the
+    // raw views of A[1], A[2] and B[0] in slots 5, 6 and 7.
+    let (raw_a, entry_a) = raw_view_of(1, 5, (0, 16, 16));
+    let (raw_c, entry_c) = raw_view_of(2, 6, (0, 16, 16));
+    let (raw_b, entry_b) = raw_view_of(3, 7, (0, 16, 16));
     let views = [
         View::RawUav(4),
         View::Buffer {
             data: &a,
+            stride: Stride::Structured(16),
+        },
+        View::Buffer {
+            data: &c,
             stride: Stride::Structured(16),
         },
         View::Buffer {
@@ -922,6 +940,7 @@ fn remapped_tables_are_read_inside_their_own_slots() {
         },
         View::RawUav(4),
         raw_a,
+        raw_c,
         raw_b,
     ];
     let out = StrideEntry {
@@ -933,14 +952,16 @@ fn remapped_tables_are_read_inside_their_own_slots() {
     let entries = [
         out,
         entry_a,
+        entry_c,
         entry_b,
+        StrideEntry::NONE,
         StrideEntry::NONE,
         StrideEntry::NONE,
         StrideEntry::NONE,
     ];
     let remapped = super::REMAPPED_SLOT << 5;
     // [1, 4] of 16-byte elements: dword 5.
-    let (of_a, of_b) = (a[5], b[5]);
+    let (of_a, of_c) = (a[5], c[5]);
     let (_one, hosts) = hosts();
     for (name, host) in &hosts {
         for (how, cs) in &shaders {
@@ -977,14 +998,18 @@ fn remapped_tables_are_read_inside_their_own_slots() {
                 );
                 assert_eq!(
                     read(1, 0),
-                    of_b,
+                    of_c,
                     "a title table's array goes on, {how} on {name}"
                 );
             } else {
-                assert_eq!(read(0, remapped), 0, "A[2] is not B[0], {how} on {name}");
+                assert_eq!(
+                    read(0, remapped),
+                    of_c,
+                    "the loaded A[2] is A's own slot, {how} on {name}"
+                );
                 assert_eq!(
                     read(0, 0),
-                    of_b,
+                    of_c,
                     "a title table's array goes on, {how} on {name}"
                 );
             }
@@ -996,9 +1021,11 @@ fn remapped_tables_are_read_inside_their_own_slots() {
 /// nested joins (A and B join before meeting C) is rebuilt from the table's
 /// address at the last join (`phi_heap_index`, 631657d). Read through the
 /// stride table, that rebuilt slot is bounded by its remapped table's own
-/// slots as a single load's is: A[2] of a remapped A of two slots is not
-/// the next table's B[0] (it read B[5] = 205); A[1] is A's, and a title
-/// table's array goes on.
+/// slots as a single load's is. A[2] is a place the program loads a
+/// descriptor at on every path, so the host makes A a third slot and
+/// A[2] reads its own copy (`Lowered::table_slots`), not the next table's
+/// B[0] (it read B[5] = 205); A[1] is A's, and a title table's array goes
+/// on.
 #[test]
 fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
     // The table: A[0] an unordered view, A[1] a shader view (two slots).
@@ -1043,16 +1070,26 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
     }
     let past = host_shader(lowered_using(past, used(), ONE_THREAD, TABLE).unwrap());
     let inside = host_shader(lowered_using(&inside, used(), ONE_THREAD, TABLE).unwrap());
-    let (a, b): (Vec<u32>, Vec<u32>) = ((100..164).collect(), (200..264).collect());
+    let (a, b, c): (Vec<u32>, Vec<u32>, Vec<u32>) = (
+        (100..164).collect(),
+        (200..264).collect(),
+        (300..364).collect(),
+    );
     // As in `remapped_tables_are_read_inside_their_own_slots`: A in slots
-    // 0 and 1, B after it in slots 2 and 3, the raw views of A[1] and B[0]
-    // in slots 4 and 5.
-    let (raw_a, entry_a) = raw_view_of(1, 4, (0, 16, 16));
-    let (raw_b, entry_b) = raw_view_of(2, 5, (0, 16, 16));
+    // 0, 1 and 2 (the past shader loads A[2], the host counts the place),
+    // B after it in slots 3 and 4, the raw views of A[1], A[2] and B[0]
+    // in slots 5, 6 and 7.
+    let (raw_a, entry_a) = raw_view_of(1, 5, (0, 16, 16));
+    let (raw_c, entry_c) = raw_view_of(2, 6, (0, 16, 16));
+    let (raw_b, entry_b) = raw_view_of(3, 7, (0, 16, 16));
     let views = [
         View::RawUav(4),
         View::Buffer {
             data: &a,
+            stride: Stride::Structured(16),
+        },
+        View::Buffer {
+            data: &c,
             stride: Stride::Structured(16),
         },
         View::Buffer {
@@ -1061,6 +1098,7 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
         },
         View::RawUav(4),
         raw_a,
+        raw_c,
         raw_b,
     ];
     let out = StrideEntry {
@@ -1072,14 +1110,16 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
     let entries = [
         out,
         entry_a,
+        entry_c,
         entry_b,
+        StrideEntry::NONE,
         StrideEntry::NONE,
         StrideEntry::NONE,
         StrideEntry::NONE,
     ];
     let remapped = super::REMAPPED_SLOT << 5;
     // [1, 4] of 16-byte elements: dword 5.
-    let (of_a, of_b) = (a[5], b[5]);
+    let (of_a, of_c) = (a[5], c[5]);
     let (_one, hosts) = hosts();
     for (name, host) in &hosts {
         let read = |cs: &HostShader, path: u32, table: u32| {
@@ -1088,8 +1128,8 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
         for path in 0..3 {
             assert_eq!(
                 read(&past, path, remapped),
-                0,
-                "A[2] is not B[0], path {path} on {name}"
+                of_c,
+                "the loaded A[2] is A's own slot, path {path} on {name}"
             );
         }
         assert_eq!(
@@ -1099,7 +1139,7 @@ fn nested_joins_read_a_remapped_table_inside_its_own_slots() {
         );
         assert_eq!(
             read(&past, 2, 0),
-            of_b,
+            of_c,
             "a title table's array goes on, on {name}"
         );
     }

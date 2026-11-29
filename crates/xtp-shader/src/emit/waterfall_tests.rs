@@ -94,6 +94,7 @@ fn build_with(words: &[u32], buffers: bool, nonuniform_handles: u32) -> HostShad
         root_uavs: lowered.root_uavs,
         stride_table: lowered.stride_table,
         run_time_buffers: lowered.run_time_buffers,
+        table_slots: lowered.table_slots,
     };
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
         Ok(mut v) => v

@@ -950,6 +950,7 @@ pub(in crate::pipeline) mod tests {
                 root_uavs: vec![],
                 stride_table: false,
                 run_time_buffers: 0,
+                table_slots: vec![],
             };
             edit(&mut host);
             super::super::Translated {

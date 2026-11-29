@@ -303,6 +303,7 @@ fn lower_with(body: &[u32], vgprs: u16) -> Result<HostShader, ShaderError> {
         root_uavs: lowered.root_uavs,
         stride_table: lowered.stride_table,
         run_time_buffers: lowered.run_time_buffers,
+        table_slots: lowered.table_slots,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();

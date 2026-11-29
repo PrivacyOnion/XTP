@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -1628,7 +1629,7 @@ impl State {
             let t = stage.translated();
             #[cfg(feature = "diagnostics")]
             crate::frameprobe::begin(&stage.shader.hash);
-            let made = self.tables(list, &t.used, compute)?;
+            let made = self.tables(list, &t.used, &t.host.table_slots, compute)?;
             // Decoding binds a compute PSO and root signature. Restore the descriptor
             // tables before setting the compute stage's root arguments.
             if list.decode_pipeline.swap(false, Ordering::Relaxed) {
@@ -3527,9 +3528,29 @@ impl State {
         &mut self,
         list: &HostList,
         used: &[UsedResource],
+        table_slots: &[(u8, u32)],
         compute: bool,
     ) -> Result<Vec<(u8, u32)>, &'static str> {
         let tables = |u: &&UsedResource| u.root == RootType::Table;
+        // Per table slot: the furthest dword of the table anything names —
+        // a used-resource entry's range start, or a descriptor the program
+        // loads there (`HostShader::table_slots`). A load inside a range,
+        // past its last start, reads a slot no entry names: counting the
+        // places it loads at too, it reads the copy of the title's own
+        // slot, not whatever the next allocation puts in the one behind
+        // the copied range (a face deformed for a frame).
+        let mut ends: BTreeMap<u8, u32> = BTreeMap::new();
+        for u in used.iter().filter(tables) {
+            ends.entry(u.slot)
+                .and_modify(|d| *d = (*d).max(u.table_offset_dwords))
+                .or_insert(u.table_offset_dwords);
+        }
+        for (slot, slots) in table_slots {
+            let dword = slots.saturating_sub(1) * 8;
+            ends.entry(*slot)
+                .and_modify(|d| *d = (*d).max(dword))
+                .or_insert(dword);
+        }
         let mut fresh: Vec<u8> = used
             .iter()
             .filter(tables)
@@ -3539,14 +3560,14 @@ impl State {
         // Tables reaching past a host heap smaller than the title's (the
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
         // title's slots there have no host slot of their own.
-        for u in used.iter().filter(tables) {
-            if fresh.contains(&u.slot) {
+        for (&slot, &dword) in &ends {
+            if fresh.contains(&slot) {
                 continue;
             }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
-            let end = table + u64::from(u.table_offset_dwords) * 4;
+            let end = table + u64::from(dword) * 4;
             let Some(heap) = self.heap_of(table) else {
                 continue;
             };
@@ -3554,7 +3575,7 @@ impl State {
                 continue;
             };
             if index >= host.count() {
-                fresh.push(u.slot);
+                fresh.push(slot);
             }
         }
         fresh.sort_unstable();
@@ -3580,11 +3601,7 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let n = entries
-                .iter()
-                .map(|u| u.table_offset_dwords / 8 + 1)
-                .max()
-                .unwrap_or(1);
+            let n = ends.get(&slot).map_or(1, |&d| d / 8 + 1);
             // The table and what its entries hold (record words).
             let key = {
                 use std::hash::{Hash, Hasher};
@@ -5734,7 +5751,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             heaps(&mut state, l);
             // The program's table, read as a draw reads it.
             state.set_table(true, 1, title.start);
-            state.tables(l, &used, true).unwrap();
+            state.tables(l, &used, &[], true).unwrap();
             if pass {
                 state.heap_textures(l);
             }
@@ -5906,7 +5923,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             let mut state = state(heap.this);
             heaps(&mut state, l);
             state.set_table(true, 1, title.start);
-            state.tables(l, &used, true).unwrap();
+            state.tables(l, &used, &[], true).unwrap();
             if pass {
                 state.heap_textures(l);
             }
@@ -6937,7 +6954,7 @@ void main(uint3 id : SV_DispatchThreadID) {{
             let desc = [address as u32, (address >> 32) as u32, bytes, 0];
             crate::descriptor::create_cbv(std::ptr::null(), &desc, handle);
             state.set_table(true, 0, handle);
-            let made = state.tables(&list, &used, true).unwrap();
+            let made = state.tables(&list, &used, &[], true).unwrap();
             assert_eq!(made.len(), 1);
             (made[0].1 / 32) & !xtp_shader::emit::REMAPPED_SLOT
         };
@@ -6990,6 +7007,74 @@ void main(uint3 id : SV_DispatchThreadID) {{
         assert_eq!(got, want);
     }
 
+    /// A table made afresh counts the slots its program loads a descriptor
+    /// at (`HostShader::table_slots`), past the last range start its
+    /// used-resource entries name: a load inside a range reads the copy of
+    /// the title's own slot, not whatever the next allocation put in the
+    /// slot behind the copied range (face-animation.md §6, a face
+    /// deformed for a frame).
+    #[test]
+    fn a_table_made_afresh_counts_the_slots_a_shader_loads_a_descriptor_at() {
+        let test =
+            "draw::tests::a_table_made_afresh_counts_the_slots_a_shader_loads_a_descriptor_at";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let list = host.new_list().unwrap();
+        let heap = TestHeap::views(16);
+        let title = crate::descriptor::heap(heap.0);
+        let views = title.host().unwrap();
+        let mut state = state(heap.0);
+        heaps(&mut state, &list);
+        // One entry, at dword 0: alone it counts one slot. The program
+        // loads a descriptor from dword 16 (slot 2).
+        let used = [UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            slot: 0,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+        }];
+        let table_slots = [(0u8, 3u32)];
+        // The entry's constant at slot 0, and a texture the program loads
+        // the descriptor of at slot 2.
+        let src = TitleBuffer::new(1 << 12);
+        let texture = TitleBuffer::new(1 << 12);
+        let cbv = [src.address() as u32, (src.address() >> 32) as u32, 256, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &cbv, title.start);
+        let srv = |count, stride| {
+            let mut w = [0u32; 10];
+            (w[0], w[1], w[2], w[6], w[7], w[8]) = (0, 1, 0x1688, count, stride, 0);
+            w
+        };
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            texture.resource(),
+            &srv(64, 16),
+            title.start + 2 * 32,
+        );
+        state.set_table(true, 0, title.start);
+        let before = views.dynamic_use().0;
+        // What the entries alone count: one slot, the loaded one behind it.
+        state.tables(&list, &used, &[], true).unwrap();
+        assert_eq!(views.dynamic_use().0 - before, 1);
+        // The loaded slot is copied too: three slots, not the entry's one.
+        let made = state.tables(&list, &used, &table_slots, true).unwrap();
+        assert_eq!(made.len(), 1);
+        assert_eq!(views.dynamic_use().0 - before, 4);
+        // Slot 2 of the fresh table views the texture the title recorded
+        // there (a slot not copied would give the next allocation's).
+        let first = (made[0].1 / 32) & !xtp_shader::emit::REMAPPED_SLOT;
+        assert!(
+            views.kept_resource(first + 2).is_some(),
+            "the loaded slot's view"
+        );
+    }
+
     /// A table's constant view reads its title bytes, then zeros to its
     /// 256-byte end (the console reads zeros past a view's size), not what
     /// earlier work left in the list's memory: in scratch memory filled at
@@ -7037,7 +7122,7 @@ void main(uint3 id : SV_DispatchThreadID) {{
             let desc = [address as u32, (address >> 32) as u32, bytes, 0];
             crate::descriptor::create_cbv(std::ptr::null(), &desc, handle);
             state.set_table(true, 0, handle);
-            let made = state.tables(&list, &used, true).unwrap();
+            let made = state.tables(&list, &used, &[], true).unwrap();
             assert_eq!(made.len(), 1);
             (made[0].1 / 32) & !xtp_shader::emit::REMAPPED_SLOT
         };
@@ -7134,14 +7219,14 @@ void main(uint3 id : SV_DispatchThreadID) {{
         // The root copy includes this newer write beyond the table's CBV.
         src.shadow().gpu_writes(l, address + 256, 4);
         let original = state.root_cbv(l, address).unwrap();
-        let table = state.tables(l, &used, true).unwrap();
+        let table = state.tables(l, &used, &[], true).unwrap();
         let slots = title.host().unwrap().dynamic_use().0;
         assert_eq!(slots, 300);
         let kernel = Kernel::new(gpu.host());
         for _ in 0..8 {
             kernel.dispatch(l, Pass::Fill, address, address + CBV_SPAN);
             assert_eq!(state.root_cbv(l, address), Ok(original));
-            assert_eq!(state.tables(l, &used, true).unwrap(), table);
+            assert_eq!(state.tables(l, &used, &[], true).unwrap(), table);
         }
         assert_eq!(title.host().unwrap().dynamic_use().0, slots);
         assert_eq!(state.own.copied, CBV_SPAN);
@@ -7152,7 +7237,7 @@ void main(uint3 id : SV_DispatchThreadID) {{
         l.begin_shader_outputs();
         src.shadow().gpu_writes(l, address, 4);
         assert_eq!(state.root_cbv(l, address), Ok(original));
-        assert_eq!(state.tables(l, &used, true).unwrap(), table);
+        assert_eq!(state.tables(l, &used, &[], true).unwrap(), table);
         l.end_shader_outputs(true);
         assert_eq!(
             state.root_cbv(l, address),
@@ -7160,7 +7245,7 @@ void main(uint3 id : SV_DispatchThreadID) {{
         );
         let before = state.recording.checkpoint();
         assert_eq!(
-            state.with_bind_descriptors(|s| s.tables(l, &used, true).map(|_| ())),
+            state.with_bind_descriptors(|s| s.tables(l, &used, &[], true).map(|_| ())),
             Err("could not copy a CBV on the GPU")
         );
         assert_eq!(
@@ -7694,6 +7779,7 @@ float4 ps(V v) : SV_Target { return v.color; }
                     root_uavs: vec![],
                     stride_table: false,
                     run_time_buffers: 0,
+                    table_slots: Vec::new(),
                 },
             )
         };
@@ -7809,6 +7895,7 @@ float4 ps(V v) : SV_Target { return v.color; }
                     root_uavs: vec![],
                     stride_table: false,
                     run_time_buffers: 0,
+                    table_slots: Vec::new(),
                 },
             )
         };
@@ -8672,7 +8759,7 @@ float4 ps(V v) : SV_Target { return v.color; }
         heaps(&mut state, l);
         state.set_table(true, 1, title.start);
         let made = state
-            .tables(l, &used_with_fallback, true)
+            .tables(l, &used_with_fallback, &[], true)
             .expect("bind ambient table");
 
         let program = Program {
