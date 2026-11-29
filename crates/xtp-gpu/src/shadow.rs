@@ -437,9 +437,74 @@ impl Before {
 static SUBMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A new submission's number (higher than any before), taken as its
-/// preparation starts.
+/// preparation starts. Every 64th one sweeps the cold loose windows
+/// ([`evict_cold`]).
 pub(crate) fn submission() -> u64 {
-    SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1
+    let now = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    if now.is_multiple_of(SWEEP_EVERY) {
+        evict_cold(now);
+    }
+    now
+}
+
+/// Sweeps the cold loose windows ([`evict_cold`]) every this many
+/// submissions.
+const SWEEP_EVERY: u64 = 64;
+
+/// The least a set `XTP_SHADOW_COLD_FRAMES` may ask, so that a typo does
+/// not evict a window every other submission.
+const MIN_COLD: u64 = 16;
+
+/// The submissions a loose window is left alone for, once per process:
+/// `XTP_SHADOW_COLD_FRAMES` or 600 (about 10 s of frames at 60 fps); `0`
+/// turns eviction off.
+fn cold_frames() -> u64 {
+    static COLD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *COLD.get_or_init(|| {
+        std::env::var("XTP_SHADOW_COLD_FRAMES")
+            .ok()
+            .and_then(|asked| asked.parse::<u64>().ok())
+            .map_or(600, |cold| if cold == 0 { 0 } else { cold.max(MIN_COLD) })
+    })
+}
+
+/// Drops the loose windows ([`loose`]) nothing has looked up for
+/// `cold_frames()` submissions and that nothing else holds: no list step or
+/// pending submission keeps a window's `Arc` then (each is released once
+/// its submission has finished on the host fence), so a sole owner in
+/// [`LOOSE`] is in no flight anywhere, on the GPU included. A window asked
+/// for again is copied again from title memory; its write-watch restarts
+/// empty, as if it had just been made.
+fn evict_cold(now: u64) {
+    let cold = cold_frames();
+    if cold == 0 {
+        return;
+    }
+    let dropped: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock, so that no thread finds a window to clone between
+        // the strong count and the removal.
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, shadow)| {
+                let last = shadow.looked[0].load(Ordering::Relaxed);
+                // 0: not looked up since it was made; as cold as it gets.
+                last == 0 || now.saturating_sub(last) >= cold
+            })
+            .filter(|(_, shadow)| Arc::strong_count(shadow) == 1)
+            .map(|(key, _)| *key)
+            .collect();
+        keys.iter().filter_map(|key| map.remove(key)).collect()
+    };
+    if !dropped.is_empty() {
+        tracing::debug!(
+            windows = dropped.len(),
+            mib = dropped.iter().map(|s| s.len).sum::<u64>() >> 20,
+            "cold loose windows evicted"
+        );
+    }
+    // Dropped with the lock released: a `Shadow` frees a GPU resource.
+    drop(dropped);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -962,15 +1027,16 @@ impl Shadow {
                 add(C::BackCompared, (to - from) as u64);
                 // By kind of copy, to tell which would gain from the card:
                 // windows of loose memory, then title buffers by size.
-                let kind = if self.start.is_multiple_of(WINDOW) && self.len.is_multiple_of(WINDOW) {
-                    C::BackComparedLoose
-                } else if self.len < 1 << 20 {
-                    C::BackComparedSmall
-                } else if self.len < card_limits().0 {
-                    C::BackComparedMid
-                } else {
-                    C::BackComparedBig
-                };
+                let kind =
+                    if self.start.is_multiple_of(window()) && self.len.is_multiple_of(window()) {
+                        C::BackComparedLoose
+                    } else if self.len < 1 << 20 {
+                        C::BackComparedSmall
+                    } else if self.len < card_limits().0 {
+                        C::BackComparedMid
+                    } else {
+                        C::BackComparedBig
+                    };
                 add(kind, (to - from) as u64);
             }
             // Pages now equal to title memory are current in the copy, so
@@ -5643,8 +5709,9 @@ pub(crate) fn existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
         Some(entry) => entry.shadow.clone(),
         None => {
             drop(map);
-            let start = address & !(WINDOW - 1);
-            let len = end.next_multiple_of(WINDOW) - start;
+            let win = window();
+            let start = address & !(win - 1);
+            let len = end.next_multiple_of(win) - start;
             let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
             let shadow = map.get(&(start, len)).cloned();
             drop(map);
@@ -5843,17 +5910,44 @@ pub(crate) fn write(list: &HostList, address: u64, value: u64, bytes: usize) -> 
 
 /// Titles also use memory outside any buffer object as GPU memory (BTP 6's
 /// interface vertices, from its own allocator). Such memory
-/// gets copies of the aligned windows it touches.
-/// shortcut: copies of windows are never freed; key them to the title's
-/// allocations if memory use grows.
-const WINDOW: u64 = 4 << 20;
+/// gets copies of the aligned windows it touches. Cold windows are evicted
+/// by [`evict_cold`]; one asked for again is copied again from title
+/// memory, whose CPU writes and copy-backs are all a copy ever reflects.
+///
+/// The window size, once per process ([`window`]): `XTP_SHADOW_WINDOW_KIB`,
+/// or 1 MiB. One MiB windows hold what the world's lookups touch at about
+/// half the 4 MiB cost (`loose_use` counts both); a smaller one holds more
+/// windows in [`LOOSE`] and copies in smaller pieces.
+/// The loose window size in bytes, at most 4 MiB (`XTP_SHADOW_WINDOW_KIB`'s
+/// cap).
+fn window() -> u64 {
+    static WINDOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| window_for(std::env::var("XTP_SHADOW_WINDOW_KIB").ok().as_deref()))
+}
+
+/// The window size in bytes for a `XTP_SHADOW_WINDOW_KIB` value in KiB:
+/// rounded down to a power of two within 256 KiB to 4 MiB; unset, empty or
+/// unreadable: 1 MiB, or the 4 MiB the copies always held under test, as
+/// the tests count on it (a child process of [`alone_with`] still gets the
+/// variable's size).
+fn window_for(asked: Option<&str>) -> u64 {
+    const MIN_KIB: u64 = 256;
+    const MAX_KIB: u64 = 4 << 10;
+    let default = if cfg!(test) { MAX_KIB } else { 1 << 10 };
+    let kib = asked
+        .and_then(|asked| asked.parse::<u64>().ok())
+        .filter(|kib| *kib > 0)
+        .map_or(default, |kib| kib.clamp(MIN_KIB, MAX_KIB));
+    1 << (63 - (kib << 10).leading_zeros())
+}
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
 fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
-    let start = address & !(WINDOW - 1);
-    let len = end.next_multiple_of(WINDOW) - start;
+    let win = window();
+    let start = address & !(win - 1);
+    let len = end.next_multiple_of(win) - start;
     let found = LOOSE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -5949,7 +6043,7 @@ pub(crate) fn loose_use() -> String {
     let bytes: u64 = copies.iter().map(|c| c.1).sum();
     let (wide, wide_bytes) = copies
         .iter()
-        .filter(|c| c.1 > WINDOW)
+        .filter(|c| c.1 > window())
         .fold((0, 0), |(n, b), c| (n + 1, b + c.1));
     let mut ranges: Vec<(u64, u64)> = copies.iter().map(|c| (c.0, c.0 + c.1)).collect();
     ranges.sort_unstable();
@@ -5974,7 +6068,7 @@ pub(crate) fn loose_use() -> String {
     let in_blocks = |size: u64, refreshed: bool| -> u64 {
         copies
             .iter()
-            .filter(|c| c.1 == WINDOW)
+            .filter(|c| c.1 == window())
             .map(|c| blocks_bytes(if refreshed { c.5 } else { c.4 }, size))
             .sum()
     };
@@ -6039,14 +6133,14 @@ mod tests {
     use super::*;
 
     /// Title memory as the runtime reserves it, write-watched and touched:
-    /// `len` bytes at the start of a 4 MiB window of their own (one loose
-    /// host copy, [`find`]). Never freed: the copy outlives the test.
+    /// `len` bytes at the start of a window of their own (one loose host
+    /// copy, [`find`]). Never freed: the copy outlives the test.
     pub(super) fn watched(len: usize) -> usize {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-        let window = WINDOW as usize;
+        let window = window() as usize;
         assert!(len <= window);
         // SAFETY: a fresh reservation of our own.
         let base = unsafe {
@@ -6285,7 +6379,8 @@ mod tests {
 
     /// A window copy notes its lookups for the memory line: the submission
     /// that last looked it up and the offsets they reached, from the one
-    /// that made it and those that found it made.
+    /// that made it and those that found it made. On 4 MiB windows, as
+    /// tests hold ([`window_for`]): its lookups reach past 2 MiB.
     #[test]
     fn window_copies_note_their_lookups() {
         let test = "shadow::tests::window_copies_note_their_lookups";
@@ -6297,7 +6392,7 @@ mod tests {
         let shadow = find(window + 0x40, 0x40).expect("a window copy");
         let again = existing(window + 0x100, 0x10).expect("the same copy");
         assert!(Arc::ptr_eq(&shadow, &again));
-        assert_eq!((shadow.start, shadow.len), (window, WINDOW));
+        assert_eq!((shadow.start, shadow.len), (window, 4 << 20));
         let far = existing(window + 0x2F_0000, 0x2_0000).expect("the same copy");
         assert!(Arc::ptr_eq(&shadow, &far));
         shadow.note_refreshed(window + 0x10_0000, 0x1000);
@@ -6313,6 +6408,91 @@ mod tests {
         assert_eq!(refreshed, 1 << 16, "a refresh's blocks apart");
         let line = loose_use();
         assert!(line.contains(" copies, "), "{line}");
+    }
+
+    /// The window size for a `XTP_SHADOW_WINDOW_KIB` value: 1 MiB unset or
+    /// unreadable outside tests (4 MiB under test, as the copies always
+    /// held), 256 KiB to 4 MiB otherwise, rounded down to a power of two.
+    #[test]
+    fn the_window_size_follows_its_variable() {
+        assert_eq!(window_for(None), 4 << 20, "tests keep the old default");
+        assert_eq!(window_for(Some("")), 4 << 20);
+        assert_eq!(window_for(Some("later")), 4 << 20);
+        assert_eq!(window_for(Some("0")), 4 << 20);
+        assert_eq!(window_for(Some("4096")), 4 << 20);
+        assert_eq!(window_for(Some("8192")), 4 << 20, "capped at 4 MiB");
+        assert_eq!(window_for(Some("1024")), 1 << 20);
+        assert_eq!(window_for(Some("256")), 256 << 10);
+        assert_eq!(window_for(Some("128")), 256 << 10, "floored at 256 KiB");
+        assert_eq!(window_for(Some("300")), 256 << 10, "a power of two below");
+        assert_eq!(window_for(Some("3000")), 2 << 20, "a power of two below");
+    }
+
+    /// A cold loose window is evicted once nothing holds it, kept while a
+    /// copy of it is still about, and copied again when asked for. In a
+    /// process of its own: [`LOOSE`] is shared, and the sweep would see
+    /// other tests' windows.
+    #[test]
+    fn cold_lone_windows_are_evicted() {
+        let test = "shadow::tests::cold_lone_windows_are_evicted";
+        alone(test, || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let base = watched(PAGE) as u64;
+            let shadow = find(base + 0x40, 0x40).expect("a window copy");
+            let key = (shadow.start, shadow.len);
+            assert_eq!(shadow.len, window(), "one window of the current size");
+            // As cold as it gets: last looked up at submission 1.
+            shadow.looked[0].store(1, Ordering::Relaxed);
+            let gone = cold_frames().max(MIN_COLD) + 1;
+            evict_cold(gone);
+            let held = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(held.contains_key(&key), "kept while a copy is held");
+            drop(held);
+            drop(shadow);
+            evict_cold(gone);
+            assert!(
+                !LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key),
+                "dropped once cold and lone"
+            );
+            // A fresh window stays: its last lookup is this submission (a
+            // lookup before any `submission()` numbers 0, as good as cold).
+            let now = submission();
+            let again = find(base + 0x40, 0x40).expect("a copy again");
+            assert_eq!((again.start, again.len), key, "copied again, same key");
+            assert_eq!(
+                again.looked[0].load(Ordering::Relaxed),
+                now,
+                "looked up at the submission that asked"
+            );
+            evict_cold(now);
+            assert!(
+                LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key),
+                "kept while looked up recently"
+            );
+        });
+    }
+
+    /// `XTP_SHADOW_WINDOW_KIB` sizes the windows from the start, in a
+    /// process of its own: the size is read once.
+    #[test]
+    fn the_window_size_variable_sizes_the_windows() {
+        let test = "shadow::tests::the_window_size_variable_sizes_the_windows";
+        alone_with(test, &[("XTP_SHADOW_WINDOW_KIB", "256")], || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let base = watched(PAGE) as u64;
+            let shadow = find(base + 0x40, 0x40).expect("a window copy");
+            assert_eq!(shadow.len, 256 << 10, "the variable's window size");
+        });
     }
 
     /// Many smaller buffers may end before a lookup into an older heap.
@@ -8860,8 +9040,8 @@ mod tests {
                 return;
             };
             // A window of a view's own: one loose host copy.
-            let mapped = view(2 * WINDOW as usize);
-            let window = mapped.next_multiple_of(WINDOW as usize);
+            let mapped = view(2 * window() as usize);
+            let window = mapped.next_multiple_of(window() as usize);
             let shadow = find(window as u64, (3 * PAGE) as u64).expect("a host copy");
             let (from, len) = (window + 0x100, 2 * PAGE);
             set_title(window, 3 * PAGE, 0x11);
@@ -8940,8 +9120,8 @@ mod tests {
             let Some(_gpu) = crate::testgpu::device(test) else {
                 return;
             };
-            let mapped = view(2 * WINDOW as usize);
-            let window = mapped.next_multiple_of(WINDOW as usize);
+            let mapped = view(2 * window() as usize);
+            let window = mapped.next_multiple_of(window() as usize);
             let shadow = find(window as u64, (3 * PAGE) as u64).expect("a host copy");
             let len = 3 * PAGE;
             shadow.update(window, len);
@@ -9121,7 +9301,7 @@ mod tests {
         const LEN: usize = 64 << 20;
         const SUBMISSIONS: usize = 39;
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
-        let window = WINDOW as usize;
+        let window = window() as usize;
         // SAFETY: a fresh reservation of our own, never freed.
         let reserved = unsafe {
             VirtualAlloc(
