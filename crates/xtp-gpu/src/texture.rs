@@ -2669,7 +2669,7 @@ impl Staging {
         let asked = self.last.lock().unwrap_or_else(|e| e.into_inner()).asked;
         let (start, end) = self.range();
         let since = || {
-            if crate::watch::changed_since(start, end, asked) {
+            if self.written_since(asked) {
                 Change::Yes
             } else {
                 Change::No
@@ -2689,6 +2689,40 @@ impl Staging {
             }
         }
         Change::Unknown(self.layout.size)
+    }
+
+    /// Whether its memory was written after stamp `asked`, as the write
+    /// watch or the guards stamped it. For a reserved host copy whose
+    /// memory is only partly committed (a texture streaming its mips in or
+    /// out), only the committed parts count: the guards cannot protect
+    /// blocks that are not committed and report them written at every
+    /// asking, so every check of such a texture took a snapshot of all of
+    /// it and hashed it, and the passes over textures shaders pick by index
+    /// uploaded it again, hundreds of MB of cold title memory a world frame
+    /// on a host that pages. A change of the units its committed memory
+    /// fills counts as a write (its check maps or unmaps them); memory with
+    /// nothing committed tells none (its check has nothing to read). Any
+    /// other texture waits for all of its memory, as its check does.
+    fn written_since(&self, asked: u64) -> bool {
+        let (start, end) = self.range();
+        let whole = || crate::watch::changed_since(start, end, asked);
+        let Some(tiles) = self.tiles() else {
+            return whole();
+        };
+        let parts = committed_parts(self.memory, end - start);
+        if parts.as_slice() == [(0, end - start)] {
+            return whole();
+        }
+        if parts.is_empty() {
+            return false;
+        }
+        let filled = self.units_in(&tiles, &parts);
+        if *self.wanted.lock().unwrap_or_else(|e| e.into_inner()) != filled {
+            return true;
+        }
+        parts
+            .iter()
+            .any(|&(a, b)| crate::watch::changed_since(start + a, start + b, asked))
     }
 
     /// Whether its staging buffer was released and an upload into host copy
@@ -2785,7 +2819,7 @@ impl Staging {
         let size = self.layout.size as usize;
         let start = self.memory as usize;
         if crate::watch::writes(start, start + size, false).is_some() {
-            if !crate::watch::changed_since(start, start + size, last.asked) {
+            if !self.written_since(last.asked) {
                 self.note_check(&mut last);
                 return true;
             }
@@ -2795,7 +2829,7 @@ impl Staging {
             && !verify_guards()
             && !self.suspect.load(Ordering::Relaxed)
             && let Some(now) = crate::watch::writes(start, start + size, true)
-            && !crate::watch::changed_since(start, start + size, last.asked)
+            && !self.written_since(last.asked)
         {
             last.asked = now;
             sampled_set(&self.sampled, &SAMPLED);
@@ -2859,10 +2893,7 @@ impl Staging {
         let start = self.memory as usize;
         self.note_check(last);
         if let Some(now) = crate::watch::writes(start, start + size, false) {
-            if !forced
-                && last.asked != 0
-                && !crate::watch::changed_since(start, start + size, last.asked)
-            {
+            if !forced && last.asked != 0 && !self.written_since(last.asked) {
                 return 0;
             }
             let Some(read) = self.snapshot(size) else {
@@ -2902,9 +2933,7 @@ impl Staging {
         if guards()
             && let Some(now) = crate::watch::writes(start, start + size, true)
         {
-            let clean = !forced
-                && last.asked != 0
-                && !crate::watch::changed_since(start, start + size, last.asked);
+            let clean = !forced && last.asked != 0 && !self.written_since(last.asked);
             last.asked = now;
             // A write they report is hashed below anyway.
             let suspect = self.suspect.swap(false, Ordering::Relaxed);
@@ -6367,6 +6396,120 @@ pub(crate) mod tests {
         drop(state);
         release(resource);
         free_memory(at, LEN);
+    }
+
+    /// A reserved host copy over guarded view memory only partly committed
+    /// (a section of reserved pages, as xmem's physical pages are, a 64 KiB
+    /// block of mip 0 not committed): the guards report that block written at
+    /// every asking, and yet the checks after the first hash nothing, nor
+    /// do the passes over textures picked by index see a change, until the
+    /// committed memory is written or the units it fills change. Before,
+    /// every check took a snapshot of all of it and hashed it.
+    #[test]
+    fn a_partly_committed_reserved_texture_is_not_read_again_unwritten() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEMORY_MAPPED_VIEW_ADDRESS,
+            MapViewOfFile, PAGE_READWRITE, SEC_RESERVE, UnmapViewOfFile, VirtualAlloc,
+        };
+        let test =
+            "texture::tests::a_partly_committed_reserved_texture_is_not_read_again_unwritten";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        if !guards() {
+            eprintln!("{test}: skipped, the texture guards are off");
+            return;
+        }
+        let host = gpu.host();
+        const LEN: usize = 1 << 20;
+        // A guarded block: xmem commits sections a block at a time.
+        const PAGE: usize = crate::watch::PAGE;
+        // SAFETY: a fresh pagefile section of reserved pages, mapped once.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                0,
+                LEN as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+            CloseHandle(section);
+            assert_ne!(view, 0);
+            view
+        };
+        let unmap = || {
+            // SAFETY: the view mapped above, not used after.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut _,
+                })
+            };
+        };
+        let Some((resource, texture, tiles)) = reserved(&sampled_chain(256, 1, 9), Some(view))
+        else {
+            eprintln!("{test}: skipped, the device reserves no textures (tiled resources tier 2)");
+            unmap();
+            return;
+        };
+        let _alone = SweptAlone::new(resource);
+        let state = staging(resource, texture).unwrap();
+        let size = state.layout.size as usize;
+        let (start, end) = title_mip(&state.layout, 0, 0).expect("mip 0");
+        let page = (start as usize).next_multiple_of(PAGE);
+        assert!(page + PAGE <= end as usize && size <= LEN);
+        let commit = |at: usize, len: usize| {
+            // SAFETY: pages of the view mapped above.
+            let made =
+                unsafe { VirtualAlloc((view + at) as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!made.is_null());
+        };
+        // All of it committed but a block of mip 0, and filled.
+        commit(0, page);
+        // Whole blocks, to the one the texture ends in.
+        commit(page + PAGE, size.next_multiple_of(PAGE) - page - PAGE);
+        // SAFETY: the committed pages of the view.
+        unsafe {
+            (view as *mut u8).write_bytes(0x22, page);
+            ((view + page + PAGE) as *mut u8).write_bytes(0x22, size - page - PAGE);
+        }
+        sample_in(host, resource, 1);
+        assert!(mip_is(host, texture, 1, 0x22), "mip 1 has its texels");
+        assert!(mip_is(host, texture, 0, 0), "mip 0 is not mapped");
+
+        // Nothing written since: nothing read or hashed again.
+        let hashes = || {
+            HASHED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|&&id| id == state.id)
+                .count()
+        };
+        let before = hashes();
+        sample_in(host, resource, 1);
+        sample_in(host, resource, 1);
+        assert_eq!(hashes(), before, "unwritten memory hashed again");
+        assert!(state.change() != Change::Yes, "a pass sees a change");
+
+        // The missing block committed and written: mip 0 mapped and copied.
+        commit(page, PAGE);
+        // SAFETY: the texture's memory in the view, all committed now.
+        unsafe { (view as *mut u8).write_bytes(0x33, size) };
+        sample_in(host, resource, 1);
+        let all: u64 = tiles
+            .units()
+            .iter()
+            .map(|u| u64::from(u.tiles) * crate::resource::pool::TILE)
+            .sum();
+        assert_eq!(tiles.mapped(), all);
+        assert!(mip_is(host, texture, 0, 0x33), "mip 0 copied");
+        drop(state);
+        release(resource);
+        unmap();
     }
 
     /// Where mips lie in title memory: the standard ones from the largest
