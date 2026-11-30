@@ -11,6 +11,14 @@
 //! finished on the host GPU (with frames in flight it may still run when
 //! the present returns: `XTP_FRAMES_IN_FLIGHT`); then at the next tick.
 //!
+//! A blocking flip wait called after the tick it was due for has begun
+//! (the frame took longer than an interval) ends at once, on that tick,
+//! instead of sleeping to the next one ([`late_flips`]): a console flips
+//! at the vblank after the GPU is done, but a host frame of 300 ms has
+//! missed its vblank anyway, and the sleep (half an interval on average,
+//! 16.7 ms at 30 Hz) left both the GPU and the title idle. A frame on time
+//! still waits for its tick. `XTP_LATE_FLIP=0` brings back the sleep.
+//!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
 //!
@@ -104,10 +112,45 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
+/// Whether a blocking flip wait that is late ends at once (see the
+/// module): unless `XTP_LATE_FLIP=0`. Off in tests, which pace by ticks
+/// (the choice itself is [`tick_for`]'s, tested alone).
+fn late_flips() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| late_flips_for(std::env::var("XTP_LATE_FLIP").ok().as_deref()))
+    }
+}
+
+/// [`late_flips`] for `XTP_LATE_FLIP`'s value: on unless `0`.
+fn late_flips_for(setting: Option<&str>) -> bool {
+    setting.is_none_or(|v| v.trim() != "0")
+}
+
+/// The tick a wait ends on, and whether it ends at once: `begun` is the
+/// latest tick that has begun, `ended` the last one a wait for the kind
+/// ended on. A `late` wait whose tick has begun since `ended` ends on it at
+/// once; any other waits for the next tick after both (an event happens
+/// once per tick).
+fn tick_for(begun: u64, ended: u64, late: bool) -> (u64, bool) {
+    if late && begun > ended {
+        (begun, true)
+    } else {
+        ((begun + 1).max(ended + 1), false)
+    }
+}
+
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration) {
+/// let the next one end on the same tick), and how long until it; with
+/// `late`, a tick already begun that no wait for `kind` ended on, at once
+/// ([`tick_for`]).
+fn next_tick(kind: u32, late: bool) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
@@ -116,8 +159,11 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     });
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+    let begun = c.first + (elapsed / interval) as u64;
+    let (tick, now) = tick_for(begun, last(kind).load(Ordering::Relaxed), late);
+    if now {
+        return (tick, Duration::ZERO);
+    }
     let at = u128::from(tick - c.first) * interval;
     (
         tick,
@@ -138,14 +184,12 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    let blocking_flip = kind == FLIP && timeout_ms == INFINITE;
     #[cfg(windows)]
-    if kind == FLIP
-        && timeout_ms == INFINITE
-        && let Some(host) = crate::host::made()
-    {
+    if blocking_flip && let Some(host) = crate::host::made() {
         host.flip();
     }
-    let (tick, wait) = next_tick(kind);
+    let (tick, wait) = next_tick(kind, blocking_flip && late_flips());
     let limit = Duration::from_millis(u64::from(timeout_ms));
     let hr = if wait > limit {
         std::thread::sleep(limit);
@@ -299,7 +343,26 @@ mod tests {
         }
         assert!(exact > 0, "no flip on the expected tick: {flips:?}");
         // Even when a flip wait begins on the tick another just ended on.
-        let (tick, _) = next_tick(FLIP);
+        let (tick, _) = next_tick(FLIP, false);
         assert!(tick > *flips.last().unwrap());
+    }
+
+    #[test]
+    fn a_late_flip_ends_at_once_on_the_tick_it_missed() {
+        // On time: the tick the last flip ended on is the latest begun, so
+        // the wait is for the next.
+        assert_eq!(tick_for(10, 10, true), (11, false));
+        // Late: tick 12 began since the last flip (10); it ends there at
+        // once, and the next flip waits for 13.
+        assert_eq!(tick_for(12, 10, true), (12, true));
+        assert_eq!(tick_for(12, 12, true), (13, false));
+        // Without the late rule, or for other waits: the next tick.
+        assert_eq!(tick_for(12, 10, false), (13, false));
+        // A wait that ended past the clock (woken late) is never repeated.
+        assert_eq!(tick_for(9, 10, true), (11, false));
+        assert!(late_flips_for(None));
+        assert!(late_flips_for(Some("1")));
+        assert!(!late_flips_for(Some("0")));
+        assert!(!late_flips_for(Some(" 0 ")));
     }
 }
