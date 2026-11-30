@@ -3477,6 +3477,12 @@ impl HostHeap {
 /// Tries of [`HostHeap::mirror`] at a slot published meanwhile each time.
 const MIRROR_TRIES: u32 = 4;
 
+/// Copied slots the fast path answered without the mirror
+/// ([`HostHeap::copied_kind_made`]), tests.
+#[cfg(all(test, windows))]
+pub(crate) static COPIED_MADE_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Why [`HostHeap::mirror_once`] made nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unmade {
@@ -4852,6 +4858,35 @@ impl HostHeap {
             };
         }
         CopiedKind::Other
+    }
+
+    /// What a copied slot already stably made from its record holds
+    /// ([`CopiedKind`]), without the mirror: `None` when the slot is not on
+    /// the lock-free fast path for `key`, or its view is gone or not of
+    /// this heap's kind — the mirror decides then ([`HostHeap::mirror_copied`]).
+    /// The `quick` flag is published only for a slot whose host descriptor
+    /// is final for its record (`HostHeap::mirror_view`), so what it holds
+    /// is what the mirror would leave; a slot made null, remade, or past
+    /// the host heap is off the flag, and a record a newer API write
+    /// superseded is caught by the caller's check of the note.
+    pub(crate) fn copied_kind_made(
+        &self,
+        index: u32,
+        key: u64,
+        pinned: &mut super::Pinned,
+        swept_lately: bool,
+    ) -> Option<CopiedKind> {
+        if !self.quick_matches(index, key) {
+            return None;
+        }
+        let (view, _) = pinned.resolve(key)?;
+        let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
+        if self.sampler != sampler {
+            return None;
+        }
+        #[cfg(all(test, windows))]
+        COPIED_MADE_HITS.fetch_add(1, Ordering::Relaxed);
+        Some(self.copied_kind(index, Some(view), swept_lately))
     }
 
     /// Whether shaders that pick buffers at run time read this heap in this
@@ -8218,6 +8253,78 @@ void main(uint3 id : SV_DispatchThreadID) {
                 .waiting
                 .contains_key(&3),
             "out at the flush"
+        );
+        crate::resource::resource_release(texture);
+    }
+
+    /// A copied slot already stably made from its record is answered
+    /// without the mirror ([`HostHeap::copied_kind_made`]): a texture view
+    /// a draw made gives its kind (counted once); a slot not on the fast
+    /// path — another record's key, one never made, one past the host
+    /// heap, the key 0 of a record with no view of ours — gives none, for
+    /// [`HostHeap::mirror_copied`] to decide.
+    #[test]
+    fn copied_kind_made_answers_only_stably_made_slots() {
+        use crate::resource::tests_support::{committed, sampled};
+        let test = "descriptor::host::tests::copied_kind_made_answers_only_stably_made_slots";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let heap = HostHeap::new_with(false, 8, true).expect("a host view heap");
+        let texture = committed(&sampled(16, 16, 28));
+        let started = std::time::Instant::now();
+        while crate::resource::host_resource(texture).is_none() {
+            assert!(started.elapsed().as_secs() < 5, "never resident");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut record = [0u64; 4];
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            texture,
+            &[28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0],
+            record.as_mut_ptr() as u64,
+        );
+        let key = crate::descriptor::record_key(crate::descriptor::header(record.as_ptr() as u64));
+        // A draw's mirror makes the slot and publishes it on the fast path.
+        assert!(matches!(
+            heap.mirror(3, record.as_ptr() as u64, true),
+            Some(View::Shader(..))
+        ));
+        let mut pinned = crate::descriptor::Pinned::default();
+        let hits = COPIED_MADE_HITS.load(Ordering::Relaxed);
+        let made = heap.copied_kind_made(3, key, &mut pinned, false);
+        assert!(
+            matches!(made, Some(CopiedKind::Texture { tabled: false })),
+            "{made:?}"
+        );
+        assert_eq!(
+            COPIED_MADE_HITS.load(Ordering::Relaxed),
+            hits + 1,
+            "the fast path counted"
+        );
+        // Another record's key, a slot never made, one past the host heap,
+        // and the key 0 of a record with no view of ours: none of them is
+        // answered, and none counted.
+        let mut other = [0u64; 4];
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            texture,
+            &[28, 4, 0x1689, 0, 0, 1, 0, 0, 0, 0],
+            other.as_mut_ptr() as u64,
+        );
+        let other = crate::descriptor::record_key(crate::descriptor::header(other.as_ptr() as u64));
+        assert_ne!(other, key);
+        for (index, key) in [(3, other), (4, key), (9, key), (3, 0)] {
+            assert!(
+                heap.copied_kind_made(index, key, &mut pinned, false)
+                    .is_none(),
+                "slot {index} of key {key:#x} is not on the fast path"
+            );
+        }
+        assert_eq!(
+            COPIED_MADE_HITS.load(Ordering::Relaxed),
+            hits + 1,
+            "only the made slot counted"
         );
         crate::resource::resource_release(texture);
     }
