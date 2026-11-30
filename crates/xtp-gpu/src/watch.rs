@@ -195,12 +195,19 @@ struct Journal {
     /// The 64 KiB pages of the last answer, sorted and distinct, reused
     /// across askings ([`stamp_runs`]).
     dirty: Vec<usize>,
+    /// Scratch buffers reused across [`poll_merged`] calls.
+    poll_runs: Vec<(usize, usize)>,
+    poll_unwatched: Vec<(usize, usize)>,
+    poll_stack: Vec<(usize, usize)>,
 }
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     found: Vec::new(),
     dirty: Vec::new(),
+    poll_runs: Vec::new(),
+    poll_unwatched: Vec::new(),
+    poll_stack: Vec::new(),
 });
 
 impl Journal {
@@ -263,23 +270,29 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
     }
     let _watch = crate::host::preparation::Phase::Watch.enter();
     todo.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(todo.len());
-    for (a, b) in todo {
-        if let Some(last) = merged.last_mut()
-            && a <= last.1
-        {
-            last.1 = last.1.max(b);
+    todo.dedup_by(|next, prev| {
+        if next.0 <= prev.1 {
+            prev.1 = prev.1.max(next.1);
+            true
         } else {
-            merged.push((a, b));
+            false
         }
-    }
+    });
 
-    let (now, unwatched) = {
+    let (now, mut unwatched) = {
         let mut guard_lock = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
         let j = &mut *guard_lock;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         j.dirty.clear();
+        let mut runs = std::mem::take(&mut j.poll_runs);
+        runs.clear();
+        let mut unwatched = std::mem::take(&mut j.poll_unwatched);
+        unwatched.clear();
+        let mut stack = std::mem::take(&mut j.poll_stack);
+        stack.clear();
+        stack.extend(todo.into_iter().rev());
+
         let ask_guard = |first: usize, last: usize| -> Option<Vec<(usize, usize)>> {
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
@@ -292,9 +305,6 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
             written
         };
 
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut unwatched: Vec<(usize, usize)> = Vec::new();
-        let mut stack: Vec<(usize, usize)> = merged.into_iter().rev().collect();
         while let Some((a, b)) = stack.pop() {
             if KNOWN_VIEWS.contains(a) {
                 let k = KNOWN_VIEWS.contiguous_set_end(a, b);
@@ -390,25 +400,26 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
         j.dirty.sort_unstable();
         j.dirty.dedup();
         stamp_runs(&j.dirty, now);
-        for (first, last) in &runs {
-            stamp_pages(*first..*last, now);
+        for &(first, last) in &runs {
+            stamp_pages(first..last, now);
         }
-        (now, unwatched)
+        let unwatched_out = unwatched.clone();
+        j.poll_runs = runs;
+        j.poll_unwatched = unwatched;
+        j.poll_stack = stack;
+        (now, unwatched_out)
     };
-    let mut unwatched = unwatched;
 
     unwatched.sort_unstable();
-    let mut merged_unwatched: Vec<(usize, usize)> = Vec::with_capacity(unwatched.len());
-    for (a, b) in unwatched {
-        if let Some(last) = merged_unwatched.last_mut()
-            && a <= last.1
-        {
-            last.1 = last.1.max(b);
+    unwatched.dedup_by(|next, prev| {
+        if next.0 <= prev.1 {
+            prev.1 = prev.1.max(next.1);
+            true
         } else {
-            merged_unwatched.push((a, b));
+            false
         }
-    }
-    (now, merged_unwatched)
+    });
+    (now, unwatched)
 }
 
 fn with_writes<T>(
@@ -815,11 +826,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
     let mut absent = Members::of(&g.absent, first, last);
     let mut opening = Members::of(&g.opening, first, last);
     let mut unguardable = Members::of(&g.unguardable, first, last);
+    let mut protected = Members::of(&g.protected, first, last);
     for (at, to) in dirty_runs(&g, first, last) {
         for block in at..to {
             let absent_here = absent.take(block);
             let landing = is_flying(&flying, block) || opening.take(block);
             let kept_open = !unguardable.take(block);
+            let is_protected = protected.take(block);
             #[cfg(feature = "diagnostics")]
             if absent_here {
                 crate::copystat::add(crate::copystat::C::Absent, 1);
@@ -832,7 +845,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
                 }
                 if landing {
                     // Its write opens it if a guard got there first.
-                } else if g.protected.contains(&block) {
+                } else if is_protected {
                     // Written through the runtime, still read-only.
                     g.clean.insert(block);
                 } else if kept_open {
