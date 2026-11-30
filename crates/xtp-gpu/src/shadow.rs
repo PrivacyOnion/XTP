@@ -706,6 +706,12 @@ fn trim_loose_locked(
         return Vec::new();
     }
     let budget = loose_budget();
+    // Under the sweeps' pressure mode ([`sweep_pressure`]) the budget
+    // halves and the warm cap lifts: the pressure says the RAM the windows
+    // hold is wanted, and the paging they cause then costs more than the
+    // re-copying a lift asks for ([`trim_loose_locked`]'s doc).
+    let pressure = sweep_pressure();
+    let budget = if pressure { budget / 2 } else { budget };
     // The bytes of all the windows: the budget's measure ([`loose_budget`]).
     let mut total: u64 = map.values().map(|shadow| shadow.len).sum();
     let mut lone: Vec<(bool, u64, (u64, u64), u64)> = map
@@ -726,8 +732,10 @@ fn trim_loose_locked(
     let mut out = Vec::new();
     // The most bytes of warm lone windows a sweep gives up (a fourth of the
     // budget): the re-copying a population pinned past the budget costs is
-    // bounded at this a sweep ([`trim_loose_locked`]'s doc).
-    let warm_cap = budget / 4;
+    // bounded at this a sweep ([`trim_loose_locked`]'s doc). Under the
+    // sweeps' pressure mode the cap lifts ([`sweep_pressure`]): the RAM is
+    // wanted now.
+    let warm_cap = if pressure { u64::MAX } else { budget / 4 };
     let mut warm = 0;
     for (is_cold, _, key, len) in lone {
         if !is_cold && (budget == 0 || total <= budget || warm >= warm_cap) {
@@ -755,7 +763,9 @@ fn trim_loose_locked(
 /// The spare snapshot mirrors of the cold windows that stay (pinned ones,
 /// which [`trim_loose_locked`] cannot drop) go too: a window nobody writes
 /// through is far from snapshotting, and a mirror made again costs only
-/// its first taking's page faults ([`Shadow::trim_spare_mirrors`]).
+/// its first taking's page faults ([`Shadow::trim_spare_mirrors`]). The
+/// spares of the warm ones go past [`mirror_budget`] as well
+/// ([`trim_spare_mirrors_to_budget`]), coldest first.
 ///
 /// Past [`loose_budget`]'s memory, the least recently touched lone windows
 /// go too, however warm ([`trim_loose_locked`]).
@@ -764,7 +774,7 @@ fn evict_cold(now: u64) {
         return;
     }
     let secs = now_secs();
-    let (dropped, cold) = {
+    let (dropped, cold, all) = {
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         let dropped = trim_loose_locked(&mut map, now, secs);
         // Cloned with the map's lock held, their mirrors trimmed with it
@@ -774,7 +784,16 @@ fn evict_cold(now: u64) {
             .filter(|shadow| is_cold(shadow, now, secs))
             .cloned()
             .collect();
-        (dropped, cold)
+        // Every window cloned too, for the mirrors' budget
+        // ([`trim_spare_mirrors_to_budget`]) knows no coldness: the spares
+        // of the warm ones past it go coldest first, the copies in use
+        // keeping theirs.
+        let all: Vec<Arc<Shadow>> = if mirror_budget() != 0 {
+            map.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        (dropped, cold, all)
     };
     if !dropped.is_empty() {
         tracing::debug!(
@@ -785,26 +804,136 @@ fn evict_cold(now: u64) {
     }
     // Dropped with the lock released: a `Shadow` frees a GPU resource.
     drop(dropped);
-    for shadow in cold {
+    for shadow in &cold {
         shadow.trim_spare_mirrors();
     }
+    // The mirrors' budget past that: the cold ones' spares went already,
+    // the coldest of the rest go while [`MIRRORS`] holds past it.
+    trim_spare_mirrors_to_budget(&all);
 }
 
 /// The most bytes the copies of registered buffers ([`find`]) may hold at
-/// once, once per process: `XTP_BUFFER_BUDGET_MB` or 0, which leaves their
-/// eviction to the cold tests alone. Past it, the sweeps and every copy
-/// made drop the least recently touched lone copies however warm they are,
-/// as [`trim_loose_locked`] drops windows: a title that streams its buffers
-/// holds the copies of every one it ever saw otherwise.
+/// once, once per process: `XTP_BUFFER_BUDGET_MB` or 256; `0` turns the
+/// budget off, leaving their eviction to the cold tests alone. Past it,
+/// the sweeps and every copy made drop the least recently touched lone
+/// copies however warm they are, as [`trim_loose_locked`] drops windows: a
+/// title that streams its buffers holds the copies of every one it ever
+/// saw otherwise (the wave-5 run held 707 MiB of system-buffer copies in
+/// 492, none of them cold — the title's constant buffers are revisited
+/// every frame, and a budget alone bounds a working set that broad).
 fn buffer_budget() -> u64 {
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
         std::env::var("XTP_BUFFER_BUDGET_MB")
             .ok()
             .and_then(|asked| asked.parse::<u64>().ok())
-            .unwrap_or(0)
+            .unwrap_or(256)
             << 20
     })
+}
+
+/// The bytes of available physical RAM under which the sweeps give up more
+/// ([`sweep_pressure`]), once per process: `XTP_SHADOW_LOW_RAM_MB` or
+/// 2048; `0` turns the test off. A host left with this little is paging
+/// (the wave-5 run saw 552,652 page faults in five seconds), and the
+/// copies those faults bring in cost more than the re-copies their
+/// eviction asks for.
+fn low_ram_bytes() -> u64 {
+    static LOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LOW.get_or_init(|| {
+        std::env::var("XTP_SHADOW_LOW_RAM_MB")
+            .ok()
+            .and_then(|asked| asked.parse::<u64>().ok())
+            .unwrap_or(2048)
+            << 20
+    })
+}
+
+/// The sweeps' pressure mode, forced for a run ([`sweep_pressure`]):
+/// unset, the readings say; else `1` forces it on and `0` off (a test's,
+/// and a run's that would have the readings flit at the edge).
+fn forced_pressure() -> Option<bool> {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(
+        || match std::env::var("XTP_SHADOW_PRESSURE").ok().as_deref() {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        },
+    )
+}
+
+/// Whether the host is under memory pressure as the sweeps read it: the
+/// host's own pressure ([`crate::host::pressure`]: the shared segment past
+/// its budget, the commit nearly spent, or an allocation refused lately)
+/// or available physical RAM under [`low_ram_bytes`]. The readings are
+/// asked at most once a second (the host's pressure state is read as it
+/// stands), so the sweeps' asks cost one `GlobalMemoryStatusEx` a second
+/// between them. Under it the sweeps' budgets give up more: the loose
+/// windows' halves and its warm cap lifts ([`trim_loose_locked`]), the
+/// buffer copies' halves ([`trim_buffers_locked`]), and the snapshot
+/// mirrors' quarters ([`trim_spare_mirrors_to_budget`]).
+fn sweep_pressure() -> bool {
+    if let Some(forced) = forced_pressure() {
+        return forced;
+    }
+    static LAST: std::sync::Mutex<(u64, bool)> = std::sync::Mutex::new((0, false));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::host::now_ms();
+    if now >= last.0 {
+        last.0 = now.saturating_add(1_000);
+        last.1 = crate::host::pressure::pressured()
+            || crate::host::available_physical_ram().is_some_and(|avail| avail < low_ram_bytes());
+    }
+    last.1
+}
+
+/// The most bytes all snapshot mirrors may hold together, once per
+/// process: `XTP_MIRROR_BUDGET_MB` or 256; `0` turns the budget off. Past
+/// it, the sweeps drop the spare mirrors of the coldest copies
+/// ([`trim_spare_mirrors_to_budget`]): spares kept for copies nobody
+/// snapshots hold the copy's bytes a second time for nothing (the wave-5
+/// run held 702 MiB of mirrors, every page of them written), and a mirror
+/// made again costs only its first taking's page faults. The live
+/// snapshots' mirrors are never the budget's to free.
+fn mirror_budget() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("XTP_MIRROR_BUDGET_MB")
+            .ok()
+            .and_then(|asked| asked.parse::<u64>().ok())
+            .unwrap_or(256)
+            << 20
+    })
+}
+
+/// Drops the spare snapshot mirrors of the coldest of `shadows` while all
+/// mirrors together ([`MIRRORS`]) hold past `budget`: a mirror made again
+/// costs only its first taking's page faults
+/// ([`Shadow::trim_spare_mirrors`]), and the live snapshots' mirrors are
+/// not the budget's to free. Coldest first ([`Shadow::cold_at`]), so the
+/// copies in use keep theirs.
+fn trim_spare_mirrors_past(shadows: &[Arc<Shadow>], budget: u64) {
+    let mut coldest: Vec<&Arc<Shadow>> = shadows.iter().collect();
+    coldest.sort_by_key(|shadow| shadow.cold_at.load(Ordering::Relaxed));
+    for shadow in coldest {
+        if MIRRORS.load(Ordering::Relaxed) <= budget {
+            return;
+        }
+        shadow.trim_spare_mirrors();
+    }
+}
+
+/// [`trim_spare_mirrors_past`] at [`mirror_budget`] — a fourth of it under
+/// the sweeps' pressure mode ([`sweep_pressure`]): the paging the spares'
+/// bytes bring on then costs more than a mirror's first taking again.
+fn trim_spare_mirrors_to_budget(shadows: &[Arc<Shadow>]) {
+    let budget = mirror_budget();
+    if budget == 0 {
+        return;
+    }
+    let budget = if sweep_pressure() { budget / 4 } else { budget };
+    trim_spare_mirrors_past(shadows, budget);
 }
 
 /// [`trim_loose_locked`] for the copies of registered buffers
@@ -819,6 +948,18 @@ fn trim_buffers_locked(
     secs: u64,
 ) -> Vec<Arc<Shadow>> {
     let budget = buffer_budget();
+    let pressure = sweep_pressure();
+    // Under the sweeps' pressure mode ([`sweep_pressure`]) the budget
+    // halves and the warm cap lifts: the pressure says the RAM the lone
+    // copies hold is wanted now, and the copies a flight holds are not
+    // the budget's to free whatever it says.
+    let budget = if budget == 0 {
+        0
+    } else if pressure {
+        budget / 2
+    } else {
+        budget
+    };
     if cold_frames() == 0 && cold_secs() == 0 && budget == 0 {
         return Vec::new();
     }
@@ -839,14 +980,25 @@ fn trim_buffers_locked(
     lone.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut held: u64 = lone.iter().map(|&(.., len)| len).sum();
     let mut out = Vec::new();
+    // The most bytes of warm lone copies a sweep gives up (a fourth of the
+    // budget), as [`trim_loose_locked`]'s warm cap: a bound on the
+    // re-copying a working set past the budget costs a sweep, so a copy
+    // the title revisits every frame is not dropped wholesale. Under the
+    // sweeps' pressure mode the cap lifts ([`sweep_pressure`]): the RAM is
+    // wanted now.
+    let warm_cap = if pressure { u64::MAX } else { budget / 4 };
+    let mut warm = 0;
     for (is_cold, _, key, len) in lone {
-        if !is_cold && (budget == 0 || held <= budget) {
+        if !is_cold && (budget == 0 || held <= budget || warm >= warm_cap) {
             break;
         }
         if let Some(entry) = entries.get_mut(&key)
             && let Some(shadow) = entry.shadow.take()
         {
             held -= len;
+            if !is_cold {
+                warm += len;
+            }
             out.push(shadow);
         }
     }
@@ -877,6 +1029,19 @@ fn evict_cold_buffers(now: u64) {
     }
     // Dropped with the lock released: a `Shadow` frees a GPU resource.
     drop(dropped);
+    // The spare snapshot mirrors of the buffer copies past the mirrors'
+    // budget ([`trim_spare_mirrors_to_budget`]), as [`evict_cold`]'s for
+    // the loose windows.
+    if mirror_budget() != 0 {
+        let all: Vec<Arc<Shadow>> = {
+            let map = buffers();
+            map.entries
+                .values()
+                .filter_map(|entry| entry.shadow.clone())
+                .collect()
+        };
+        trim_spare_mirrors_to_budget(&all);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -7866,6 +8031,252 @@ mod tests {
                     "back within the budget once the sweep sees them lone"
                 );
             },
+        );
+    }
+
+    /// The budgets' defaults, read in a process of their own
+    /// ([`alone_with`]): the buffer copies' and the mirrors' caps, the
+    /// low-RAM test's threshold, and nothing forcing the sweeps' pressure
+    /// mode.
+    #[test]
+    fn the_sweeps_budgets_default_to_their_caps() {
+        let test = "shadow::tests::the_sweeps_budgets_default_to_their_caps";
+        alone(test, || {
+            assert_eq!(buffer_budget(), 256 << 20, "the buffer copies' budget");
+            assert_eq!(mirror_budget(), 256 << 20, "the mirrors' budget");
+            assert_eq!(low_ram_bytes(), 2048 << 20, "the low-RAM test");
+            assert_eq!(forced_pressure(), None, "the readings say, nothing forced");
+        });
+    }
+
+    fn check_warm_windows_under_pressure(test: &str, forced: &str, left: usize) {
+        alone_with(
+            test,
+            &[
+                ("XTP_LOOSE_BUDGET_MB", "4"),
+                ("XTP_SHADOW_COLD_FRAMES", "0"),
+                ("XTP_SHADOW_COLD_SECS", "0"),
+                ("XTP_SHADOW_PRESSURE", forced),
+            ],
+            || {
+                let Some(_gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                let bases: Vec<u64> = (0..3).map(|_| watched(PAGE) as u64).collect();
+                for &base in &bases {
+                    find(base, PAGE as u64).expect("a window copy");
+                }
+                evict_cold(SUBMISSIONS.load(Ordering::Relaxed).max(1));
+                assert_eq!(
+                    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                    left,
+                    "the windows the sweep left under pressure {forced}"
+                );
+            },
+        );
+    }
+
+    /// Without pressure, [`trim_loose_locked`] holds warm eviction to a fourth
+    /// of the budget per sweep (and one window of three stays).
+    #[test]
+    fn pressure_off_caps_warm_window_eviction() {
+        check_warm_windows_under_pressure(
+            "shadow::tests::pressure_off_caps_warm_window_eviction",
+            "0",
+            1,
+        );
+    }
+
+    /// Under the sweeps' pressure mode ([`sweep_pressure`]) the loose
+    /// budget halves and its warm cap lifts ([`trim_loose_locked`]): a
+    /// sweep past the halved budget drops warm lone windows until the map
+    /// is within it.
+    #[test]
+    fn pressure_drops_more_warm_windows() {
+        check_warm_windows_under_pressure(
+            "shadow::tests::pressure_drops_more_warm_windows",
+            "1",
+            0,
+        );
+    }
+
+    fn check_buffer_budget_under_pressure(test: &str, forced: &str, left: usize) {
+        alone_with(
+            test,
+            &[
+                ("XTP_BUFFER_BUDGET_MB", "8"),
+                ("XTP_SHADOW_COLD_FRAMES", "0"),
+                ("XTP_SHADOW_COLD_SECS", "0"),
+                ("XTP_SHADOW_PRESSURE", forced),
+            ],
+            || {
+                let Some(_gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                let bases: Vec<u64> = (0..3).map(|_| watched(PAGE) as u64).collect();
+                for &base in &bases {
+                    register(base as usize, base, 4 << 20);
+                }
+                for &base in &bases {
+                    find(base, 4 << 20).expect("a buffer copy");
+                }
+                evict_cold_buffers(SUBMISSIONS.load(Ordering::Relaxed).max(1));
+                assert_eq!(
+                    buffers()
+                        .entries
+                        .values()
+                        .filter_map(|e| e.shadow.as_ref())
+                        .count(),
+                    left,
+                    "the copies the sweep left under pressure {forced}"
+                );
+            },
+        );
+    }
+
+    /// Without pressure, [`trim_buffers_locked`] keeps copies up to the full
+    /// [`buffer_budget`].
+    #[test]
+    fn pressure_off_keeps_full_buffer_copies_budget() {
+        check_buffer_budget_under_pressure(
+            "shadow::tests::pressure_off_keeps_full_buffer_copies_budget",
+            "0",
+            2,
+        );
+    }
+
+    /// Under the sweeps' pressure mode ([`sweep_pressure`]) the buffer
+    /// copies' budget halves ([`trim_buffers_locked`]): lone copies past
+    /// half of it go at the sweep, where the budget alone would hold them.
+    #[test]
+    fn pressure_halves_the_buffer_copies_budget() {
+        check_buffer_budget_under_pressure(
+            "shadow::tests::pressure_halves_the_buffer_copies_budget",
+            "1",
+            1,
+        );
+    }
+
+    fn check_buffer_warm_cap_under_pressure(test: &str, forced: &str, left: usize) {
+        alone_with(
+            test,
+            &[
+                ("XTP_BUFFER_BUDGET_MB", "4"),
+                ("XTP_SHADOW_COLD_FRAMES", "0"),
+                ("XTP_SHADOW_COLD_SECS", "0"),
+                ("XTP_SHADOW_PRESSURE", forced),
+            ],
+            || {
+                let Some(_gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                let bases: Vec<u64> = (0..6).map(|_| watched(PAGE) as u64).collect();
+                for &base in &bases {
+                    register(base as usize, base, 1 << 20);
+                }
+                let held: Vec<_> = bases
+                    .iter()
+                    .map(|&base| find(base, 1 << 20).expect("a buffer copy"))
+                    .collect();
+                drop(held);
+                evict_cold_buffers(SUBMISSIONS.load(Ordering::Relaxed).max(1));
+                assert_eq!(
+                    buffers()
+                        .entries
+                        .values()
+                        .filter_map(|e| e.shadow.as_ref())
+                        .count(),
+                    left,
+                    "the copies the sweep left under pressure {forced}"
+                );
+            },
+        );
+    }
+
+    /// Without pressure, [`trim_buffers_locked`] caps warm eviction to a
+    /// fourth of [`buffer_budget`] per sweep.
+    #[test]
+    fn pressure_off_caps_buffer_copies_warm_eviction() {
+        check_buffer_warm_cap_under_pressure(
+            "shadow::tests::pressure_off_caps_buffer_copies_warm_eviction",
+            "0",
+            5,
+        );
+    }
+
+    /// Under the sweeps' pressure mode ([`sweep_pressure`]) the buffer
+    /// copies' warm cap lifts ([`trim_buffers_locked`]): a sweep past the
+    /// halved budget drops warm lone copies until the table is within it.
+    #[test]
+    fn pressure_lifts_the_buffer_copies_warm_cap() {
+        check_buffer_warm_cap_under_pressure(
+            "shadow::tests::pressure_lifts_the_buffer_copies_warm_cap",
+            "1",
+            2,
+        );
+    }
+
+    fn check_mirror_budget_under_pressure(test: &str, forced: &str, hottest_spares: usize) {
+        alone_with(
+            test,
+            &[
+                ("XTP_MIRROR_BUDGET_MB", "7"),
+                ("XTP_SHADOW_PRESSURE", forced),
+            ],
+            || {
+                let Some(_gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                assert_eq!(mirror_budget(), 7 << 20, "the budget of the test");
+                let spares = |shadow: &Arc<Shadow>| shadow.before.read().unwrap().spare.len();
+                let made = |at: usize| {
+                    let shadow = find(at as u64, (2 * PAGE) as u64).expect("a host copy");
+                    shadow.update(at, 2 * PAGE);
+                    let a = submission();
+                    shadow.writing(a, at, PAGE);
+                    shadow.set_host(at + 0x10, 4, 0x61);
+                    assert_eq!(shadow.copy_back(a, at, PAGE), 4);
+                    assert_eq!(spares(&shadow), 1, "a spare mirror kept");
+                    shadow
+                };
+                // A submission first: a window never looked up reads as
+                // cold, and the sweep would drop it, not keep it.
+                submission();
+                let coldest = made(watched(2 * PAGE));
+                let hottest = made(watched(2 * PAGE));
+                coldest.cold_at.store(1, Ordering::Relaxed);
+                hottest.cold_at.store(2, Ordering::Relaxed);
+                evict_cold(SUBMISSIONS.load(Ordering::Relaxed));
+                assert_eq!(spares(&coldest), 0, "the coldest's spare went");
+                assert_eq!(
+                    spares(&hottest),
+                    hottest_spares,
+                    "the hottest's spares under pressure {forced}"
+                );
+            },
+        );
+    }
+
+    /// Past the mirrors' budget ([`mirror_budget`]) the sweeps drop the
+    /// spare mirrors of the coldest copies ([`trim_spare_mirrors_past`]),
+    /// the copies in use keeping theirs ([`Shadow::cold_at`]).
+    #[test]
+    fn the_mirror_budget_trims_the_spares_of_the_coldest_copies() {
+        check_mirror_budget_under_pressure(
+            "shadow::tests::the_mirror_budget_trims_the_spares_of_the_coldest_copies",
+            "0",
+            1,
+        );
+    }
+
+    /// Under the sweeps' pressure mode ([`sweep_pressure`]) a fourth of
+    /// [`mirror_budget`] asks for the warm copies' spare mirrors too.
+    #[test]
+    fn pressure_quarters_the_mirror_budget() {
+        check_mirror_budget_under_pressure(
+            "shadow::tests::pressure_quarters_the_mirror_budget",
+            "1",
+            0,
         );
     }
 
