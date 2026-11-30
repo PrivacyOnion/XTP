@@ -244,6 +244,15 @@ pub(crate) struct State {
     topology: u32,
     /// Host primitive topology already set on this recording.
     host_topology: Option<u32>,
+    /// Host viewports, scissor rectangles, blend factor, and stencil ref
+    /// already set on this recording.
+    host_viewports: Option<Vec<D3D12_VIEWPORT>>,
+    host_scissors: Option<Vec<RECT>>,
+    host_blend_factor: Option<Option<[f32; 4]>>,
+    host_stencil_ref: Option<u32>,
+    /// Defers `SetPipelineState` during `execute_indirect` preparation so a
+    /// graphics indirect draw does not set its PSO twice when the clamp runs.
+    defer_pso: bool,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1141,6 +1150,43 @@ impl State {
         self.host_topology = Some(host);
     }
 
+    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if self.host_viewports.as_deref() == Some(viewports) {
+            return;
+        }
+        crate::draw::viewports(list, viewports);
+        let cached = self.host_viewports.get_or_insert_with(Vec::new);
+        cached.clear();
+        cached.extend_from_slice(viewports);
+    }
+
+    pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if self.host_scissors.as_deref() == Some(rects) {
+            return;
+        }
+        crate::draw::scissors(list, rects);
+        let cached = self.host_scissors.get_or_insert_with(Vec::new);
+        cached.clear();
+        cached.extend_from_slice(rects);
+    }
+
+    pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        let value = factor.copied();
+        if self.host_blend_factor == Some(value) {
+            return;
+        }
+        crate::draw::blend_factor(list, factor);
+        self.host_blend_factor = Some(value);
+    }
+
+    pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.host_stencil_ref == Some(reference) {
+            return;
+        }
+        crate::draw::stencil_ref(list, reference);
+        self.host_stencil_ref = Some(reference);
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
     }
@@ -1624,10 +1670,10 @@ impl State {
             return None;
         }
         self.recording.range(list, key, slot, 1);
-        let sampler = if sampler == OWN_SAMPLER_HEAP || sampler == self.heaps[1] {
+        let sampler = if sampler != 0 && (sampler == OWN_SAMPLER_HEAP || sampler == self.heaps[1]) {
             sampler
         } else {
-            0
+            self.wanted_heaps()[1]
         };
         self.bind_host_heaps(
             list,
@@ -1807,7 +1853,10 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.pending_compute.is_none() && self.host_pipeline != p.pso.as_raw() as usize {
+        if !self.defer_pso
+            && self.pending_compute.is_none()
+            && self.host_pipeline != p.pso.as_raw() as usize
+        {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
@@ -4549,11 +4598,13 @@ impl State {
         let writes = list.indirect_writes(&args.buffer, counter.map(|(b, _)| b));
         let compute = kind == DISPATCH;
         self.pending_compute = Some(Vec::new());
+        self.defer_pso = true;
         let ready = if compute {
             self.bind(list, p, true, [0; 3]).map_err(Unready::from)
         } else {
             self.prepare_for(list, p, kind == INDEXED, kind == MESH)
         };
+        self.defer_pso = false;
         let roots = self.pending_compute.take();
         if let Err(why) = ready {
             return fail(why);
@@ -9969,5 +10020,93 @@ float4 ps(V v) : SV_Target { return v.color; }
             [(1, ComputeRoot::Cbv(0x40))],
             "the same heaps: the arguments hold"
         );
+    }
+
+    #[test]
+    fn fixed_function_state_is_deduplicated_per_recording() {
+        let test = "draw::tests::fixed_function_state_is_deduplicated_per_recording";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let list = TitleList::new();
+        let l = list.host();
+        let mut state = State::default();
+
+        let vp1 = [D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 64.0,
+            Height: 64.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }];
+        let vp2 = [D3D12_VIEWPORT {
+            Width: 128.0,
+            ..vp1[0]
+        }];
+        state.set_viewports(l, &vp1);
+        assert_eq!(state.host_viewports.as_deref(), Some(vp1.as_slice()));
+        state.set_viewports(l, &vp1);
+        state.set_viewports(l, &vp2);
+        assert_eq!(state.host_viewports.as_deref(), Some(vp2.as_slice()));
+
+        let sc1 = [RECT {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        }];
+        let sc2 = [RECT {
+            right: 128,
+            ..sc1[0]
+        }];
+        state.set_scissors(l, &sc1);
+        assert_eq!(state.host_scissors.as_deref(), Some(sc1.as_slice()));
+        state.set_scissors(l, &sc1);
+        state.set_scissors(l, &sc2);
+        assert_eq!(state.host_scissors.as_deref(), Some(sc2.as_slice()));
+
+        let blend = [0.25, 0.5, 0.75, 1.0];
+        let blend2 = [1.0, 0.0, 0.0, 1.0];
+        state.set_blend_factor(l, Some(&blend));
+        assert_eq!(state.host_blend_factor, Some(Some(blend)));
+        state.set_blend_factor(l, Some(&blend));
+        state.set_blend_factor(l, Some(&blend2));
+        assert_eq!(state.host_blend_factor, Some(Some(blend2)));
+
+        state.set_stencil_ref(l, 7);
+        assert_eq!(state.host_stencil_ref, Some(7));
+        state.set_stencil_ref(l, 7);
+        state.set_stencil_ref(l, 11);
+        assert_eq!(state.host_stencil_ref, Some(11));
+
+        state.reset(std::ptr::null_mut());
+        assert!(state.host_viewports.is_none());
+        assert!(state.host_scissors.is_none());
+        assert!(state.host_blend_factor.is_none());
+        assert!(state.host_stencil_ref.is_none());
+        list.run();
+    }
+
+    #[test]
+    fn clear_heap_binds_wanted_sampler_heap_when_unbound() {
+        let test = "draw::tests::clear_heap_binds_wanted_sampler_heap_when_unbound";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let list = TitleList::new();
+        let l = list.host();
+        let mut state = State::default();
+        let buf = TitleBuffer::new(256);
+        let view = View::Unordered(
+            buf.resource() as usize,
+            0,
+            Some([42, 1, 0, 0, 64, 0, 0, 0, 0, 0]),
+        );
+        let gpu_handle = state.bind_clear_heap(l, &view);
+        assert!(gpu_handle.is_some());
+        assert_eq!(state.host_heaps, [OWN_VIEW_HEAP, OWN_SAMPLER_HEAP]);
+        assert_eq!(state.host_heaps, state.wanted_heaps());
+        list.run();
     }
 }
