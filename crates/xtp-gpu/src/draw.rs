@@ -345,6 +345,28 @@ impl ComputeRoot {
             }
         }
     }
+
+    fn set_constants(list: &HostList, compute: bool, param: u32, values: &[u32]) {
+        let l = &list.list;
+        // SAFETY: bind validated the root parameter and values slice.
+        unsafe {
+            if compute {
+                l.SetComputeRoot32BitConstants(
+                    param,
+                    values.len() as u32,
+                    values.as_ptr().cast(),
+                    0,
+                );
+            } else {
+                l.SetGraphicsRoot32BitConstants(
+                    param,
+                    values.len() as u32,
+                    values.as_ptr().cast(),
+                    0,
+                );
+            }
+        }
+    }
 }
 
 impl Drop for State {
@@ -1802,22 +1824,30 @@ impl State {
             pending.push((param, ComputeRoot::Constants(values.to_vec())));
             return;
         }
-        // A stage's constants, the same at every draw or dispatch of a
-        // series: the identical set is skipped, without copying the values.
-        if self.host_root_args[usize::from(compute)]
-            .iter()
-            .any(|(p, v)| {
-                *p == param && matches!(v, ComputeRoot::Constants(c) if c.as_slice() == values)
-            })
-        {
+        if root_dedup_off() {
+            ComputeRoot::set_constants(list, compute, param, values);
             return;
         }
-        self.bind_root(
-            list,
-            compute,
-            param,
-            ComputeRoot::Constants(values.to_vec()),
-        );
+        // A stage's constants, the same at every draw or dispatch of a
+        // series: the identical set is skipped, without copying the values,
+        // and updates reuse the existing buffer instead of reallocating.
+        let bound = &mut self.host_root_args[usize::from(compute)];
+        if let Some((_, existing)) = bound.iter_mut().find(|(p, _)| *p == param) {
+            if let ComputeRoot::Constants(current) = existing {
+                if current.as_slice() == values {
+                    return;
+                }
+                ComputeRoot::set_constants(list, compute, param, values);
+                current.clear();
+                current.extend_from_slice(values);
+                return;
+            }
+            ComputeRoot::set_constants(list, compute, param, values);
+            *existing = ComputeRoot::Constants(values.to_vec());
+            return;
+        }
+        ComputeRoot::set_constants(list, compute, param, values);
+        bound.push((param, ComputeRoot::Constants(values.to_vec())));
     }
 
     /// A split dispatch or mesh dispatch ([`indirect::direct`]) set the
@@ -1920,13 +1950,17 @@ impl State {
     }
 
     /// Groups root view copies where binding records no intervening GPU work.
-    /// A failed bind can still leave cached snapshots for later commands.
+    /// Re-entrant so per-stage and per-table copy batches coalesce across
+    /// all stages of a draw. A failed bind can still leave cached snapshots
+    /// for later commands.
     fn with_gpu_copy_batch<T>(&mut self, list: &HostList, bind: impl FnOnce(&mut Self) -> T) -> T {
-        debug_assert!(!self.own.batch_copies);
+        let nested = self.own.batch_copies;
         self.own.batch_copies = true;
         let result = bind(self);
-        self.own.finish_gpu_copies(list);
-        self.own.batch_copies = false;
+        if !nested {
+            self.own.finish_gpu_copies(list);
+            self.own.batch_copies = false;
+        }
         result
     }
 
@@ -1971,130 +2005,132 @@ impl State {
         // ([`State::heap_textures`]).
         self.bake_textures(list, p, compute);
         self.heap_textures(list);
-        for stage in &p.stages {
-            let t = stage.translated();
-            #[cfg(feature = "diagnostics")]
-            crate::frameprobe::begin(&stage.shader.hash);
-            let made = self.tables(list, &t.used, &t.host.table_slots, compute)?;
-            // Decoding binds a compute PSO and root signature. Restore the descriptor
-            // tables before setting the compute stage's root arguments.
-            if list.decode_pipeline.swap(false, Ordering::Relaxed) {
-                self.host_roots[1] = 0;
-                self.host_pipeline = 0;
-                self.bind_pipeline(list, p, compute);
-            }
-            if compute && let Some(program) = stage.shader.ambient {
-                self.ambient = self.ambient_views(program, &t.used, &made);
-                if self.ambient.is_none() {
-                    once!(hash = %stage.shader.hash, role = ?program.role, "ambient views unavailable");
+        self.with_gpu_copy_batch(list, |state| {
+            for stage in &p.stages {
+                let t = stage.translated();
+                #[cfg(feature = "diagnostics")]
+                crate::frameprobe::begin(&stage.shader.hash);
+                let made = state.tables(list, &t.used, &t.host.table_slots, compute)?;
+                // Decoding binds a compute PSO and root signature. Restore the descriptor
+                // tables before setting the compute stage's root arguments.
+                if list.decode_pipeline.swap(false, Ordering::Relaxed) {
+                    state.host_roots[1] = 0;
+                    state.host_pipeline = 0;
+                    state.bind_pipeline(list, p, compute);
                 }
-            }
-            let mut biases = Vec::new();
-            for &(slot, param) in &stage.root_uavs {
-                let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
-                else {
-                    return Err("a root UAV has no bound address");
-                };
-                let (handle, bias) = self.root_uav(list, address)?;
-                biases.push((slot, bias));
-                // The live heap keeps this view for the submission.
-                if compute {
-                    self.compute_root(list, param, ComputeRoot::Table(handle));
-                } else {
-                    self.bind_root(list, false, param, ComputeRoot::Table(handle));
+                if compute && let Some(program) = stage.shader.ambient {
+                    state.ambient = state.ambient_views(program, &t.used, &made);
+                    if state.ambient.is_none() {
+                        once!(hash = %stage.shader.hash, role = ?program.role, "ambient views unavailable");
+                    }
                 }
-            }
-            // XTP_DIAG_DIR_LIGHT: a directional light colour of ours written
-            // into the light record the deferred lighting reads, before the
-            // op (`frameprobe::dir_light`); before the probe, which then
-            // shows it.
-            #[cfg(feature = "diagnostics")]
-            if crate::frameprobe::dir_light_on() {
-                let tables = self.probe_tables(&t.used, &made, compute);
-                crate::frameprobe::dir_light(list, &tables);
-            }
-            // XTP_FRAME_PROBE: what the stage reads through its tables, and
-            // the host copies' bytes just before the op (`frameprobe`).
-            #[cfg(feature = "diagnostics")]
-            if crate::frameprobe::wanted(&stage.shader.hash) {
-                let tables = self.probe_tables(&t.used, &made, compute);
-                crate::frameprobe::stage(list, &stage.shader.hash, tables);
-            }
-            if let Some((param, dwords)) = stage.user_data {
-                let mut storage = [0u32; D3D12_MAX_ROOT_COST as usize];
-                let values = storage
-                    .get_mut(..dwords as usize)
-                    .ok_or("oversized root constants")?;
-                for u in &t.host.user_data {
-                    if u.root == xtp_shader::emit::DISPATCH_THREADS {
-                        values[u.index as usize] = *limits
-                            .get(u.dword as usize)
-                            .ok_or("invalid DispatchX axis")?;
-                        continue;
-                    }
-                    if u.root == xtp_shader::emit::ROOT_UAV_BIAS {
-                        values[u.index as usize] = biases
-                            .iter()
-                            .find(|b| b.0 == u.slot)
-                            .ok_or("missing root UAV bias")?
-                            .1;
-                        continue;
-                    }
-                    if matches!(u.root, SELF_SIZED_RAW_SRV | SELF_SIZED_VIEW_BYTES) {
-                        let table = match self.roots_ref(compute).get(usize::from(u.slot)) {
-                            Some(&Root::Table(table)) => Some(table),
-                            _ => None,
-                        };
-                        let (slot_and_bias, bytes) =
-                            self.self_sized_raw_srv(list, table, u.dword)?;
-                        values[u.index as usize] = if u.root == SELF_SIZED_RAW_SRV {
-                            slot_and_bias
-                        } else {
-                            bytes
-                        };
-                        continue;
-                    }
-                    if matches!(
-                        u.root,
-                        INDEXED_ADDRESS_SRV
-                            | PACKED_ADDRESS_SRV
-                            | SCALAR_ADDRESS_SRV
-                            | VECTOR_ADDRESS_SRV
-                    ) {
-                        let words = match self.roots_ref(compute).get(usize::from(u.slot)) {
-                            Some(Root::Constants(words)) => words.as_slice(),
-                            _ => &[],
-                        };
-                        let dword = u.dword as usize;
-                        let address = words.get(dword).and_then(|&lo| match u.root {
-                            PACKED_ADDRESS_SRV => Some(u64::from(lo) << 8),
-                            _ => words.get(dword + 1).map(|&hi| {
-                                (u64::from(hi) << 32)
-                                    | u64::from(if u.root == SCALAR_ADDRESS_SRV {
-                                        lo & !3
-                                    } else {
-                                        lo
-                                    })
-                            }),
-                        });
-                        values[u.index as usize] = if u.root == INDEXED_ADDRESS_SRV {
-                            self.indexed_address_srv(list, address)?
-                        } else {
-                            self.root_srv_slot(list, address.filter(|&a| a != 0))?.1
-                        };
-                        continue;
-                    }
-                    let fresh = (u.root == RootType::Table)
-                        .then(|| made.iter().find(|m| m.0 == u.slot))
-                        .flatten();
-                    values[u.index as usize] = match fresh {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                let mut biases = Vec::new();
+                for &(slot, param) in &stage.root_uavs {
+                    let Some(&Root::View(address)) = state.roots_ref(compute).get(usize::from(slot))
+                    else {
+                        return Err("a root UAV has no bound address");
                     };
+                    let (handle, bias) = state.root_uav(list, address)?;
+                    biases.push((slot, bias));
+                    // The live heap keeps this view for the submission.
+                    if compute {
+                        state.compute_root(list, param, ComputeRoot::Table(handle));
+                    } else {
+                        state.bind_root(list, false, param, ComputeRoot::Table(handle));
+                    }
                 }
-                self.host_constants(list, compute, param, values);
-            }
-            self.with_gpu_copy_batch(list, |state| {
+                // XTP_DIAG_DIR_LIGHT: a directional light colour of ours written
+                // into the light record the deferred lighting reads, before the
+                // op (`frameprobe::dir_light`); before the probe, which then
+                // shows it.
+                #[cfg(feature = "diagnostics")]
+                if crate::frameprobe::dir_light_on() {
+                    state.own.finish_gpu_copies(list);
+                    let tables = state.probe_tables(&t.used, &made, compute);
+                    crate::frameprobe::dir_light(list, &tables);
+                }
+                // XTP_FRAME_PROBE: what the stage reads through its tables, and
+                // the host copies' bytes just before the op (`frameprobe`).
+                #[cfg(feature = "diagnostics")]
+                if crate::frameprobe::wanted(&stage.shader.hash) {
+                    state.own.finish_gpu_copies(list);
+                    let tables = state.probe_tables(&t.used, &made, compute);
+                    crate::frameprobe::stage(list, &stage.shader.hash, tables);
+                }
+                if let Some((param, dwords)) = stage.user_data {
+                    let mut storage = [0u32; D3D12_MAX_ROOT_COST as usize];
+                    let values = storage
+                        .get_mut(..dwords as usize)
+                        .ok_or("oversized root constants")?;
+                    for u in &t.host.user_data {
+                        if u.root == xtp_shader::emit::DISPATCH_THREADS {
+                            values[u.index as usize] = *limits
+                                .get(u.dword as usize)
+                                .ok_or("invalid DispatchX axis")?;
+                            continue;
+                        }
+                        if u.root == xtp_shader::emit::ROOT_UAV_BIAS {
+                            values[u.index as usize] = biases
+                                .iter()
+                                .find(|b| b.0 == u.slot)
+                                .ok_or("missing root UAV bias")?
+                                .1;
+                            continue;
+                        }
+                        if matches!(u.root, SELF_SIZED_RAW_SRV | SELF_SIZED_VIEW_BYTES) {
+                            let table = match state.roots_ref(compute).get(usize::from(u.slot)) {
+                                Some(&Root::Table(table)) => Some(table),
+                                _ => None,
+                            };
+                            let (slot_and_bias, bytes) =
+                                state.self_sized_raw_srv(list, table, u.dword)?;
+                            values[u.index as usize] = if u.root == SELF_SIZED_RAW_SRV {
+                                slot_and_bias
+                            } else {
+                                bytes
+                            };
+                            continue;
+                        }
+                        if matches!(
+                            u.root,
+                            INDEXED_ADDRESS_SRV
+                                | PACKED_ADDRESS_SRV
+                                | SCALAR_ADDRESS_SRV
+                                | VECTOR_ADDRESS_SRV
+                        ) {
+                            let words = match state.roots_ref(compute).get(usize::from(u.slot)) {
+                                Some(Root::Constants(words)) => words.as_slice(),
+                                _ => &[],
+                            };
+                            let dword = u.dword as usize;
+                            let address = words.get(dword).and_then(|&lo| match u.root {
+                                PACKED_ADDRESS_SRV => Some(u64::from(lo) << 8),
+                                _ => words.get(dword + 1).map(|&hi| {
+                                    (u64::from(hi) << 32)
+                                        | u64::from(if u.root == SCALAR_ADDRESS_SRV {
+                                            lo & !3
+                                        } else {
+                                            lo
+                                        })
+                                }),
+                            });
+                            values[u.index as usize] = if u.root == INDEXED_ADDRESS_SRV {
+                                state.indexed_address_srv(list, address)?
+                            } else {
+                                state.root_srv_slot(list, address.filter(|&a| a != 0))?.1
+                            };
+                            continue;
+                        }
+                        let fresh = (u.root == RootType::Table)
+                            .then(|| made.iter().find(|m| m.0 == u.slot))
+                            .flatten();
+                        values[u.index as usize] = match fresh {
+                            Some(&(_, offset)) => offset,
+                            None => state.user_value(compute, u.slot, u.root, u.dword),
+                        };
+                    }
+                    state.host_constants(list, compute, param, values);
+                }
                 for &(slot, param) in &stage.root_cbvs {
                     let Some(&Root::View(address)) =
                         state.roots_ref(compute).get(usize::from(slot))
@@ -2111,52 +2147,52 @@ impl State {
                         state.bind_root(list, false, param, root);
                     }
                 }
-                Ok::<(), &'static str>(())
-            })?;
-            for &(slot, param) in &stage.root_srvs {
-                // Not a title root view: the host TLAS of a spliced walk.
-                if xtp_shader::emit::is_tlas_register(slot) {
-                    self.bind_tlas(list, stage, slot, param, compute)?;
-                    continue;
-                }
-                let tabled = crate::pipeline::host::root_srv_in_table(slot);
-                let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
-                else {
-                    once!(slot, "a shader reads a root view the title did not set");
-                    // An unset table is undefined: a null view instead.
-                    if tabled {
-                        self.root_srv_table(list, None, param, compute)?;
+                for &(slot, param) in &stage.root_srvs {
+                    // Not a title root view: the host TLAS of a spliced walk.
+                    if xtp_shader::emit::is_tlas_register(slot) {
+                        state.bind_tlas(list, stage, slot, param, compute)?;
+                        continue;
                     }
-                    continue;
-                };
-                #[cfg(feature = "diagnostics")]
-                crate::meshstat::root_view(address);
-                if tabled {
-                    self.root_srv_table(list, Some(address), param, compute)?;
-                    continue;
+                    let tabled = crate::pipeline::host::root_srv_in_table(slot);
+                    let Some(&Root::View(address)) = state.roots_ref(compute).get(usize::from(slot))
+                    else {
+                        once!(slot, "a shader reads a root view the title did not set");
+                        // An unset table is undefined: a null view instead.
+                        if tabled {
+                            state.root_srv_table(list, None, param, compute)?;
+                        }
+                        continue;
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    crate::meshstat::root_view(address);
+                    if tabled {
+                        state.root_srv_table(list, Some(address), param, compute)?;
+                        continue;
+                    }
+                    let Some(gpu) = root_srv_direct(list, address) else {
+                        continue;
+                    };
+                    // The address is in the memory the list keeps alive.
+                    let root = ComputeRoot::Srv(gpu);
+                    if compute {
+                        state.compute_root(list, param, root);
+                    } else {
+                        state.bind_root(list, false, param, root);
+                    }
                 }
-                let Some(gpu) = root_srv_direct(list, address) else {
-                    continue;
-                };
-                // The address is in the memory the list keeps alive.
-                let root = ComputeRoot::Srv(gpu);
-                if compute {
-                    self.compute_root(list, param, root);
-                } else {
-                    self.bind_root(list, false, param, root);
+                if let Some(param) = stage.stride_table {
+                    let gpu = state.stride_table(list)?;
+                    // The table lives with its heap, which the list keeps, and
+                    // the list keeps the table too.
+                    if compute {
+                        state.compute_root(list, param, ComputeRoot::Srv(gpu));
+                    } else {
+                        state.bind_root(list, false, param, ComputeRoot::Srv(gpu));
+                    }
                 }
             }
-            if let Some(param) = stage.stride_table {
-                let gpu = self.stride_table(list)?;
-                // The table lives with its heap, which the list keeps, and
-                // the list keeps the table too.
-                if compute {
-                    self.compute_root(list, param, ComputeRoot::Srv(gpu));
-                } else {
-                    self.bind_root(list, false, param, ComputeRoot::Srv(gpu));
-                }
-            }
-        }
+            Ok::<(), &'static str>(())
+        })?;
         // XTP_SHADER_LOOP_COUNT: the pipeline's dword of the loop-limit
         // counters, which its shaders add their stopped lanes to.
         if let Some((param, slot)) = p.loop_counter {
@@ -2509,6 +2545,7 @@ impl State {
             video_room(video)
         };
         let mut spent = 0;
+        let mut barriers = BarrierBatch::new();
         for &(index, write) in &pass.due {
             // With the host's commit too low for new staging buffers, no
             // host texture is made for them either (`host::commit`).
@@ -2600,7 +2637,7 @@ impl State {
                     continue;
                 }
             }
-            readable(list, &sampled, &view);
+            readable(list, &sampled, &view, &mut barriers);
             crate::descriptor::host::note_heap_texture(index, at, texture, "uploaded first");
             #[cfg(feature = "diagnostics")]
             uploads.0.push(index);
@@ -2751,7 +2788,7 @@ impl State {
                     continue;
                 }
             }
-            readable(list, &sampled, &view);
+            readable(list, &sampled, &view, &mut barriers);
             if let Change::Unknown(bytes) = change {
                 hashing += bytes;
                 counts.hashed += 1;
@@ -2767,6 +2804,7 @@ impl State {
                 uploads.1.push(index);
             }
         }
+        barriers.flush(list);
         if let Some(last) = last {
             host.textures_checked(last);
         }
@@ -3175,7 +3213,6 @@ impl State {
         let aligned = gpu.is_multiple_of(256);
         // SAFETY: a live buffer.
         if aligned && s.offset(address) + CBV_SPAN <= unsafe { s.buffer.GetDesc() }.Width {
-            self.own.finish_gpu_copies(list);
             s.refresh(list, address, len);
             list.note_buffer_read(
                 &s.buffer,
@@ -3837,7 +3874,9 @@ impl State {
             if split && let Some((param, _)) = p.group_base() {
                 self.forget_group_base(false, param);
             }
-            list.mark_uav_dirty();
+            if p.writes_uav {
+                list.mark_uav_dirty();
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
             Ok(())
         });
@@ -3859,7 +3898,13 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(
+        &self,
+        list: &HostList,
+        u: &UsedResource,
+        compute: bool,
+        barriers: &mut BarrierBatch,
+    ) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -3871,7 +3916,7 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u, &view);
+            readable(list, u, &view, barriers);
         }
         // Brought up to date here: passes over the textures shaders pick
         // by index leave the slot to such draws.
@@ -3945,9 +3990,10 @@ impl State {
                 fresh.insert(slot);
             }
         }
+        let mut barriers = BarrierBatch::new();
         for u in used.iter().filter(tables) {
             if !fresh.contains(u.slot) {
-                self.table_entry(list, u, compute);
+                self.table_entry(list, u, compute, &mut barriers);
             }
         }
         let mut made = Vec::new();
@@ -3993,7 +4039,7 @@ impl State {
                 for u in entries.filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u, &view);
+                        readable(list, u, &view, &mut barriers);
                     }
                 }
                 made.push((slot, offset(first)));
@@ -4050,7 +4096,7 @@ impl State {
                             if let Some(u) = used {
                                 // Preparing a non-CBV may record GPU work.
                                 state.own.finish_gpu_copies(list);
-                                readable(list, u, &view);
+                                readable(list, u, &view, &mut barriers);
                             }
                         }
                         None => {
@@ -4068,6 +4114,7 @@ impl State {
             self.new_descriptors.push(NewDescriptor::Table(key));
             made.push((slot, offset(first)));
         }
+        barriers.flush(list);
         Ok(made)
     }
 
@@ -4239,7 +4286,9 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            list.mark_uav_dirty();
+            if p.writes_uav {
+                list.mark_uav_dirty();
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             meshes.ran();
@@ -4379,7 +4428,9 @@ impl State {
                     list.list
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 };
-                list.mark_uav_dirty();
+                if p.writes_uav {
+                    list.mark_uav_dirty();
+                }
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 meshes.ran();
@@ -4687,7 +4738,9 @@ impl State {
                 out.offset,
             );
         }
-        list.mark_uav_dirty();
+        if p.writes_uav || kind == DISPATCH {
+            list.mark_uav_dirty();
+        }
         #[cfg(feature = "diagnostics")]
         if indexed_rect {
             crate::list::cuts::INDIRECT_RECT_RECORDED.fetch_add(1, Ordering::Relaxed);
@@ -4927,9 +4980,42 @@ pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSign
     Some(signature)
 }
 
+struct BarrierBatch {
+    items: [D3D12_RESOURCE_BARRIER; 16],
+    len: usize,
+}
+
+impl BarrierBatch {
+    fn new() -> Self {
+        Self {
+            items: std::array::from_fn(|_| Default::default()),
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, list: &HostList, barrier: Option<D3D12_RESOURCE_BARRIER>) {
+        let Some(barrier) = barrier else {
+            return;
+        };
+        self.items[self.len] = barrier;
+        self.len += 1;
+        if self.len == self.items.len() {
+            self.flush(list);
+        }
+    }
+
+    fn flush(&mut self, list: &HostList) {
+        if self.len != 0 {
+            // SAFETY: an open list and live resources.
+            unsafe { list.list.ResourceBarrier(&self.items[..self.len]) };
+            self.len = 0;
+        }
+    }
+}
+
 /// Gets what a shader reads or writes through a view ready: buffer data
 /// copied, textures moved to the state they need.
-fn readable(list: &HostList, u: &UsedResource, view: &View) {
+fn readable(list: &HostList, u: &UsedResource, view: &View, barriers: &mut BarrierBatch) {
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
@@ -4966,7 +5052,10 @@ fn readable(list: &HostList, u: &UsedResource, view: &View) {
             crate::frameprobe::texture(list, *resource as This, false);
             crate::resource::alias_copy(list, *resource as This);
             list.twin_use(*resource as This, false, false);
-            crate::list::ensure_state(list, *resource as This, SHADER_RESOURCE);
+            barriers.push(
+                list,
+                crate::list::texture_transition(list, *resource as This, SHADER_RESOURCE),
+            );
             #[cfg(feature = "diagnostics")]
             if let Some(t) = crate::resource::host_resource(*resource as This) {
                 // SAFETY: a live resource.
@@ -4992,7 +5081,10 @@ fn readable(list: &HostList, u: &UsedResource, view: &View) {
             list.twin_use(*resource as This, true, true);
             // Which twin the view writes, of a depth-stencil texture's two.
             list.twin_view_written(*resource as This, view);
-            crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+            barriers.push(
+                list,
+                crate::list::texture_transition(list, *resource as This, UNORDERED_ACCESS),
+            );
         }
         _ => {}
     }
@@ -10107,6 +10199,155 @@ float4 ps(V v) : SV_Target { return v.color; }
         assert!(gpu_handle.is_some());
         assert_eq!(state.host_heaps, [OWN_VIEW_HEAP, OWN_SAMPLER_HEAP]);
         assert_eq!(state.host_heaps, state.wanted_heaps());
+        list.run();
+    }
+
+    #[test]
+    fn host_constants_reuses_buffer_and_deduplicates() {
+        use crate::pipeline::host::GraphicsState;
+        use xtp_shader::HwStage;
+        use xtp_shader::emit::HostShader;
+        use xtp_shader::emit::rect_gs::probe;
+        let test = "draw::tests::host_constants_reuses_buffer_and_deduplicates";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let shader = |name, stage, dxil, user_data| {
+            crate::pipeline::test_shader(
+                name,
+                HostShader {
+                    stage,
+                    dxil,
+                    group_base: None,
+                    user_data,
+                    samplers: vec![],
+                    static_samplers: vec![],
+                    root_cbvs: vec![],
+                    root_srvs: vec![],
+                    root_uavs: vec![],
+                    stride_table: false,
+                    run_time_buffers: 0,
+                    table_slots: Vec::new(),
+                },
+            )
+        };
+        let vs = probe::vertex(
+            &[[-1., -1., 0., 1.], [-1., 3., 0., 1.], [3., -1., 0., 1.]],
+            &[[1.; 4]; 3],
+            &[1; 3],
+        );
+        let mut graphics = GraphicsState::default();
+        graphics.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        graphics.targets.NumRenderTargets = 1;
+        graphics.targets.RTFormats[0] = DXGI_FORMAT(28);
+        let user_data = (0..3)
+            .map(|i| xtp_shader::emit::UserData {
+                index: i,
+                slot: 0,
+                root: RootType::Constants,
+                dword: i,
+            })
+            .collect();
+        let pipeline = crate::pipeline::test_graphics_pipeline(
+            vec![
+                shader("vertex", HwStage::Vs, vs, user_data),
+                shader("pixel", HwStage::Ps, probe::pixel(), vec![]),
+            ],
+            graphics,
+            &[0],
+        );
+        let list = TitleList::new();
+        let l = list.host();
+        let mut state = State::default();
+        let p = crate::pipeline::host_pipeline(pipeline).expect("the test pipeline");
+        state.bind_pipeline(l, p, false);
+
+        state.host_constants(l, false, 0, &[1, 2, 3]);
+        let ptr = match &state.host_root_args[0][0].1 {
+            ComputeRoot::Constants(v) => v.as_ptr(),
+            other => panic!("expected constants, got {other:?}"),
+        };
+        state.host_constants(l, false, 0, &[1, 2, 3]);
+        state.host_constants(l, false, 0, &[4, 5, 6]);
+        let (ptr_after, vals) = match &state.host_root_args[0][0].1 {
+            ComputeRoot::Constants(v) => (v.as_ptr(), v.as_slice()),
+            other => panic!("expected constants, got {other:?}"),
+        };
+        assert_eq!(ptr_after, ptr, "constants update reuses Vec allocation");
+        assert_eq!(vals, &[4, 5, 6]);
+        list.run();
+    }
+
+    #[test]
+    fn graphics_draw_without_uavs_does_not_dirty_uav_state() {
+        use crate::pipeline::host::GraphicsState;
+        use xtp_shader::HwStage;
+        use xtp_shader::emit::HostShader;
+        use xtp_shader::emit::rect_gs::probe;
+        let test = "draw::tests::graphics_draw_without_uavs_does_not_dirty_uav_state";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let list = TitleList::new();
+        let l = list.host();
+        let _ = l.take_uav_dirty();
+        assert!(!l.uav_dirty());
+
+        let shader = |name, stage, dxil, user_data| {
+            crate::pipeline::test_shader(
+                name,
+                HostShader {
+                    stage,
+                    dxil,
+                    group_base: None,
+                    user_data,
+                    samplers: vec![],
+                    static_samplers: vec![],
+                    root_cbvs: vec![],
+                    root_srvs: vec![],
+                    root_uavs: vec![],
+                    stride_table: false,
+                    run_time_buffers: 0,
+                    table_slots: Vec::new(),
+                },
+            )
+        };
+        let vs = probe::vertex(
+            &[[-1., -1., 0., 1.], [-1., 3., 0., 1.], [3., -1., 0., 1.]],
+            &[[1.; 4]; 3],
+            &[1; 3],
+        );
+        let mut graphics = GraphicsState::default();
+        graphics.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        graphics.targets.NumRenderTargets = 1;
+        graphics.targets.RTFormats[0] = DXGI_FORMAT(28);
+        let user_data = (0..3)
+            .map(|i| xtp_shader::emit::UserData {
+                index: i,
+                slot: 0,
+                root: RootType::Constants,
+                dword: i,
+            })
+            .collect();
+        let pipeline = crate::pipeline::test_graphics_pipeline(
+            vec![
+                shader("vertex", HwStage::Vs, vs, user_data),
+                shader("pixel", HwStage::Ps, probe::pixel(), vec![]),
+            ],
+            graphics,
+            &[0],
+        );
+        let p = crate::pipeline::host_pipeline(pipeline).expect("the test pipeline");
+        assert!(!p.writes_uav, "plain test graphics pipeline has no UAVs");
+
+        let mut state = State::default();
+        state.set_pipeline(pipeline);
+        state.set_topology(l, 4);
+        state.draw(l, 3, 1, 0, 0);
+        assert!(
+            !l.uav_dirty(),
+            "graphics draw without UAVs must not mark list UAV-dirty"
+        );
         list.run();
     }
 }
