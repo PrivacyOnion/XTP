@@ -30,7 +30,15 @@
 //! the whole budget, before). A texture whose memory no longer hashes as
 //! what was detiled is hashed at its next check whatever its guards say,
 //! refreshed if it changed, and logged once (with the count of such changes
-//! so far). Its budget costs at most 0.65 ms a frame on a build-farm CPU
+//! so far). Its budget a frame is bounded in time too
+//! (`XTP_TEXTURE_NET_MS`, 2 ms a walk): it bounded the bytes, not the time,
+//! and a walk reading cold, paged-out title memory paid hundreds of hard
+//! faults in one `textures` phase, every texture step of the frame waiting
+//! behind it on `NET`'s lock — the frame's `textures` line read hundreds of
+//! ms over an upload of a tenth of a MiB. A walk reads user-side first (the
+//! reads a check's snapshot takes), through the kernel where those cannot,
+//! and reads a smaller slice after one paid too much of the cap. Its budget
+//! costs at most 0.65 ms a frame on a build-farm CPU
 //! (`tests::net_costs`), 0.86 ms on the L4 VM's; not measured in the world
 //! yet.
 //!
@@ -1874,6 +1882,74 @@ impl Allowance {
 /// what is left of a budget is hashed over several.
 const NET_SLICE: usize = 256 << 10;
 
+/// The least bytes a slice reads ([`net_slice_after`]): small enough that a
+/// read of cold, paged-out memory overshoots a walk's time cap by a few ms,
+/// large enough that hashing a budget of them costs no more reads of the
+/// memory than the bytes.
+const NET_SLICE_MIN: usize = 4 << 10;
+
+/// The safety net's time cap a walk ([`net_walk`]), 2 ms
+/// (`XTP_TEXTURE_NET_MS`): the budget bounded its bytes, not its time, and
+/// a walk reading cold, paged-out title memory paid hundreds of hard faults
+/// in one `textures` phase, every texture step of the frame waiting behind
+/// it on `NET`'s lock. `0`, `off` or `false`: uncapped, the bytes alone
+/// bound it.
+fn net_cap_of(value: Option<&str>) -> Option<Duration> {
+    const DEFAULT_MS: u64 = 2;
+    match value.map(str::trim) {
+        None => Some(Duration::from_millis(DEFAULT_MS)),
+        Some(v) if off(v) => None,
+        Some(v) => Some(Duration::from_millis(v.parse::<u64>().unwrap_or_else(
+            |_| {
+                tracing::warn!(
+                    value = v,
+                    "XTP_TEXTURE_NET_MS is not a number of ms: {DEFAULT_MS}"
+                );
+                DEFAULT_MS
+            },
+        ))),
+    }
+}
+
+/// [`net_cap_of`] of `XTP_TEXTURE_NET_MS`.
+fn net_cap() -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    *CAP.get_or_init(|| net_cap_of(env("XTP_TEXTURE_NET_MS").as_deref()))
+}
+
+/// The size of the slice the net reads next, after one of `slice` bytes
+/// took `us` µs against a cap of `cap_us` (`u64::MAX`: uncapped): one that
+/// paid more than half the cap read cold, paged-out memory, and the next
+/// reads half as much, [`NET_SLICE_MIN`] at the least, so a walk overshoots
+/// its cap by a slice, not by its whole budget; one that paid less than a
+/// quarter of it grows back towards [`NET_SLICE`] fourfold. Uncapped, the
+/// full slice. Pure, so tests.
+fn net_slice_after(slice: usize, us: u64, cap_us: u64) -> usize {
+    if cap_us == u64::MAX {
+        return NET_SLICE;
+    }
+    if us * 2 > cap_us {
+        (slice / 2).max(NET_SLICE_MIN)
+    } else if us * 4 < cap_us && slice < NET_SLICE {
+        (slice * 4).min(NET_SLICE)
+    } else {
+        slice
+    }
+}
+
+/// Reads `read` bytes of title memory at `at` for the net's hashing: plain
+/// user-mode loads first (the path a check's snapshot takes, which leaves
+/// guarded pages alone and fails cleanly, the kernel reading the pieces
+/// they cannot), through the kernel whole where even that reads nothing.
+/// The net read every slice through the kernel before, a system call a
+/// slice, where the checks of the same textures read user-side.
+fn net_read_slice(at: *const u8, read: &mut [u8]) -> bool {
+    // SAFETY: `read` holds initialized `u8` bytes; as `MaybeUninit<u8>` it
+    // is the same memory, which the read fills or fails to.
+    let dst = unsafe { &mut *(read as *mut [u8] as *mut [std::mem::MaybeUninit<u8>]) };
+    crate::shadow::read_title_all_with(dst, at as usize, false) || crate::host::read_into(at, read)
+}
+
 /// The shortest time from one lap of the safety net to the next: textures
 /// that take less than its budget are not hashed again at every frame.
 const NET_LAP: Duration = Duration::from_secs(2);
@@ -1900,6 +1976,9 @@ struct Net {
     pending: VecDeque<Arc<Staging>>,
     /// Room for what it reads.
     read: Vec<u8>,
+    /// The bytes the next slice reads ([`net_slice_after`]; 0 until the
+    /// first walk, which takes [`NET_SLICE`]).
+    slice: usize,
 }
 
 /// A texture the safety net is hashing: how far it got, the hash so far,
@@ -1951,14 +2030,23 @@ static NET_LATER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// allows of the guarded textures checked since it last hashed them, in
 /// resource order from where it stopped, a lap every [`NET_LAP`] at most,
 /// and marks suspect those whose memory no longer hashes as what was
-/// detiled. One scan of the map gathers every texture marked so far
-/// ([`gather_sampled`]); the walks of a frame's budget hash what it holds.
-/// With nothing marked (a clean frame's checks marked nothing new: the
+/// detiled. One scan gathers the marks of [`GATHER_LOOKS`] entries of the
+/// map ([`gather_sampled`], the cursor carrying on); the walks of a frame's
+/// budget hash what it holds. With nothing marked (a clean frame's checks
+/// marked nothing new: the
 /// world's textures in write-watched memory never are), no scan at all —
 /// before, every check of the frame walked the map from where the last walk
 /// stopped, an atomic exchange on each texture it passed, hundreds of full
-/// maps a frame at tens of submissions of serial texture steps.
+/// maps a frame at tens of submissions of serial texture steps. The walk
+/// stops at its time cap too ([`net_cap`]): the rest of the frame's budget
+/// waits for the next walk, its hashing state carried over mid-texture.
 pub(crate) fn net_walk() {
+    net_walk_within(net_cap());
+}
+
+/// [`net_walk`] within the time cap `cap` (`None`: uncapped). Tests pass a
+/// cap of their own.
+fn net_walk_within(cap: Option<Duration>) {
     let budget = net_budget();
     if budget == 0 {
         return;
@@ -1973,10 +2061,21 @@ pub(crate) fn net_walk() {
         hashing,
         pending,
         read,
+        slice,
     } = net.get_or_insert_with(Net::default);
+    if *slice == 0 {
+        *slice = NET_SLICE;
+    }
     allowance.renew(budget, frame, now);
+    let cap_us = cap.map_or(u64::MAX, |c| c.as_micros() as u64);
     let mut hashed = 0;
     while allowance.left > 0 {
+        if started.elapsed().as_micros() as u64 >= cap_us {
+            // Capped: the rest of this frame's budget is forfeited (the
+            // next frame's renews), the hashing carried over.
+            allowance.left = 0;
+            continue;
+        }
         let Some(h) = hashing else {
             if pending.is_empty() {
                 // Nothing marked, nothing mid-lap to look for: the rest
@@ -2005,10 +2104,14 @@ pub(crate) fn net_walk() {
         };
         let size = h.staging.layout.size as usize;
         if h.at < size {
-            let n = (size - h.at).min(NET_SLICE).min(allowance.left as usize);
-            read.resize(NET_SLICE, 0);
-            // Through the kernel: the title may unmap the memory meanwhile.
-            if !crate::host::read_into(h.staging.memory.wrapping_add(h.at), &mut read[..n]) {
+            let n = (size - h.at).min(*slice).min(allowance.left as usize);
+            read.resize(n, 0);
+            let slice_at = Instant::now();
+            let ok = net_read_slice(h.staging.memory.wrapping_add(h.at), &mut read[..n]);
+            // A slice that paid too much read cold, paged-out memory: read
+            // less next, so the cap is not overshot by the whole budget.
+            *slice = net_slice_after(*slice, slice_at.elapsed().as_micros() as u64, cap_us);
+            if !ok {
                 // Not all mapped: its check sees to it.
                 *hashing = None;
                 continue;
@@ -2055,17 +2158,35 @@ fn sampled_take(flag: &AtomicBool, count: &AtomicU64) -> bool {
     }
 }
 
+/// The most entries one scan of the map visits, and the most it gathers
+/// ([`gather_sampled`]): the scan touches every staging state it passes,
+/// and the world's thousands of them page in under host memory pressure —
+/// a walk paid hundreds of hard faults in one scan of all of them,
+/// `STAGING`'s lock held while the texture steps waited on it. The cursor
+/// carries on where a scan stopped, so the walks of the coming budgets
+/// gather the rest: a marked texture waits a few walks longer to be hashed.
+const GATHER_LOOKS: usize = 1024;
+
 /// Every texture after `cursor` checked through its guards since the safety
 /// net last hashed it, going round to the first resource if a lap is due
-/// (`lap`: when the last one began), a lap of the map at most, in resource
-/// order. One scan gathers them all, where before the walk scanned the map
-/// again for every texture it hashed. Each gathered one is taken
-/// (`sampled.load`, then [`sampled_take`]): a plain load passes the map's
-/// crowded cache lines, the exchange only where a texture is marked.
+/// (`lap`: when the last one began), [`GATHER_LOOKS`] entries of the map at
+/// most, in resource order. Each gathered one is taken (`sampled.load`,
+/// then [`sampled_take`]): a plain load passes the map's crowded cache
+/// lines, the exchange only where a texture is marked.
 fn gather_sampled(
     cursor: &mut usize,
     lap: &mut Option<Instant>,
     now: Instant,
+) -> Vec<Arc<Staging>> {
+    gather_sampled_looks(cursor, lap, now, GATHER_LOOKS)
+}
+
+/// [`gather_sampled`] visiting `looks` entries of the map at most (tests).
+fn gather_sampled_looks(
+    cursor: &mut usize,
+    lap: &mut Option<Instant>,
+    now: Instant,
+    looks: usize,
 ) -> Vec<Arc<Staging>> {
     use std::ops::Bound::{Excluded, Unbounded};
     let mut gathered = Vec::new();
@@ -2074,7 +2195,10 @@ fn gather_sampled(
         return gathered;
     };
     let after = map.range((Excluded(*cursor), Unbounded));
-    for (&resource, s) in after.chain(map.range(..=*cursor)).take(map.len()) {
+    for (&resource, s) in after
+        .chain(map.range(..=*cursor))
+        .take(looks.min(map.len()))
+    {
         if resource <= *cursor {
             // Round again.
             if !lap_due(*lap, now) {
@@ -4239,6 +4363,175 @@ pub(crate) mod tests {
         }
         crate::watch::title_memory_remapped(view, 3 * MIB);
         let _ = other;
+    }
+
+    #[test]
+    fn the_net_time_cap_follows_its_variable_and_adapts_the_slice() {
+        assert_eq!(net_cap_of(None), Some(Duration::from_millis(2)));
+        assert_eq!(net_cap_of(Some("5")), Some(Duration::from_millis(5)));
+        assert_eq!(net_cap_of(Some(" 5 ")), Some(Duration::from_millis(5)));
+        // `0`, `off` or `false`: uncapped, the bytes alone bound the walk.
+        assert_eq!(net_cap_of(Some("0")), None);
+        assert_eq!(net_cap_of(Some("off")), None);
+        assert_eq!(net_cap_of(Some("false")), None);
+        assert_eq!(net_cap_of(Some("soon")), Some(Duration::from_millis(2)));
+
+        // A slice that paid more than half the cap read cold, paged-out
+        // memory: the next reads half as much, the least slice at the
+        // least; one that paid less than a quarter grows back fourfold,
+        // the full slice at the most; uncapped, always the full slice.
+        assert_eq!(net_slice_after(NET_SLICE, 3_000, 2_000), NET_SLICE / 2);
+        assert_eq!(net_slice_after(NET_SLICE / 2, 1_100, 2_000), NET_SLICE / 4);
+        assert_eq!(net_slice_after(NET_SLICE_MIN, 3_000, 2_000), NET_SLICE_MIN);
+        assert_eq!(net_slice_after(NET_SLICE / 16, 100, 2_000), NET_SLICE / 4);
+        assert_eq!(net_slice_after(NET_SLICE / 4, 100, 2_000), NET_SLICE);
+        assert_eq!(net_slice_after(NET_SLICE, 100, 2_000), NET_SLICE);
+        assert_eq!(net_slice_after(NET_SLICE / 2, 500, 2_000), NET_SLICE / 2);
+        assert_eq!(net_slice_after(NET_SLICE, 3_000, u64::MAX), NET_SLICE);
+        assert_eq!(net_slice_after(NET_SLICE / 16, 3_000, u64::MAX), NET_SLICE);
+    }
+
+    /// A walk stops at its time cap: a cap of none hashes nothing, and no
+    /// mark is taken — the marked textures wait for a walk that hashes.
+    /// An uncapped walk hashes what was marked through the user-side reads
+    /// ([`net_read_slice`]), each hash telling a change the guards never
+    /// saw (the textures were never detiled).
+    #[test]
+    fn the_net_walk_stops_at_its_time_cap() {
+        let test = "texture::tests::the_net_walk_stops_at_its_time_cap";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let _host = gpu.host();
+        if !guards() || net_budget() == 0 {
+            return;
+        }
+        let _serial = crate::watch::tests::serial();
+        const MIB: usize = 1 << 20;
+        let (view, other) = section_views(2 * MIB);
+        let marked: Vec<(This, Arc<Staging>)> = (0..2)
+            .map(|i| {
+                let (resource, texture) = square_texture_in(view + i * MIB, 512);
+                let staging = staging(resource, texture).unwrap();
+                assert_eq!(
+                    staging.layout.size as usize, MIB,
+                    "a MiB of title memory each"
+                );
+                assert!(!staging.suspect.load(Ordering::Relaxed), "not yet walked");
+                sampled_set(&staging.sampled, &SAMPLED);
+                (resource, staging)
+            })
+            .collect();
+        // Capped at none: nothing hashed, nothing taken.
+        net_walk_within(Some(Duration::ZERO));
+        for (_, s) in &marked {
+            assert!(s.sampled.load(Ordering::Relaxed), "still marked");
+            assert!(!s.suspect.load(Ordering::Relaxed), "not hashed");
+        }
+        // Uncapped, a walk's budget hashes what was marked.
+        let mut frames = 0;
+        while marked
+            .iter()
+            .any(|(_, s)| !s.suspect.load(Ordering::Relaxed))
+        {
+            frames += 1;
+            assert!(frames <= 6, "only {frames} frames for 2 marked textures");
+            net_next_frame();
+            net_walk_within(None);
+        }
+        for (_, s) in &marked {
+            assert!(!s.sampled.load(Ordering::Relaxed), "taken where gathered");
+        }
+        type Release = extern "system" fn(This) -> u32;
+        for (resource, _) in &marked {
+            assert_eq!(
+                crate::object::slot::<Release>(*resource, 0x10)(*resource),
+                0
+            );
+        }
+        crate::watch::title_memory_remapped(view, 2 * MIB);
+        let _ = other;
+    }
+
+    /// One gather scan visits `looks` entries of the map at most, gathering
+    /// at most those: the marks it passes over wait for the scans after it,
+    /// whose cursor carries on where it stopped.
+    #[test]
+    fn a_gather_scan_visits_only_its_looks() {
+        let test = "texture::tests::a_gather_scan_visits_only_its_looks";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let _host = gpu.host();
+        if !guards() || net_budget() == 0 {
+            return;
+        }
+        let _serial = crate::watch::tests::serial();
+        const STEP: usize = 64 << 10;
+        let (view, other) = section_views(4 * STEP);
+        let marked: Vec<(This, Arc<Staging>)> = (0..4)
+            .map(|i| {
+                let (resource, texture) = texture_in(view + i * STEP);
+                let staging = staging(resource, texture).unwrap();
+                sampled_set(&staging.sampled, &SAMPLED);
+                (resource, staging)
+            })
+            .collect();
+        let mut cursor = 0usize;
+        let mut lap = None;
+        let now = Instant::now();
+        let mut gathered = Vec::new();
+        for _ in 0..1000 {
+            let found = gather_sampled_looks(&mut cursor, &mut lap, now, 2);
+            assert!(found.len() <= 2, "{} gathered of 2 looks", found.len());
+            gathered.extend(found.iter().map(|s| s.id));
+            if marked
+                .iter()
+                .all(|(_, s)| !s.sampled.load(Ordering::Relaxed))
+            {
+                break;
+            }
+        }
+        for (_, s) in &marked {
+            assert!(
+                gathered.contains(&s.id),
+                "the mark of {} never gathered",
+                s.id
+            );
+        }
+        type Release = extern "system" fn(This) -> u32;
+        for (resource, _) in &marked {
+            assert_eq!(
+                crate::object::slot::<Release>(*resource, 0x10)(*resource),
+                0
+            );
+        }
+        crate::watch::title_memory_remapped(view, 4 * STEP);
+        let _ = other;
+    }
+
+    /// The net's slice read: plain user-mode loads read a committed view
+    /// whole, the bytes matching; where they cannot (a page decommitted),
+    /// the read says so.
+    #[test]
+    fn net_reads_user_side_first_and_says_where_it_cannot() {
+        let test = "texture::tests::net_reads_user_side_first_and_says_where_it_cannot";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+        const LEN: usize = 64 << 10;
+        const PAGE: usize = 4096;
+        let at = private_memory(LEN, false);
+        // SAFETY: committed private memory of our own, unused meanwhile.
+        unsafe { (at as *mut u8).write_bytes(0x5a, LEN) };
+        let mut read = vec![0u8; PAGE];
+        assert!(net_read_slice(at as *const u8, &mut read));
+        assert!(read.iter().all(|&b| b == 0x5a));
+        // SAFETY: pages of our own allocation; nothing reads them meanwhile.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, LEN, MEM_DECOMMIT) }, 0);
+        assert!(!net_read_slice(at as *const u8, &mut read));
+        free_memory(at, LEN);
     }
 
     /// Two read-write views of one fresh pagefile section of `len` bytes:
