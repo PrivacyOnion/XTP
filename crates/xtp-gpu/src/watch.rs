@@ -188,8 +188,6 @@ pub(crate) fn changed_since(start: usize, end: usize, since: u64) -> bool {
 }
 
 struct Journal {
-    /// Numbers the askings; 0 is "never".
-    asked: u64,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// The 64 KiB pages of the last answer, sorted and distinct, reused
@@ -202,13 +200,24 @@ struct Journal {
 }
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
-    asked: 0,
     found: Vec::new(),
     dirty: Vec::new(),
     poll_runs: Vec::new(),
     poll_unwatched: Vec::new(),
     poll_stack: Vec::new(),
 });
+
+/// Monotonic stamp counter, serialized with [`stamp`]/[`stamp_runs`]/[`stamp_pages`]
+/// so no two threads ever overwrite a newer stamp with an older one, while
+/// keeping `JOURNAL` free for `GetWriteWatch` polling. Lock order:
+/// `JOURNAL` -> `GUARDS` -> `ASKED`.
+static ASKED: Mutex<u64> = Mutex::new(0);
+
+fn with_next_stamp<T>(f: impl FnOnce(u64) -> T) -> T {
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    *asked += 1;
+    f(*asked)
+}
 
 impl Journal {
     /// Interroge Windows sur des pages entières et garde sa réponse dans `found`.
@@ -293,16 +302,16 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
         stack.clear();
         stack.extend(todo.into_iter().rev());
 
-        let ask_guard = |first: usize, last: usize| -> Option<Vec<(usize, usize)>> {
+        let ask_guard = |first: usize, last: usize, runs: &mut Vec<(usize, usize)>| -> bool {
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE);
+            let ok = guard_into(first * PAGE, last * PAGE, runs);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(
                 crate::copystat::C::GuardUs,
                 guarding.elapsed().as_micros() as u64,
             );
-            written
+            ok
         };
 
         while let Some((a, b)) = stack.pop() {
@@ -311,9 +320,7 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                 if k < b {
                     stack.push((k, b));
                 }
-                if let Some(dirty) = ask_guard(a, k) {
-                    runs.extend(dirty);
-                } else {
+                if !ask_guard(a, k, &mut runs) {
                     unwatched.push((a, k));
                 }
                 continue;
@@ -330,7 +337,9 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                 unwatched.push((a, seg_end));
                 continue;
             };
-            use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE};
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE,
+            };
             if info.mem_type == MEM_MAPPED {
                 let mut seg_end = info.end_page.min(b);
                 while seg_end < b {
@@ -349,9 +358,7 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                 if seg_end < b {
                     stack.push((seg_end, b));
                 }
-                if let Some(dirty) = ask_guard(a, seg_end) {
-                    runs.extend(dirty);
-                } else {
+                if !ask_guard(a, seg_end, &mut runs) {
                     unwatched.push((a, seg_end));
                 }
             } else if info.mem_type == MEM_PRIVATE && info.alloc_base != 0 {
@@ -371,7 +378,9 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                 }
                 if alloc_end < b {
                     stack.push((alloc_end, b));
-                    if let Some(count) = j.poll(a..alloc_end) {
+                    if info.state == MEM_COMMIT
+                        && let Some(count) = j.poll(a..alloc_end)
+                    {
                         j.dirty.extend(j.found[..count].iter().map(|&at| at / PAGE));
                     } else {
                         unwatched.push((a, alloc_end));
@@ -395,14 +404,15 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
             add(C::Watches, 1);
             add(C::WatchUs, started.elapsed().as_micros() as u64);
         }
-        j.asked += 1;
-        let now = j.asked;
         j.dirty.sort_unstable();
         j.dirty.dedup();
-        stamp_runs(&j.dirty, now);
-        for &(first, last) in &runs {
-            stamp_pages(first..last, now);
-        }
+        let now = with_next_stamp(|now| {
+            stamp_runs(&j.dirty, now);
+            for &(first, last) in &runs {
+                stamp_pages(first..last, now);
+            }
+            now
+        });
         let unwatched_out = unwatched.clone();
         j.poll_runs = runs;
         j.poll_unwatched = unwatched;
@@ -467,12 +477,13 @@ fn with_writes<T>(
         add(C::Watches, 1);
         add(C::WatchUs, started.elapsed().as_micros() as u64);
     }
-    j.asked += 1;
-    let now = j.asked;
-    stamp_runs(j.dirty_pages(count), now);
-    for (first, last) in dirty {
-        stamp_pages(first..last, now);
-    }
+    let now = with_next_stamp(|now| {
+        stamp_runs(j.dirty_pages(count), now);
+        for (first, last) in dirty {
+            stamp_pages(first..last, now);
+        }
+        now
+    });
     Some(result(now))
 }
 
@@ -800,6 +811,11 @@ fn dirty_runs(g: &Guards, first: usize, last: usize) -> Vec<(usize, usize)> {
 /// order, and each dirty block's 16 pages follow the previous block's).
 /// `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
+    let mut written = Vec::new();
+    guard_into(start, end, &mut written).then_some(written)
+}
+
+fn guard_into(start: usize, end: usize, written: &mut Vec<(usize, usize)>) -> bool {
     install();
     let mut g = guards();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
@@ -810,24 +826,45 @@ fn guard(start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
     // its blocks absent (the report before opened them, 5553e29), which the
     // report after forgets too.
     if !KNOWN_VIEWS.contains(first) {
-        let info = query_region(first)?;
+        let Some(info) = query_region(first) else {
+            return false;
+        };
         if info.mem_type != windows_sys::Win32::System::Memory::MEM_MAPPED {
-            return None;
+            return false;
         }
         KNOWN_VIEWS.set(first..info.end_page.min(last).max(first + 1), true);
     }
-    let mut written: Vec<(usize, usize)> = Vec::new();
+    if first >= last {
+        return true;
+    }
+    // Fast path: when every block in `[first, last)` is already clean, no
+    // guards need to be re-applied and no `Members` sets or `flying` ranges
+    // need to be collected.
+    let mut has_dirty = false;
+    let mut prev = first;
+    for &block in g.clean.range(first..last) {
+        if block > prev {
+            has_dirty = true;
+            break;
+        }
+        prev = block + 1;
+    }
+    if !has_dirty && prev >= last {
+        return true;
+    }
+    let runs = dirty_runs(&g, first, last);
+    let (dirty_first, dirty_last) = (runs[0].0, runs[runs.len() - 1].1);
     let mut run: Option<usize> = None;
     // Blocks the kernel is writing for the runtime: left open, reported
     // written, not clean (see `kernel_writing`).
-    let flying = flying(first..last);
-    // Each set's members in the range, walked beside the blocks: one step
+    let flying = flying(dirty_first..dirty_last);
+    // Each set's members in the dirty span, walked beside the blocks: one step
     // per member, not a lookup per block.
-    let mut absent = Members::of(&g.absent, first, last);
-    let mut opening = Members::of(&g.opening, first, last);
-    let mut unguardable = Members::of(&g.unguardable, first, last);
-    let mut protected = Members::of(&g.protected, first, last);
-    for (at, to) in dirty_runs(&g, first, last) {
+    let mut absent = Members::of(&g.absent, dirty_first, dirty_last);
+    let mut opening = Members::of(&g.opening, dirty_first, dirty_last);
+    let mut unguardable = Members::of(&g.unguardable, dirty_first, dirty_last);
+    let mut protected = Members::of(&g.protected, dirty_first, dirty_last);
+    for (at, to) in runs {
         for block in at..to {
             let absent_here = absent.take(block);
             let landing = is_flying(&flying, block) || opening.take(block);
@@ -863,7 +900,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
             protect(&mut g, from, to);
         }
     }
-    Some(written)
+    true
 }
 
 /// What [`alike`] found for the blocks `[first, last)` starting at `first`.
@@ -1410,10 +1447,7 @@ fn kernel_write_done(pages: Range<usize>) {
     if !watched {
         return;
     }
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-    j.asked += 1;
-    let now = j.asked;
-    stamp_pages(pages, now);
+    with_next_stamp(|now| stamp_pages(pages, now));
 }
 
 /// Before the kernel writes into title memory `[at, at + len)` for us (a
@@ -1520,53 +1554,58 @@ pub(super) fn publish(
     gpu: &mut [u8],
     old: Option<&[u8]>,
 ) -> Option<(usize, u64)> {
+    thread_local! {
+        static PUBLISH_VIEWS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let lookup = PAGE_LOOKUP.get()?;
     let block = at / PAGE;
-    let mut journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut g = guards();
-    let mut views = Vec::new();
-    let physical = lookup(block * PAGE, &mut views)? / PAGE;
-    views.iter_mut().for_each(|v| *v /= PAGE);
-    if !views.contains(&block)
-        || views
-            .iter()
-            .any(|v| g.unguardable.contains(v) || g.opening.contains(v))
-        || g.owners.pinned(physical, &views)
-    {
-        return None;
-    }
-    if !g.protected.contains(&block) {
-        // A write-only GPU destination may never have been refreshed. Start
-        // watching it now. A pending kernel write keeps every alias open.
-        if views
-            .iter()
-            .any(|&v| !g.protected.contains(&v) && !writable_range(v * PAGE, PAGE))
-            || FLYING.load(SeqCst) != 0 && views.iter().any(|&v| !flying(v..v + 1).is_empty())
+    PUBLISH_VIEWS.with_borrow_mut(|views| {
+        views.clear();
+        let physical = lookup(block * PAGE, views)? / PAGE;
+        views.iter_mut().for_each(|v| *v /= PAGE);
+        if !views.contains(&block)
+            || views
+                .iter()
+                .any(|v| g.unguardable.contains(v) || g.opening.contains(v))
+            || g.owners.pinned(physical, views)
         {
             return None;
         }
-        install();
-        protect(&mut g, block, block + 1);
-        // A newly guarded view may already have changed since another
-        // shadow used it. The next asking must report it even if publication
-        // below falls back. The journal stamp covers successful publication.
-        for view in &views {
-            g.clean.remove(view);
+        if !g.protected.contains(&block) {
+            // A write-only GPU destination may never have been refreshed. Start
+            // watching it now. A pending kernel write keeps every alias open.
+            if (FLYING.load(SeqCst) != 0 && views.iter().any(|&v| !flying(v..v + 1).is_empty()))
+                || views
+                    .iter()
+                    .any(|&v| !g.protected.contains(&v) && !writable_range(v * PAGE, PAGE))
+            {
+                return None;
+            }
+            install();
+            protect(&mut g, block, block + 1);
+            // A newly guarded view may already have changed since another
+            // shadow used it. The next asking must report it even if publication
+            // below falls back. The journal stamp covers successful publication.
+            for view in views.iter() {
+                g.clean.remove(view);
+            }
         }
-    }
-    if views.iter().any(|v| !g.protected.contains(v)) {
-        return None;
-    }
-    let written = g
-        .owners
-        .publish(physical, &views, key, at % PAGE, gpu, old)?;
-    journal.asked += 1;
-    let now = journal.asked;
-    for view in views {
-        stamp(view, now);
-        g.clean.insert(view);
-    }
-    Some((written, now))
+        if views.iter().any(|v| !g.protected.contains(v)) {
+            return None;
+        }
+        let written = g
+            .owners
+            .publish(physical, views, key, at % PAGE, gpu, old)?;
+        let now = with_next_stamp(|now| {
+            for &view in views.iter() {
+                stamp(view, now);
+                g.clean.insert(view);
+            }
+            now
+        });
+        Some((written, now))
+    })
 }
 
 /// Two readers may fault together. The second retries the already restored
@@ -1977,11 +2016,7 @@ pub(crate) mod tests {
     #[test]
     fn a_stamped_run_publishes_each_page_of_the_run() {
         let first = 0x0abc_0000;
-        let now = {
-            let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-            j.asked += 1;
-            j.asked
-        };
+        let now = with_next_stamp(|now| now);
         stamp_pages(first..first + 300, now);
         for page in first..first + 300 {
             assert_eq!(last_write(page), now);
@@ -2039,11 +2074,7 @@ pub(crate) mod tests {
         // Past every address the runtime could show (the stamps' span
         // ends at 128 GiB), so no other test's stamps can meet these.
         let base = 0x7f00_0000;
-        let now = {
-            let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-            j.asked += 1;
-            j.asked
-        };
+        let now = with_next_stamp(|now| now);
         // Two tables' worth: the run crosses the 256-page table at
         // `base + 0x100`.
         stamp_pages(base + 0xfe..base + 0x102, now);
@@ -4588,5 +4619,70 @@ pub(crate) mod tests {
         released(p, 2);
         released(p + 2 * BLOCK, 2);
         released(p + 4 * BLOCK, 2);
+    }
+
+    /// `publish` and `with_next_stamp` do not lock `JOURNAL`, so holding
+    /// `JOURNAL` on a polling thread never blocks copy-back publication.
+    #[test]
+    fn publish_does_not_block_on_journal_lock() {
+        let _serial = serial();
+        let sec = section(1);
+        let at = view_of(sec, 1);
+        let _journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        let key = crate::readmap::Key {
+            size: PAGE as u64,
+            alignment: 16,
+            writer: 1,
+            offset: 0,
+        };
+        let mut gpu = vec![0x5a_u8; PAGE];
+        let old = vec![0_u8; PAGE];
+        // Even if `PAGE_LOOKUP` is unset or returns `None`, `publish` takes
+        // `GUARDS` (not `JOURNAL`) and `with_next_stamp` takes `ASKED`.
+        let _ = publish(at, key, &mut gpu, Some(&old));
+        let now = with_next_stamp(|now| {
+            stamp(at / PAGE, now);
+            now
+        });
+        assert_eq!(last_write(at / PAGE), now);
+        title_memory_remapped(at, BLOCK);
+        // SAFETY: test view and section handle owned by this test.
+        unsafe {
+            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: at as *mut _,
+            });
+            windows_sys::Win32::Foundation::CloseHandle(sec);
+        }
+    }
+
+    /// `guard_into` appends dirty runs into an existing buffer, skips clean
+    /// ranges with no extra entries, and reports only newly opened blocks.
+    #[test]
+    fn guard_into_appends_only_dirty_blocks() {
+        let _serial = serial();
+        let sec = section(2);
+        let at = view_of(sec, 2);
+        let mut out = vec![(1, 2)];
+        assert!(guard_into(at, at + 2 * PAGE, &mut out));
+        assert_eq!(out, vec![(1, 2), (at / PAGE, at / PAGE + 2)]);
+
+        out.clear();
+        assert!(guard_into(at, at + 2 * PAGE, &mut out));
+        assert!(out.is_empty(), "all-clean span appends nothing");
+
+        writing(at + PAGE, PAGE);
+        assert!(guard_into(at, at + 2 * PAGE, &mut out));
+        assert_eq!(out, vec![(at / PAGE + 1, at / PAGE + 2)]);
+
+        title_memory_remapped(at, 2 * BLOCK);
+        // SAFETY: test view and section handle owned by this test.
+        unsafe {
+            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: at as *mut _,
+            });
+            windows_sys::Win32::Foundation::CloseHandle(sec);
+        }
     }
 }
