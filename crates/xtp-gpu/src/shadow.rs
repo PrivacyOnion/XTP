@@ -1458,7 +1458,6 @@ impl Shadow {
         let mut written = 0;
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
-        self.invalidate_mirror(start + from, to - from);
         if let Some(snapshot) = snapshots
             .live
             .iter_mut()
@@ -1476,6 +1475,7 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             let mut merging = std::time::Duration::ZERO;
             let mut put_run = |before: &mut [u8], at: usize, end: usize| {
+                self.invalidate_mirror(start + at, end - at);
                 #[cfg(feature = "diagnostics")]
                 let merge_start = std::time::Instant::now();
                 let old = &mut before[at - from..end - from];
@@ -1495,57 +1495,60 @@ impl Shadow {
                 }
             };
             if let Some(words) = changed {
-                let abs_from = start + from;
-                let total_pieces = (start + to).div_ceil(PIECE) - abs_from / PIECE;
-                debug_assert_eq!(words.len(), total_pieces.div_ceil(64));
-                let first_aligned = from + PIECE - abs_from % PIECE;
-                let piece_start = |k: usize| {
-                    if k == 0 {
-                        from
-                    } else {
-                        first_aligned + (k - 1) * PIECE
-                    }
-                };
-                let piece_end = |k: usize| {
-                    if k + 1 == total_pieces {
-                        to
-                    } else {
-                        first_aligned + k * PIECE
-                    }
-                };
-                let is_dirty =
-                    |k: usize| (words[k / 64].load(Ordering::Relaxed) & (1u64 << (k % 64))) != 0;
-                let mut k = 0usize;
-                while k < total_pieces {
-                    let mut w = k / 64;
-                    let mut mask = words[w].load(Ordering::Relaxed) >> (k % 64);
-                    if mask == 0 {
-                        w += 1;
-                        while w < words.len() {
-                            mask = words[w].load(Ordering::Relaxed);
-                            if mask != 0 {
+                if words.iter().any(|w| w.load(Ordering::Relaxed) != 0) {
+                    let abs_from = start + from;
+                    let total_pieces = (start + to).div_ceil(PIECE) - abs_from / PIECE;
+                    debug_assert_eq!(words.len(), total_pieces.div_ceil(64));
+                    let first_aligned = from + PIECE - abs_from % PIECE;
+                    let piece_start = |k: usize| {
+                        if k == 0 {
+                            from
+                        } else {
+                            first_aligned + (k - 1) * PIECE
+                        }
+                    };
+                    let piece_end = |k: usize| {
+                        if k + 1 == total_pieces {
+                            to
+                        } else {
+                            first_aligned + k * PIECE
+                        }
+                    };
+                    let is_dirty = |k: usize| {
+                        (words[k / 64].load(Ordering::Relaxed) & (1u64 << (k % 64))) != 0
+                    };
+                    let mut k = 0usize;
+                    while k < total_pieces {
+                        let mut w = k / 64;
+                        let mut mask = words[w].load(Ordering::Relaxed) >> (k % 64);
+                        if mask == 0 {
+                            w += 1;
+                            while w < words.len() {
+                                mask = words[w].load(Ordering::Relaxed);
+                                if mask != 0 {
+                                    break;
+                                }
+                                w += 1;
+                            }
+                            if mask == 0 {
                                 break;
                             }
-                            w += 1;
+                            k = w * 64 + mask.trailing_zeros() as usize;
+                        } else {
+                            k += mask.trailing_zeros() as usize;
                         }
-                        if mask == 0 {
+                        if k >= total_pieces {
                             break;
                         }
-                        k = w * 64 + mask.trailing_zeros() as usize;
-                    } else {
-                        k += mask.trailing_zeros() as usize;
-                    }
-                    if k >= total_pieces {
-                        break;
-                    }
-                    let at = piece_start(k);
-                    let mut end = piece_end(k);
-                    k += 1;
-                    while once() && k < total_pieces && end - at < RUN && is_dirty(k) {
-                        end = piece_end(k);
+                        let at = piece_start(k);
+                        let mut end = piece_end(k);
                         k += 1;
+                        while once() && k < total_pieces && end - at < RUN && is_dirty(k) {
+                            end = piece_end(k);
+                            k += 1;
+                        }
+                        put_run(before, at, end);
                     }
-                    put_run(before, at, end);
                 }
             } else {
                 // By piece: the copy compared with its bytes before the
@@ -1612,21 +1615,25 @@ impl Shadow {
             // range's whole pages only, with those an earlier range of the
             // submission put back in part; the other part pages wait for a
             // range that covers them whole.
-            let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
-            let whole = |p: &usize| (first..last).contains(p);
-            let mut current: Vec<usize> = synced
-                .iter()
-                .chain(&snapshot.partial)
-                .copied()
-                .filter(whole)
-                .collect();
-            current.sort_unstable();
-            current.dedup();
-            snapshot.partial.retain(|p| !whole(p));
-            snapshot
-                .partial
-                .extend(synced.into_iter().filter(|p| !whole(p)));
-            self.mark_current(&current);
+            if !synced.is_empty() || !snapshot.partial.is_empty() {
+                let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
+                let whole = |p: &usize| (first..last).contains(p);
+                let mut current: Vec<usize> = synced
+                    .iter()
+                    .chain(&snapshot.partial)
+                    .copied()
+                    .filter(whole)
+                    .collect();
+                current.sort_unstable();
+                current.dedup();
+                snapshot.partial.retain(|p| !whole(p));
+                snapshot
+                    .partial
+                    .extend(synced.into_iter().filter(|p| !whole(p)));
+                if !current.is_empty() {
+                    self.mark_current(&current);
+                }
+            }
             // Every compared byte now agrees with the host, including holes
             // which were unreadable in title memory (put_mapped_piece). Only
             // a completely covered page may supply a later full preimage.
@@ -1642,6 +1649,8 @@ impl Shadow {
             }
             #[cfg(any(test, feature = "diagnostics"))]
             census::after_back(census, submission, start + from, start + to);
+        } else if from < to {
+            self.invalidate_mirror(start + from, to - from);
         }
         // Every step of the submission that declared a range in it is done
         // with it, and the submission's snapshot with its last range.
@@ -1859,7 +1868,10 @@ impl Shadow {
         // title wrote them meanwhile: our own write is not taken for the
         // title's.
         let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
-        self.mark_current(&(first..last).collect::<Vec<_>>());
+        if first < last && self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            let pages: Vec<usize> = (first..last).collect();
+            self.mark_current(&pages);
+        }
         #[cfg(any(test, feature = "diagnostics"))]
         census::after_back(census, submission, start + from, start + to);
         to - from
@@ -2062,12 +2074,12 @@ impl Shadow {
     /// when it is compared (the page is not current then), one after it
     /// shows at a later asking.
     fn mark_current(&self, pages: &[usize]) {
+        if pages.is_empty() || self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            return;
+        }
         let (Some(&first), Some(&last)) = (pages.iter().min(), pages.iter().max()) else {
             return;
         };
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
-            return;
-        }
         let Some(now) = crate::watch::writes(first * PAGE, (last + 1) * PAGE, true) else {
             return;
         };
@@ -2590,7 +2602,7 @@ pub(crate) fn copy_back_all_with(
     back: &[(Arc<Shadow>, usize, usize)],
     wide: bool,
 ) -> usize {
-    if !wide || back.is_empty() {
+    if !wide || back.is_empty() || back.iter().map(|(_, _, len)| *len).sum::<usize>() <= 4 * PIECE {
         return back
             .iter()
             .map(|(shadow, address, len)| shadow.copy_back(submission, *address, *len))
@@ -2663,12 +2675,15 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
         start_addr: usize,
         piece_count: usize,
         word_offset: usize,
+        bit_offset: u8,
         /// The range's index in `back`, for the serial fallback.
         index: usize,
     }
 
-    const WORDS_PER_CHUNK: usize = 4;
-    const PIECES_PER_CHUNK: usize = WORDS_PER_CHUNK * 64;
+    // 32 pieces (2 MiB) per chunk: fine enough to spread medium (4-16 MiB)
+    // ranges across all worker threads while keeping snapshot lock overhead
+    // negligible, and fits within one `u64` word of `ChangedPieces::words`.
+    const PIECES_PER_CHUNK: usize = 32;
 
     let mut ranges = vec![0..0; back.len()];
     let mut total_words = 0;
@@ -2715,6 +2730,7 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
                     start_addr: start + byte_offset,
                     piece_count: chunk_pieces,
                     word_offset: total_words + piece_offset / 64,
+                    bit_offset: (piece_offset % 64) as u8,
                     index: i,
                 });
                 piece_offset = end_piece;
@@ -2751,24 +2767,20 @@ fn find_pieces(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> Changed
         let before = &snapshot.mirror.bytes[chunk.from..chunk.to];
         let span = chunk.byte_to - chunk.byte_from;
         let mut byte_at = 0;
-        let mut rem = chunk.piece_count;
-        let word_count = chunk.piece_count.div_ceil(64);
-        for w in 0..word_count {
-            let bits = rem.min(64);
-            let mut mask = 0u64;
-            for bit in 0..bits {
-                let piece_end =
-                    byte_at + (PIECE - (chunk.start_addr + byte_at) % PIECE).min(span - byte_at);
-                if crate::compare::differ(
-                    &host[chunk.byte_from + byte_at..chunk.byte_from + piece_end],
-                    &before[chunk.byte_from + byte_at..chunk.byte_from + piece_end],
-                ) {
-                    mask |= 1u64 << bit;
-                }
-                byte_at = piece_end;
+        let mut mask = 0u64;
+        for bit in 0..chunk.piece_count {
+            let piece_end =
+                byte_at + (PIECE - (chunk.start_addr + byte_at) % PIECE).min(span - byte_at);
+            if crate::compare::differ(
+                &host[chunk.byte_from + byte_at..chunk.byte_from + piece_end],
+                &before[chunk.byte_from + byte_at..chunk.byte_from + piece_end],
+            ) {
+                mask |= 1u64 << bit;
             }
-            words[chunk.word_offset + w].store(mask, Ordering::Relaxed);
-            rem -= bits;
+            byte_at = piece_end;
+        }
+        if mask != 0 {
+            words[chunk.word_offset].fetch_or(mask << chunk.bit_offset, Ordering::Relaxed);
         }
         debug_assert_eq!(byte_at, span);
         true
@@ -11732,5 +11744,111 @@ mod tests {
         assert_eq!(shadow.host_bytes(base + 2 * PAGE, 8), [0x22u8; 8]);
         assert_eq!(title(base + PAGE, 8), [0x11u8; 8]);
         assert_eq!(title(base + 2 * PAGE, 8), [0x22u8; 8]);
+    }
+
+    #[test]
+    fn wide_copy_back_sub_word_chunks_join_into_word_bitset() {
+        let test = "shadow::tests::wide_copy_back_sub_word_chunks_join_into_word_bitset";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = 64 * PAGE;
+        let buf_wide = crate::testgpu::TitleBuffer::new(total_len);
+        let buf_seq = crate::testgpu::TitleBuffer::new(total_len);
+        let pattern = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9) ^ 0x55aa_1122;
+        buf_wide.set_words(pattern);
+        buf_seq.set_words(pattern);
+        let shadow_wide = buf_wide.shadow();
+        let shadow_seq = buf_seq.shadow();
+        let base_wide = buf_wide.address() as usize;
+        let base_seq = buf_seq.address() as usize;
+        assert_eq!(shadow_wide.update(base_wide, total_len), total_len);
+        assert_eq!(shadow_seq.update(base_seq, total_len), total_len);
+
+        let id_wide = submission();
+        let id_seq = submission();
+        shadow_wide.writing(id_wide, base_wide, total_len);
+        shadow_seq.writing(id_seq, base_seq, total_len);
+
+        // One dirty piece in chunk 0 (pieces 0..32) and one in chunk 1 (pieces 32..64).
+        for &(off, len, byte) in &[
+            (3 * PAGE + 0x20, 16usize, 0x3a),
+            (45 * PAGE + 0x40, 24, 0x7c),
+        ] {
+            shadow_wide.set_host(base_wide + off, len, byte);
+            shadow_seq.set_host(base_seq + off, len, byte);
+        }
+
+        let range_wide = [(shadow_wide.clone(), base_wide, total_len)];
+        let found = find_pieces(id_wide, &range_wide);
+        assert_eq!(found.words.len(), 1);
+        assert_eq!(
+            found.words[0].load(Ordering::Relaxed),
+            (1u64 << 3) | (1u64 << 45)
+        );
+
+        let written_wide = copy_back_all_with(id_wide, &range_wide, true);
+        let written_seq =
+            copy_back_all_with(id_seq, &[(shadow_seq.clone(), base_seq, total_len)], false);
+        assert_eq!(written_wide, written_seq);
+        assert_eq!(title(base_wide, total_len), title(base_seq, total_len));
+    }
+
+    #[test]
+    fn copy_back_only_invalidates_mirror_versions_on_dirty_runs() {
+        let test = "shadow::tests::copy_back_only_invalidates_mirror_versions_on_dirty_runs";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = 8 * PAGE;
+        let buf = crate::testgpu::TitleBuffer::new(total_len);
+        let base = buf.address() as usize;
+        let (staging, data) = super::host()
+            .unwrap()
+            .shared_buffer(total_len as u64)
+            .unwrap();
+        let shadow = Arc::new(Shadow {
+            versions: (0..8)
+                .map(|_| std::sync::atomic::AtomicU64::new(1))
+                .collect(),
+            ..Shadow::new(staging, data, 0, base as u64, total_len as u64, None)
+        });
+        assert_eq!(shadow.update(base, total_len), total_len);
+
+        let initial_versions: Vec<u64> = shadow
+            .versions
+            .iter()
+            .map(|v| v.load(Ordering::Acquire))
+            .collect();
+
+        // Clean submission: versions must remain unchanged.
+        let id_clean = submission();
+        shadow.writing(id_clean, base, total_len);
+        assert_eq!(
+            copy_back_all_with(id_clean, &[(shadow.clone(), base, total_len)], true),
+            0
+        );
+        let after_clean: Vec<u64> = shadow
+            .versions
+            .iter()
+            .map(|v| v.load(Ordering::Acquire))
+            .collect();
+        assert_eq!(after_clean, initial_versions);
+
+        // Dirty submission touching only page 2: only page 2's version bumps.
+        let id_dirty = submission();
+        shadow.writing(id_dirty, base, total_len);
+        shadow.set_host(base + 2 * PAGE + 16, 12, 0xab);
+        assert_eq!(
+            copy_back_all_with(id_dirty, &[(shadow.clone(), base, total_len)], true),
+            12
+        );
+        for (i, v) in shadow.versions.iter().enumerate() {
+            if i == 2 {
+                assert!(v.load(Ordering::Acquire) > initial_versions[i]);
+            } else {
+                assert_eq!(v.load(Ordering::Acquire), initial_versions[i]);
+            }
+        }
     }
 }
