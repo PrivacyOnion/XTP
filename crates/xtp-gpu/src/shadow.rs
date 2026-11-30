@@ -114,6 +114,30 @@ pub(crate) struct Shadow {
     /// high)`, the 64 KiB blocks of its first 4 MiB they touched, a bit
     /// each, and those refreshes took ([`loose_use`]).
     looked: [std::sync::atomic::AtomicU64; 5],
+    /// Seconds of [`now_secs`]'s clock at which this copy, unused since,
+    /// turns cold: the time of its last use plus [`cold_secs`] (the greatest
+    /// second when [`cold_secs`] is 0: never). For the sweeps
+    /// ([`evict_cold`]) — by time, which a low frame rate does not stretch
+    /// (600 submissions are ten seconds at 60 fps, three minutes at 3).
+    cold_at: std::sync::atomic::AtomicU64,
+}
+
+/// Seconds of a clock started on the first ask: the sweeps' time base
+/// ([`cold_secs`]).
+fn now_secs() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+}
+
+/// The second an unused copy turns cold, as of now ([`cold_secs`]).
+fn cold_at_now() -> u64 {
+    match cold_secs() {
+        0 => u64::MAX,
+        cold => now_secs().saturating_add(cold),
+    }
 }
 
 /// The CPU side of a copy in the card's memory ([`Card`]): either a D3D12
@@ -552,24 +576,26 @@ static SUBMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// A new submission's number (higher than any before), taken as its
 /// preparation starts. Every 64th one sweeps the cold loose windows
-/// ([`evict_cold`]).
+/// ([`evict_cold`]) and the cold copies of registered buffers
+/// ([`evict_cold_buffers`]).
 pub(crate) fn submission() -> u64 {
     let now = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
     if now.is_multiple_of(SWEEP_EVERY) {
         evict_cold(now);
+        evict_cold_buffers(now);
     }
     now
 }
 
-/// Sweeps the cold loose windows ([`evict_cold`]) every this many
-/// submissions.
+/// Sweeps the cold loose windows ([`evict_cold`]) and the cold copies of
+/// registered buffers ([`evict_cold_buffers`]) every this many submissions.
 const SWEEP_EVERY: u64 = 64;
 
 /// The least a set `XTP_SHADOW_COLD_FRAMES` may ask, so that a typo does
 /// not evict a window every other submission.
 const MIN_COLD: u64 = 16;
 
-/// The submissions a loose window is left alone for, once per process:
+/// The submissions a copy is left alone for, once per process:
 /// `XTP_SHADOW_COLD_FRAMES` or 600 (about 10 s of frames at 60 fps); `0`
 /// turns eviction off.
 fn cold_frames() -> u64 {
@@ -582,39 +608,150 @@ fn cold_frames() -> u64 {
     })
 }
 
+/// The least a set `XTP_SHADOW_COLD_SECS` may ask, for the same reason.
+const MIN_COLD_SECS: u64 = 5;
+
+/// The seconds a copy is left unused before the sweeps may drop it, once
+/// per process: `XTP_SHADOW_COLD_SECS` or 30; `0` turns the time test off.
+/// Submissions alone stretch with a low frame rate (600 of them are ten
+/// seconds at 60 fps, three minutes at 3): a title that streams its world
+/// keeps every window it ever asked for until then, and the paging that
+/// memory brings on a 16 GiB host slows the frames further.
+fn cold_secs() -> u64 {
+    static COLD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *COLD.get_or_init(|| {
+        std::env::var("XTP_SHADOW_COLD_SECS")
+            .ok()
+            .and_then(|asked| asked.parse::<u64>().ok())
+            .map_or(30, |cold| {
+                if cold == 0 {
+                    0
+                } else {
+                    cold.max(MIN_COLD_SECS)
+                }
+            })
+    })
+}
+
+/// The most bytes the loose windows may hold at once, once per process:
+/// `XTP_LOOSE_BUDGET_MB` or 512; `0` turns the budget off. Past it, the
+/// sweeps drop the least recently touched windows however warm they are:
+/// a world's lookups wander, and windows left behind push a 16 GiB host
+/// into paging that costs more than the copies they save.
+fn loose_budget() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("XTP_LOOSE_BUDGET_MB")
+            .ok()
+            .and_then(|asked| asked.parse::<u64>().ok())
+            .unwrap_or(512)
+            << 20
+    })
+}
+
+/// Whether `shadow` has gone unused for [`cold_frames()`] submissions or
+/// [`cold_secs()`] seconds (`now`: the submission's number, `secs`: the
+/// time of the sweep). A window never looked up is as cold as it gets.
+fn is_cold(shadow: &Shadow, now: u64, secs: u64) -> bool {
+    let last = shadow.looked[0].load(Ordering::Relaxed);
+    (last == 0 || now.saturating_sub(last) >= cold_frames())
+        || (cold_secs() != 0 && secs >= shadow.cold_at.load(Ordering::Relaxed))
+}
+
 /// Drops the loose windows ([`loose`]) nothing has looked up for
-/// `cold_frames()` submissions and that nothing else holds: no list step or
-/// pending submission keeps a window's `Arc` then (each is released once
-/// its submission has finished on the host fence), so a sole owner in
-/// [`LOOSE`] is in no flight anywhere, on the GPU included. A window asked
-/// for again is copied again from title memory; its write-watch restarts
-/// empty, as if it had just been made.
+/// `cold_frames()` submissions or `cold_secs()` seconds and that nothing
+/// else holds: no list step or pending submission keeps a window's `Arc`
+/// then (each is released once its submission has finished on the host
+/// fence), so a sole owner in [`LOOSE`] is in no flight anywhere, on the
+/// GPU included. A window asked for again is copied again from title
+/// memory; its write-watch restarts empty, as if it had just been made.
+///
+/// Past [`loose_budget`]'s memory, the least recently touched lone windows
+/// go too, however warm: the budget bounds what the windows hold whatever
+/// the frame rate's stretch of the submissions does.
 fn evict_cold(now: u64) {
     let cold = cold_frames();
     if cold == 0 {
         return;
     }
+    let secs = now_secs();
+    let budget = loose_budget();
     let dropped: Vec<Arc<Shadow>> = {
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock, so that no thread finds a window to clone between
-        // the strong count and the removal.
-        let keys: Vec<(u64, u64)> = map
+        // the strong count and the removal. Cold ones first, then by the
+        // time of the last use, so a budget past trims the least recently
+        // touched.
+        let mut lone: Vec<(bool, u64, (u64, u64))> = map
             .iter()
-            .filter(|(_, shadow)| {
-                let last = shadow.looked[0].load(Ordering::Relaxed);
-                // 0: not looked up since it was made; as cold as it gets.
-                last == 0 || now.saturating_sub(last) >= cold
-            })
             .filter(|(_, shadow)| Arc::strong_count(shadow) == 1)
-            .map(|(key, _)| *key)
+            .map(|(key, shadow)| {
+                (
+                    is_cold(shadow, now, secs),
+                    shadow.cold_at.load(Ordering::Relaxed),
+                    *key,
+                )
+            })
             .collect();
-        keys.iter().filter_map(|key| map.remove(key)).collect()
+        lone.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut held: u64 = map.values().map(|shadow| shadow.len).sum();
+        let mut out = Vec::new();
+        for (is_cold, _, key) in lone {
+            if !is_cold && (budget == 0 || held <= budget) {
+                break;
+            }
+            if let Some(shadow) = map.remove(&key) {
+                held -= shadow.len;
+                out.push(shadow);
+            }
+        }
+        out
     };
     if !dropped.is_empty() {
         tracing::debug!(
             windows = dropped.len(),
             mib = dropped.iter().map(|s| s.len).sum::<u64>() >> 20,
             "cold loose windows evicted"
+        );
+    }
+    // Dropped with the lock released: a `Shadow` frees a GPU resource.
+    drop(dropped);
+}
+
+/// Drops the copies of registered buffers ([`buffers`]) gone unused for
+/// [`cold_frames()`] submissions or [`cold_secs()`] seconds and that
+/// nothing else holds, as [`evict_cold`] does for the loose windows: a
+/// title's buffers are copied on first use and stay in the table until it
+/// releases them, so the copies of buffers it streams past hold their
+/// memory (and a carded copy's budget, [`CARD_BYTES`]) for nothing. A copy
+/// asked for again is made again, as on first use.
+fn evict_cold_buffers(now: u64) {
+    let cold = cold_frames();
+    if cold == 0 {
+        return;
+    }
+    let secs = now_secs();
+    let dropped: Vec<Arc<Shadow>> = {
+        let mut map = buffers();
+        let mut out = Vec::new();
+        for entry in map.entries.values_mut() {
+            let Some(shadow) = &entry.shadow else {
+                continue;
+            };
+            // Under the lock, so that no thread finds a copy to clone
+            // between the strong count and the taking.
+            if Arc::strong_count(shadow) != 1 || !is_cold(shadow, now, secs) {
+                continue;
+            }
+            out.push(entry.shadow.take().expect("the copy just checked"));
+        }
+        out
+    };
+    if !dropped.is_empty() {
+        tracing::debug!(
+            copies = dropped.len(),
+            mib = dropped.iter().map(|s| s.len).sum::<u64>() >> 20,
+            "cold buffer copies trimmed"
         );
     }
     // Dropped with the lock released: a `Shadow` frees a GPU resource.
@@ -695,12 +832,14 @@ impl Shadow {
                 std::sync::atomic::AtomicU64::new(0),
                 std::sync::atomic::AtomicU64::new(0),
             ],
+            cold_at: std::sync::atomic::AtomicU64::new(cold_at_now()),
         }
     }
 
     /// Notes the 64 KiB blocks a refresh of `len` bytes at `address` takes
     /// ([`loose_use`]).
     fn note_refreshed(&self, address: u64, len: u64) {
+        self.cold_at.store(cold_at_now(), Ordering::Relaxed);
         // Below the copy: nothing of it (callers never ask so; a count is no
         // reason to panic).
         let Some(from) = address.checked_sub(self.start) else {
@@ -719,6 +858,7 @@ impl Shadow {
     /// window share its cache line.
     fn note_lookup(&self, address: u64, end: u64) {
         let now = SUBMISSIONS.load(Ordering::Relaxed);
+        self.cold_at.store(cold_at_now(), Ordering::Relaxed);
         let [last, low, high, blocks, _] = &self.looked;
         if last.load(Ordering::Relaxed) != now {
             last.store(now, Ordering::Relaxed);
@@ -6059,7 +6199,10 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 Entry {
                     shadow: Some(s), ..
                 },
-            )) => return Some(s.clone()),
+            )) => {
+                s.note_lookup(address, end);
+                return Some(s.clone());
+            }
             Some((&key, e)) => (key, e.end, e.generation),
             None => {
                 drop(map);
@@ -6109,6 +6252,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         }
     }
     drop(map);
+    made.note_lookup(address, end);
     carded(&made);
     if len >= 16 << 20 {
         tracing::info!(
@@ -6148,7 +6292,13 @@ pub(crate) fn existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
         .locate(address, len)
         .and_then(|(key, _)| map.entries.get(&key))
     {
-        Some(entry) => entry.shadow.clone(),
+        Some(entry) => {
+            let shadow = entry.shadow.clone();
+            if let Some(shadow) = &shadow {
+                shadow.note_lookup(address, end);
+            }
+            shadow
+        }
         None => {
             drop(map);
             let win = window();
@@ -6917,6 +7067,247 @@ mod tests {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .contains_key(&key),
+                "kept while looked up recently"
+            );
+        });
+    }
+
+    /// A window warm by submissions but unused past [`cold_secs`] is
+    /// evicted too, and a fresh one stays. In a process of its own:
+    /// [`LOOSE`] is shared, and the sweeps would see other tests' windows.
+    #[test]
+    fn time_cold_lone_windows_are_evicted() {
+        let test = "shadow::tests::time_cold_lone_windows_are_evicted";
+        alone(test, || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let base = watched(PAGE) as u64;
+            // A submission number first: a lookup before any `submission()`
+            // numbers 0, as good as cold.
+            let now = submission();
+            let shadow = find(base + 0x40, 0x40).expect("a window copy");
+            let key = (shadow.start, shadow.len);
+            // Warm by submissions: looked up at the current one.
+            shadow.note_lookup(base + 0x40, base + 0x80);
+            assert_eq!(shadow.looked[0].load(Ordering::Relaxed), now);
+            // Its coldness by time lies a [`cold_secs`] ahead.
+            assert!(
+                shadow.cold_at.load(Ordering::Relaxed) >= now_secs() + cold_secs() - 1,
+                "the clock of its coldness was reset by the lookup"
+            );
+            evict_cold(now);
+            assert!(
+                LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key),
+                "kept while warm by both tests"
+            );
+            // A window past its coldness by time goes, however warm by
+            // submissions — once nothing holds it.
+            shadow.cold_at.store(0, Ordering::Relaxed);
+            evict_cold(now);
+            assert!(
+                LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key),
+                "kept while a copy is held"
+            );
+            drop(shadow);
+            evict_cold(now);
+            assert!(
+                !LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key),
+                "dropped once time-cold"
+            );
+        });
+    }
+
+    /// `XTP_SHADOW_COLD_SECS=0` turns the time test off: a window warm by
+    /// submissions stays however old its coldness would be. In a process
+    /// of its own: the setting is read once, and [`LOOSE`] is shared.
+    #[test]
+    fn the_time_cold_setting_turns_the_time_test_off() {
+        let test = "shadow::tests::the_time_cold_setting_turns_the_time_test_off";
+        alone_with(test, &[("XTP_SHADOW_COLD_SECS", "0")], || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let base = watched(PAGE) as u64;
+            let now = submission();
+            let shadow = find(base + 0x40, 0x40).expect("a window copy");
+            let key = (shadow.start, shadow.len);
+            assert_eq!(shadow.cold_at.load(Ordering::Relaxed), u64::MAX);
+            shadow.note_lookup(base + 0x40, base + 0x80);
+            evict_cold(now);
+            assert!(
+                LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key),
+                "kept while warm by submissions"
+            );
+        });
+    }
+
+    /// Past [`loose_budget`]'s memory, the least recently touched lone
+    /// windows go however warm they are, and a window a flight holds stays.
+    /// In a process of its own: the budget is read once, and [`LOOSE`] is
+    /// shared.
+    #[test]
+    fn the_loose_budget_trims_the_least_recently_touched_windows() {
+        let test = "shadow::tests::the_loose_budget_trims_the_least_recently_touched_windows";
+        alone_with(test, &[("XTP_LOOSE_BUDGET_MB", "1")], || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let base = watched(PAGE) as u64;
+            let now = submission();
+            let shadow = find(base + 0x40, 0x40).expect("a window copy");
+            let key = (shadow.start, shadow.len);
+            assert!(shadow.len > loose_budget(), "the window is over the budget");
+            // Held: not lone, so the budget does not touch it.
+            evict_cold(now);
+            assert!(
+                LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key),
+                "kept while a copy is held"
+            );
+            // Lone and warm, but over the budget: trimmed.
+            drop(shadow);
+            evict_cold(now);
+            assert!(
+                !LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key),
+                "trimmed once the budget is past"
+            );
+        });
+    }
+
+    /// The budget takes the least recently touched windows first: of two
+    /// warm lone windows over it, the one looked up last stays once the
+    /// room the first freed is enough. In a process of its own, for the
+    /// budget read once.
+    #[test]
+    fn the_loose_budget_trims_the_coldest_window_first() {
+        let test = "shadow::tests::the_loose_budget_trims_the_coldest_window_first";
+        alone_with(test, &[("XTP_LOOSE_BUDGET_MB", "5")], || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let base = watched(PAGE) as u64;
+            let other = watched(PAGE) as u64;
+            // A submission number first: a lookup before any `submission()`
+            // numbers 0, as good as cold.
+            submission();
+            let first = find(base + 0x40, 0x40).expect("a window copy");
+            let second = find(other + 0x40, 0x40).expect("another window copy");
+            let (first_key, second_key) = ((first.start, first.len), (second.start, second.len));
+            assert_ne!(first_key, second_key, "distinct windows");
+            assert_eq!(first.len, window(), "one window apiece");
+            // Touched a second apart, so the sweep's order is not a tie.
+            let secs = now_secs();
+            first.cold_at.store(secs, Ordering::Relaxed);
+            second.cold_at.store(secs + 1, Ordering::Relaxed);
+            drop(first);
+            drop(second);
+            evict_cold(submission());
+            let held = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!held.contains_key(&first_key), "the earlier window went");
+            assert!(
+                held.contains_key(&second_key),
+                "the later window stayed: the room the first freed is enough"
+            );
+        });
+    }
+
+    /// A cold copy of a registered buffer is trimmed out of the table once
+    /// nothing holds it, kept while a flight does, and made again when
+    /// asked for. In a process of its own: [`buffers`] is shared, and the
+    /// sweep would see other tests' copies.
+    #[test]
+    fn cold_lone_buffer_copies_are_trimmed() {
+        let test = "shadow::tests::cold_lone_buffer_copies_are_trimmed";
+        alone(test, || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let base = watched(4 * PAGE) as u64;
+            register(base as usize, base, (4 * PAGE) as u64);
+            let first = find(base + 0x40, 0x40).expect("a buffer copy");
+            assert!(
+                Arc::ptr_eq(&find(base + 0x40, 0x40).unwrap(), &first),
+                "the table serves the copy again"
+            );
+            // As cold as it gets: last looked up at submission 1.
+            first.looked[0].store(1, Ordering::Relaxed);
+            let gone = cold_frames().max(MIN_COLD) + 1;
+            evict_cold_buffers(gone);
+            assert!(
+                buffers()
+                    .entries
+                    .values()
+                    .any(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &first))),
+                "kept while a flight holds it"
+            );
+            drop(first);
+            evict_cold_buffers(gone);
+            assert!(
+                buffers().entries.values().all(|e| e.shadow.is_none()),
+                "trimmed once cold and lone"
+            );
+            // Asked for again: the table holds a fresh copy, as on first
+            // use.
+            let again = find(base + 0x40, 0x40).expect("a copy again");
+            assert!(
+                buffers()
+                    .entries
+                    .values()
+                    .any(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &again))),
+                "the table serves a fresh copy"
+            );
+            // A copy past its coldness by time goes too, however warm by
+            // submissions.
+            again.note_lookup(base + 0x40, base + 0x80);
+            again.cold_at.store(0, Ordering::Relaxed);
+            drop(again);
+            evict_cold_buffers(submission());
+            assert!(
+                buffers().entries.values().all(|e| e.shadow.is_none()),
+                "trimmed once time-cold"
+            );
+        });
+    }
+
+    /// A fresh copy of a registered buffer is not trimmed while warm: the
+    /// sweeps leave what the title is using alone.
+    #[test]
+    fn warm_buffer_copies_are_kept() {
+        let test = "shadow::tests::warm_buffer_copies_are_kept";
+        alone(test, || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let base = watched(4 * PAGE) as u64;
+            register(base as usize, base, (4 * PAGE) as u64);
+            // A submission number first: a lookup before any `submission()`
+            // numbers 0, as good as cold.
+            let now = submission();
+            let first = find(base + 0x40, 0x40).expect("a buffer copy");
+            evict_cold_buffers(now);
+            assert!(
+                buffers()
+                    .entries
+                    .values()
+                    .any(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &first))),
                 "kept while looked up recently"
             );
         });
