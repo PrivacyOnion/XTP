@@ -57,6 +57,111 @@ groupshared uint starts[64];
 groupshared uint metrics[16];
 groupshared uint activeRecords;
 
+static const uint REJECTED = 0xffffffff;
+static const uint NATIVE = 0x80000000;
+
+uint reserve(uint cost, uint size, bool prefix,
+             inout uint left, inout uint written, inout uint nativeCount) {
+    uint start = REJECTED;
+    if (cost <= left) {
+        left -= cost;
+        // Keep an unsplit prefix in native format and preserve the order
+        // of all records after the first split.
+        if (prefix && written == 0 && size == 1) {
+            start = NATIVE | nativeCount;
+            nativeCount++;
+        } else {
+            start = written;
+            written += size;
+        }
+    }
+#if REST
+    else {
+        left = 0;
+    }
+#endif
+    return start;
+}
+
+struct Record {
+    uint cost;
+    uint size;
+    uint3 groups;
+    uint2 draw;
+};
+
+Record inspect(uint kind, uint at, bool measure) {
+    Record r = (Record)0;
+    if (kind <= 1) {
+        uint2 raw = args.Load2(at);
+        uint vertices = min(raw.x, 1u << 24);
+        uint instances = min(raw.y, (1u << 26) / max(vertices, 1u));
+        if (measure) {
+            InterlockedMax(metrics[8], raw.x);
+            InterlockedMax(metrics[9], raw.y);
+            if (vertices != raw.x) InterlockedAdd(metrics[10], 1);
+            if (instances != raw.y) InterlockedAdd(metrics[11], 1);
+            if (any(raw != uint2(vertices, instances))) InterlockedAdd(metrics[4], 1);
+        }
+        r.draw = all(raw == uint2(vertices, instances)) ? raw : uint2(0, 0);
+        r.cost = r.draw.x * r.draw.y;
+    } else {
+        uint3 g = args.Load3(at);
+        if (measure) {
+            InterlockedMax(metrics[0], g.x);
+            InterlockedMax(metrics[1], g.y);
+            InterlockedMax(metrics[2], g.z);
+            if (any(g > LIMIT)) InterlockedAdd(metrics[3], 1);
+            if (kind == 10 && any(g == 0)) InterlockedAdd(metrics[14], 1);
+        }
+        if (all(g != 0)) {
+            uint weight = kind == 2 ? 64 : 128;
+            if (measure && g.x > (1u << 20) / g.y / g.z) InterlockedAdd(metrics[12], 1);
+            // Check before multiplying, even for three UINT_MAX values.
+            if (g.x > BUDGET / weight / g.y / g.z) {
+                if (measure) InterlockedAdd(metrics[5], 1);
+            } else {
+                uint groups = g.x * g.y * g.z;
+                r.cost = groups * weight;
+                // The mesh shader sees the linearized group ID along X.
+                r.groups = kind == 10 ? uint3(groups, 1, 1) : g;
+                uint3 tiles = (r.groups - 1) / LIMIT + 1;
+                r.size = tiles.x * tiles.y * tiles.z;
+            }
+        }
+    }
+    return r;
+}
+
+void writeRecord(Record r, uint kind, uint at, uint i, uint start,
+                 uint outputAt, uint nativeAt, bool compact) {
+    if (kind <= 1) {
+        uint dst = outputAt + 4 + i * 24;
+        uint2 draw = start == REJECTED ? uint2(0, 0) : r.draw;
+        pieces.Store4(dst, uint4(draw, args.Load2(at + 8)));
+        if (kind == 1) pieces.Store(dst + 16, args.Load(at + 16));
+    } else if (r.size != 0 && start != REJECTED) {
+        if (start & NATIVE) {
+            pieces.Store3(nativeAt + 4 + 12 * (start & ~NATIVE), r.groups);
+        } else {
+            // Two axes larger than LIMIT would exceed the whole list's budget.
+            uint3 step = uint3(r.groups.x > LIMIT, r.groups.y > LIMIT, r.groups.z > LIMIT) * LIMIT;
+            for (uint j = 0; j < r.size; j++) {
+                uint3 base = step * j;
+                uint index = start + j;
+                uint3 dims = min(r.groups - base, LIMIT);
+                if (compact) {
+                    pieces.Store3(outputAt + 4 + 12 * index, dims);
+                } else {
+                    uint dst = outputAt + 4 + 24 * index;
+                    pieces.Store3(dst, base);
+                    pieces.Store3(dst + 12, dims);
+                }
+            }
+        }
+    }
+}
+
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint lane : SV_GroupIndex) {
@@ -68,112 +173,51 @@ void main(uint lane : SV_GroupIndex) {
         uint kind = spec.x, stride = spec.y, records = spec.z, flags = spec.w;
         uint4 offsets = run.Load4(32 + e * 32);
         bool counted = (flags & 1) != 0;
-        if (counted && lane == 0) activeRecords = min(records, countBuffer.Load(offsets.y));
         bool measure = (flags & 2) != 0;
-        if (measure && lane < 16) metrics[lane] = 0;
-        GroupMemoryBarrierWithGroupSync();
-        uint active = counted ? activeRecords : records;
         bool compact = (flags & 4) != 0;
         bool prefix = (flags & 8) != 0;
         uint nativeAt = offsets.z + 16 + 24 * min(records + MAX_GROUPS / LIMIT, MAX_GROUPS);
         uint nativeCount = 0, written = 0;
+        // The budget lane can prepare a single record without sharing data.
+        if (records == 1 && !measure) {
+            if (lane == 0) {
+                uint active = counted ? min(1u, countBuffer.Load(offsets.y)) : 1;
+                if (active != 0) {
+                    Record r = inspect(kind, offsets.x, false);
+                    uint start = reserve(r.cost, r.size, prefix, left, written, nativeCount);
+                    writeRecord(r, kind, offsets.x, 0, start, offsets.z, nativeAt, compact);
+                }
+                pieces.Store(offsets.z, kind > 1 ? written : active);
+                if (prefix) pieces.Store(nativeAt, nativeCount);
+            }
+            continue;
+        }
+        uint active = records;
+        if (counted || measure) {
+            if (counted && lane == 0) activeRecords = min(records, countBuffer.Load(offsets.y));
+            if (measure && lane < 16) metrics[lane] = 0;
+            GroupMemoryBarrierWithGroupSync();
+            if (counted) active = activeRecords;
+        }
         // Slots beyond the GPU count consume no budget and produce no
         // commands or metrics. They need no group synchronization either.
         for (uint tile = 0; tile < active; tile += 64) {
             uint n = min(active - tile, 64u);
             uint at = offsets.x + (tile + lane) * stride;
-            uint cost = 0, size = 0;
-            uint3 g = 0;
-            uint2 draw = 0;
-            if (tile + lane < active) {
-                if (kind <= 1) {
-                    uint2 raw = args.Load2(at);
-                    uint vertices = min(raw.x, 1u << 24);
-                    uint instances = min(raw.y, (1u << 26) / max(vertices, 1u));
-                    if (measure) {
-                        InterlockedMax(metrics[8], raw.x);
-                        InterlockedMax(metrics[9], raw.y);
-                        if (vertices != raw.x) InterlockedAdd(metrics[10], 1);
-                        if (instances != raw.y) InterlockedAdd(metrics[11], 1);
-                        if (any(raw != uint2(vertices, instances))) InterlockedAdd(metrics[4], 1);
-                    }
-                    draw = all(raw == uint2(vertices, instances)) ? raw : uint2(0, 0);
-                    cost = draw.x * draw.y;
-                } else {
-                    g = args.Load3(at);
-                    if (measure) {
-                        InterlockedMax(metrics[0], g.x);
-                        InterlockedMax(metrics[1], g.y);
-                        InterlockedMax(metrics[2], g.z);
-                        if (any(g > LIMIT)) InterlockedAdd(metrics[3], 1);
-                    }
-                    if (kind == 10 && measure && any(g == 0)) InterlockedAdd(metrics[14], 1);
-                    if (all(g != 0)) {
-                        uint weight = kind == 2 ? 64 : 128;
-                        if (measure && g.x > (1u << 20) / g.y / g.z) InterlockedAdd(metrics[12], 1);
-                        // Division avant multiplication, même pour trois UINT_MAX.
-                        if (g.x > BUDGET / weight / g.y / g.z) {
-                            if (measure) InterlockedAdd(metrics[5], 1);
-                        } else {
-                            uint groups = g.x * g.y * g.z;
-                            cost = groups * weight;
-                            // MeshGroup ne lit que X. Une origine X par morceau
-                            // conserve tous les identifiants de la grille linéarisée.
-                            if (kind == 10) g = uint3(groups, 1, 1);
-                            uint3 tiles = (g - 1) / LIMIT + 1;
-                            size = tiles.x * tiles.y * tiles.z;
-                        }
-                    }
-                }
-            }
-            costs[lane] = cost;
-            sizes[lane] = size;
+            Record r = (Record)0;
+            if (lane < n) r = inspect(kind, at, measure);
+            costs[lane] = r.cost;
+            sizes[lane] = r.size;
             GroupMemoryBarrierWithGroupSync();
             if (lane == 0) {
                 for (uint i = 0; i < n; i++) {
-                    starts[i] = written;
-                    if (costs[i] > left) {
-#if REST
-                        left = 0;
-#endif
-                        costs[i] = 0xffffffff;
-                        if (measure) InterlockedAdd(metrics[6], 1);
-                    } else {
-                        left -= costs[i];
-                        if (measure && sizes[i] > 1) InterlockedAdd(metrics[15], 1);
-                        // Préfixe au format D3D12 natif jusqu’au premier
-                        // découpage. Le suffixe garde ensuite l’ordre du titre.
-                        if (prefix && written == 0 && sizes[i] == 1)
-                            starts[i] = 0x80000000 | nativeCount++;
-                        else
-                            written += sizes[i];
-                    }
+                    starts[i] = reserve(costs[i], sizes[i], prefix, left, written, nativeCount);
+                    if (measure && starts[i] == REJECTED) InterlockedAdd(metrics[6], 1);
+                    if (measure && starts[i] != REJECTED && sizes[i] > 1) InterlockedAdd(metrics[15], 1);
                 }
             }
             GroupMemoryBarrierWithGroupSync();
-            if (kind <= 1 && tile + lane < active) {
-                uint dst = offsets.z + 4 + (tile + lane) * 24;
-                if (costs[lane] == 0xffffffff) draw = 0;
-                pieces.Store4(dst, uint4(draw, args.Load2(at + 8)));
-                if (kind == 1) pieces.Store(dst + 16, args.Load(at + 16));
-            } else if (size != 0 && costs[lane] != 0xffffffff && (starts[lane] & 0x80000000)) {
-                pieces.Store3(nativeAt + 4 + 12 * (starts[lane] & 0x7fffffff), g);
-            } else if (size != 0 && costs[lane] != 0xffffffff) {
-                // Deux axes > LIMIT dépasseraient déjà le budget de toute la liste.
-                uint3 step = uint3(g.x > LIMIT, g.y > LIMIT, g.z > LIMIT) * LIMIT;
-                for (uint j = 0; j < size; j++) {
-                    uint3 base = step * j;
-                    uint index = starts[lane] + j;
-                    uint3 dims = min(g - base, LIMIT);
-                    if (compact) {
-                        pieces.Store3(offsets.z + 4 + 12 * index, dims);
-                    } else {
-                        uint dst = offsets.z + 4 + 24 * index;
-                        pieces.Store3(dst, base);
-                        pieces.Store3(dst + 12, dims);
-                    }
-                }
-            }
+            if (lane < n) writeRecord(r, kind, at, tile + lane, starts[lane], offsets.z, nativeAt, compact);
             // The next tile writes costs and sizes lane by lane. Its first
             // sync protects starts from being overwritten before these reads.
         }
@@ -558,8 +602,14 @@ pub(crate) enum Output {
 }
 
 impl Output {
-    pub(crate) fn dispatch(has_base: bool) -> Self {
-        if expansion_control() {
+    pub(crate) fn dispatch(has_base: bool, records: u32) -> Self {
+        Self::dispatch_for(has_base, records, expansion_control())
+    }
+
+    fn dispatch_for(has_base: bool, records: u32, force_expanded: bool) -> Self {
+        // A single title record is either native or split, so a single
+        // rooted ExecuteIndirect can consume all its pieces in either case.
+        if force_expanded || (has_base && records == 1) {
             Self::Expanded
         } else if has_base {
             Self::NativePrefix
@@ -1867,6 +1917,63 @@ void main() {
                 *packed.cast::<[u32; 13]>(),
                 [4, 5, 2, 1, 65535, 1, 1, 4465, 1, 1, 2, 3, 4]
             );
+        }
+    }
+
+    #[test]
+    fn a_single_rooted_record_uses_one_signature_and_joins_a_bulk_run() {
+        assert_eq!(Output::dispatch_for(false, 1, false), Output::Native);
+        let output = Output::dispatch_for(true, 1, false);
+        assert_eq!(output, Output::Expanded);
+        assert_eq!(Output::dispatch_for(true, 2, false), Output::NativePrefix);
+
+        let test =
+            "indirect::tests::a_single_rooted_record_uses_one_signature_and_joins_a_bulk_run";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let list = host.new_list().unwrap();
+        let (args, data) = host.shared_buffer(44).unwrap();
+        // SAFETY: the mapped buffer holds three dispatches followed by counts.
+        unsafe {
+            data.cast::<[u32; 11]>()
+                .write([1, 70000, 1, 2, 3, 4, 1, 1, 1, 0, 7])
+        };
+        let run = |at, records, count, output| {
+            bound(
+                &list,
+                (&args, at),
+                (2, 12, records),
+                Some((&args, count)),
+                None,
+                Writes::default(),
+                output,
+            )
+            .unwrap()
+        };
+        let empty = run(0, 1, 36, output);
+        let split = run(0, 1, 40, output);
+        let bulk = run(12, 2, 40, Output::Native);
+        let last = run(24, 1, 40, output);
+        assert!(empty.dispatched && !split.dispatched && !bulk.dispatched && !last.dispatched);
+        assert_eq!(split.native_offset, None);
+        let (_empty, empty) = read_commands(&list, &empty, 4);
+        let (_split, split) = read_commands(&list, &split, 52);
+        let (_bulk, bulk) = read_commands(&list, &bulk, 28);
+        let (_last, last) = read_commands(&list, &last, 28);
+        list.close();
+        host.execute(&[&list]);
+        host.drain();
+        // SAFETY: execution is complete and all readback buffers are still mapped.
+        unsafe {
+            assert_eq!(*empty.cast::<u32>(), 0);
+            assert_eq!(
+                *split.cast::<[u32; 13]>(),
+                [2, 0, 0, 0, 1, 65535, 1, 0, 65535, 0, 1, 4465, 1]
+            );
+            assert_eq!(*bulk.cast::<[u32; 7]>(), [2, 2, 3, 4, 1, 1, 1]);
+            assert_eq!(*last.cast::<[u32; 7]>(), [1, 0, 0, 0, 1, 1, 1]);
         }
     }
 

@@ -400,31 +400,27 @@ type Logged = (&'static str, u32, String);
 static LOGGED: Mutex<Option<HashSet<Logged>>> = Mutex::new(None);
 
 /// How much work a dropped dispatch would have run.
-pub(crate) enum Work {
+type RecordCommands<'a> = &'a mut dyn FnMut() -> Option<(ID3D12Resource, u64)>;
+
+pub(crate) enum Work<'a> {
     /// A direct dispatch's thread group counts.
     Groups([u32; 3]),
-    /// An indirect one, as the host's rewrite of its arguments left it
-    /// (`indirect::rewrite`): the `u32` count of its commands that run a
-    /// group, at `offset` of the buffer, in the unordered access state.
-    /// Known on the GPU only: the clears run under a predicate on it.
-    /// `None` when there is no such count.
-    Commands(Option<(ID3D12Resource, u64)>),
+    /// Records the clamp on the first output that needs clearing. It
+    /// yields the GPU command count's buffer and offset in UAV state, or
+    /// `None` when the arguments cannot be bounded.
+    Commands(RecordCommands<'a>),
 }
 
 /// Whether a dispatch that would have run `work` may have written
-/// anything: a direct one with no zero group count; an indirect one with
-/// a command count (whether it is 0 is the GPU's to say).
-fn may_write(work: &Work) -> bool {
-    match work {
-        Work::Groups(groups) => !groups.contains(&0),
-        Work::Commands(count) => count.is_some(),
-    }
+/// anything. The indirect count is only available on the GPU.
+fn may_write(work: &Work<'_>) -> bool {
+    !matches!(work, Work::Groups(groups) if groups.contains(&0))
 }
 
 /// Whether the stand-in runs for the frame being prepared. With it off,
 /// a dropped trace is only counted ([`dropped`]): its outputs are neither
 /// resolved, described, logged nor cleared.
-pub(crate) fn active() -> bool {
+fn active() -> bool {
     STANDIN.get()
 }
 
@@ -437,21 +433,24 @@ pub(crate) fn active() -> bool {
 pub(crate) fn dropped(
     list: &HostList,
     program: &Program,
-    work: Work,
+    work: Work<'_>,
     bound: impl FnOnce() -> Vec<Bound>,
 ) -> bool {
     let frame = crate::queue::presented() + 1;
     count(frame, program.role, ab::current());
-    if !active() {
-        return false;
-    }
+    active() && record_fills(list, program, work, bound, &RULES)
+}
+
+fn record_fills(
+    list: &HostList,
+    program: &Program,
+    mut work: Work<'_>,
+    bound: impl FnOnce() -> Vec<Bound>,
+    rules: &[Rule],
+) -> bool {
     if !may_write(&work) {
         return false;
     }
-    let commands = match work {
-        Work::Groups(_) | Work::Commands(None) => None,
-        Work::Commands(Some(count)) => Some(count),
-    };
     // The predicate word holding the command count, made at the first
     // clear.
     let mut predicate = None;
@@ -478,20 +477,25 @@ pub(crate) fn dropped(
             continue;
         };
         let texture = texture_of(view).is_some() || placed_texture(view);
-        let fill = fill_for(&RULES, program.hash, program.role, n, texture);
+        let fill = fill_for(rules, program.hash, program.role, n, texture);
         if fill == Fill::Keep {
             continue;
         }
-        let cleared = match &commands {
-            None => clear(list, view, fill, None, heaps),
-            Some((buffer, offset)) => {
-                if predicate.is_none() {
-                    predicate = Some(predicate_word(list, buffer, *offset));
-                }
-                match &predicate {
-                    Some(Ok(word)) => clear(list, view, fill, Some(*word), heaps),
-                    Some(Err(why)) => Err(*why),
-                    None => Err("no predicate"),
+        let cleared = match &mut work {
+            Work::Groups(_) => clear(list, view, fill, None, heaps),
+            Work::Commands(record) => {
+                let word = match predicate {
+                    Some(word) => word,
+                    None => {
+                        let Some((buffer, offset)) = record() else {
+                            break;
+                        };
+                        *predicate.insert(predicate_word(list, &buffer, offset))
+                    }
+                };
+                match word {
+                    Ok(word) => clear(list, view, fill, Some(word), heaps),
+                    Err(why) => Err(why),
                 }
             }
         };
@@ -1191,7 +1195,71 @@ mod tests {
         for empty in [[0, 1, 1], [4, 0, 1], [4, 4, 0]] {
             assert!(!may_write(&Work::Groups(empty)), "{empty:?}");
         }
-        assert!(!may_write(&Work::Commands(None)));
+    }
+
+    #[test]
+    fn rt_standin_records_indirect_clamp_only_for_a_fill_and_reuses_its_predicate() {
+        use crate::indirect::{Output, Writes, bound};
+        use crate::testgpu::{TitleBuffer, TitleList, device};
+        let test = "rt_standin::tests::rt_standin_records_indirect_clamp_only_for_a_fill_and_reuses_its_predicate";
+        let Some(gpu) = device(test) else { return };
+        let program = Program {
+            hash: "fixture",
+            role: Role::ProbeGather,
+            used: &[],
+        };
+        let a = TitleBuffer::new(256);
+        let b = TitleBuffer::new(256);
+        let outputs = || {
+            let mut desc = [0; 10];
+            desc[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT.0 as u32;
+            desc[1] = D3D12_UAV_DIMENSION_BUFFER.0 as u32;
+            desc[4] = 64;
+            [&a, &b]
+                .map(|buffer| {
+                    Bound::View(View::Unordered(buffer.resource() as usize, 0, Some(desc)))
+                })
+                .into()
+        };
+        let list = TitleList::new();
+        assert!(!record_fills(
+            list.host(),
+            &program,
+            Work::Commands(&mut || panic!("a keep fill must not record a clamp")),
+            outputs,
+            &[],
+        ));
+
+        let (args, data) = gpu.host().shared_buffer(12).unwrap();
+        // SAFETY: three words in our mapped argument buffer before submission.
+        unsafe { data.cast::<[u32; 3]>().write([1, 1, 1]) };
+        let (rules, errors) = parse_fills("probe-gather.0=u:11;probe-gather.1=u:17");
+        assert!(errors.is_empty());
+        let mut calls = 0;
+        assert!(record_fills(
+            list.host(),
+            &program,
+            Work::Commands(&mut || {
+                calls += 1;
+                let out = bound(
+                    list.host(),
+                    (&args, 0),
+                    (2, 12, 1),
+                    None,
+                    None,
+                    Writes::default(),
+                    Output::Uav,
+                )
+                .unwrap();
+                Some((out.buffer, out.offset))
+            }),
+            outputs,
+            &rules,
+        ));
+        assert_eq!(calls, 1);
+        list.run();
+        assert_eq!(a.words(), [17; 64]);
+        assert_eq!(b.words(), [23; 64]);
     }
 
     #[test]
