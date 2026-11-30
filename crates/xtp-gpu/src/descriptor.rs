@@ -971,8 +971,15 @@ fn page_slots(page: usize, start: usize, step: usize, count: usize) -> std::ops:
 
 /// The pages of `[start, end)` that changed since `w`'s last look, asking
 /// the write watch per run of blocks it answers for ([`Watched::runs`]).
+/// With `may_abort` (an early scan), the asking stands down for a round a
+/// submission has asked for between two asks as well: a round arriving
+/// while a big heap's runs are asked one by one is not kept waiting behind
+/// the rest of them. The runs not asked go back in `w.runs` (their kernel
+/// bits are not consumed: the next look asks them), the pages asked keep
+/// their stamps, and the look's caller notes the pages it is given but
+/// does not reach ([`Watched::unread`]), so nothing is lost.
 #[cfg(windows)]
-fn changed_pages(w: &mut Watched, start: usize, end: usize) -> Vec<usize> {
+fn changed_pages(w: &mut Watched, start: usize, end: usize, may_abort: bool) -> Vec<usize> {
     use crate::watch::{PAGE, last_write, writes};
     w.looks += 1;
     if w.runs.is_empty() && w.unwatched.is_empty() {
@@ -985,6 +992,10 @@ fn changed_pages(w: &mut Watched, start: usize, end: usize) -> Vec<usize> {
     let mut todo = std::mem::take(&mut w.runs);
     let mut lowest: Option<u64> = None;
     while let Some((first, last)) = todo.pop() {
+        if may_abort && round_pending() {
+            w.runs.append(&mut todo);
+            break;
+        }
         match writes((first * PAGE).max(start), (last * PAGE).min(end), true) {
             Some(asked) => {
                 lowest = Some(lowest.map_or(asked, |l| l.min(asked)));
@@ -1201,7 +1212,7 @@ impl Heap {
         let start = self.start as usize;
         let mut w = watch.look.lock().unwrap_or_else(|e| e.into_inner());
         let w = &mut *w;
-        let mut pages = changed_pages(w, start, start + self.desc.count as usize * step);
+        let mut pages = changed_pages(w, start, start + self.desc.count as usize * step, may_abort);
         // Blocks with slots the last looks could not read: again.
         pages.extend(std::mem::take(&mut w.unread));
         pages.sort_unstable();
