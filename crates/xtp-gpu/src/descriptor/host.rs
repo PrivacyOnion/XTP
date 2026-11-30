@@ -3967,6 +3967,25 @@ const PASS_SLOTS: usize = 4096;
 /// pass this long after the last one.
 const PASS_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// A pass that uploaded nothing while slots still waited (their memory
+/// away, or staging and video memory past their share: heaptex-B took 27
+/// of 29 passes full, 554 textures checked and 0.0 MiB uploaded each, the
+/// frame's `textures` span 19.5 ms median) is taken again this long after
+/// the last one, doubling per such pass in a row up to
+/// [`PASS_STALL_MOST`]: its next passes are probes.
+const PASS_STALL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The most a stalled pass waits ([`PASS_STALL`] doubled): the world's
+/// loading left due slots waiting for thousands of frames, and their state
+/// changes only when the title's memory comes back or room frees, not
+/// from one frame to the next.
+const PASS_STALL_MOST: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// The slots of each kind a stalled pass is handed at most
+/// ([`PASS_SLOTS`] otherwise): a probe, enough to find the first slots
+/// ready when room comes back, until a pass uploads again.
+const PASS_STALL_SLOTS: usize = 256;
+
 /// How long a pass makes and uploads textures for the first time: making
 /// one can wait in the kernel (a host texture, its staging buffer), and
 /// the world's loading leaves thousands waiting; the rest wait for the
@@ -4289,6 +4308,13 @@ pub(crate) struct TextureQueue {
     cursor: u32,
     /// The last pass handed out: its frame and when.
     pass: Option<(u64, std::time::Instant)>,
+    /// Passes in a row that uploaded nothing while slots still waited:
+    /// their next passes are probes ([`PASS_STALL_SLOTS`]), taken
+    /// [`PASS_STALL`] after the last, doubling up to [`PASS_STALL_MOST`],
+    /// until one uploads again — or nothing waits any more.
+    stall: u32,
+    /// When the next stalled pass may run.
+    wake: Option<std::time::Instant>,
 }
 
 impl TextureQueue {
@@ -4460,6 +4486,30 @@ impl TextureQueue {
         };
         self.pass = Some((frame, now));
         Some(since)
+    }
+
+    /// A pass ended with `uploaded` uploads at `now`: whether the next
+    /// backs off. None made while slots still wait means they are blocked
+    /// (their memory away, staging or video memory past their share), and
+    /// their state does not change from one frame to the next: the next
+    /// passes are probes ([`PASS_STALL`], doubling up to
+    /// [`PASS_STALL_MOST`]), and one that uploads again — or a queue with
+    /// nothing waiting — takes the full slice back.
+    fn passed(&mut self, uploaded: u64, now: std::time::Instant) {
+        if uploaded > 0 || self.waiting.is_empty() {
+            self.stall = 0;
+            self.wake = None;
+            return;
+        }
+        self.stall = self.stall.saturating_add(1);
+        let doubled = PASS_STALL.saturating_mul(1 << self.stall.saturating_sub(1).min(16));
+        self.wake = Some(now + doubled.min(PASS_STALL_MOST));
+    }
+
+    /// Whether the next pass is a stalled probe that may not run before
+    /// `now` ([`TextureQueue::passed`]).
+    fn stalled(&self, now: std::time::Instant) -> bool {
+        self.wake.is_some_and(|at| at > now)
     }
 
     /// For the log: slots waiting; of them due at `frame`; looked at
@@ -4959,21 +5009,32 @@ impl HostHeap {
             return None;
         }
         let mut q = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        // A stalled pass's probes wait out [`PASS_STALL`] before they run.
+        if q.stalled(now) {
+            return None;
+        }
         let again = q.pass.is_some_and(|(last, _)| last == frame);
         let since = q.pass_due(frame, now)?;
         if again {
             self.passes_on.fetch_add(1, Ordering::Relaxed);
         }
         let clock = self.clock(frame);
-        let due = q.due(clock, PASS_SLOTS);
+        // A pass whose last ones uploaded nothing probes: 256 slots, enough
+        // to find the first ready when room comes back.
+        let slots = if q.stall > 0 {
+            PASS_STALL_SLOTS
+        } else {
+            PASS_SLOTS
+        };
+        let due = q.due(clock, slots);
         // Counted (a walk of the waiting slots) only when the pass is
         // handed as many as it takes.
-        let backlog = if due.len() == PASS_SLOTS {
+        let backlog = if due.len() == slots {
             q.due_count(clock).saturating_sub(due.len()) as u64
         } else {
             0
         };
-        let served = q.next_served(PASS_SLOTS, |index| {
+        let served = q.next_served(slots, |index| {
             self.tabled_within(index, clock, TABLED_CHECKS)
         });
         let most = (4000 / since.as_millis().max(1)).clamp(16, 256) as u64;
@@ -5023,6 +5084,12 @@ impl HostHeap {
         // next one may spend more ([`PASS_LOADING`]).
         // Those it was not handed count too ([`TexturePass::left`]).
         LOADING.store(loading_after(pass.left(&counts)), Ordering::Relaxed);
+        // A pass that uploaded nothing while slots wait backs the next ones
+        // off ([`TextureQueue::passed`]).
+        self.textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .passed(counts.uploaded, std::time::Instant::now());
         let now = std::time::Instant::now();
         let mut w = PASS_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         let began = *w.began.get_or_insert(now);
@@ -6586,6 +6653,92 @@ mod tests {
         assert_eq!(pass_making(true), PASS_MAKING_LOADING);
         assert_eq!(bake_staging_of(PASS_STAGING), PASS_STAGING * 2);
         assert_eq!(bake_staging_of(PASS_STAGING_MOST), PASS_STAGING_MOST);
+    }
+
+    /// A pass that uploads nothing while slots still wait backs the next
+    /// ones off to probes of [`PASS_STALL_SLOTS`] slots, taken
+    /// [`PASS_STALL`] after the last, until one uploads again — or nothing
+    /// waits any more. Before, every frame's pass handed out the full
+    /// [`PASS_SLOTS`], walked them all for nothing (heaptex-B: 27 of 29
+    /// passes full, 554 textures checked and 0.0 MiB uploaded each, the
+    /// frame's `textures` span 19.5 ms median, 407 ms at worst).
+    #[test]
+    fn a_pass_that_uploads_nothing_backs_off_to_probes() {
+        use std::time::Duration;
+        let Some(heap) = HostHeap::new(false, 1024) else {
+            return; // no host GPU
+        };
+        let frame = 10;
+        for i in 0..512u32 {
+            heap.queue_slot(i, Some((u64::from(i) + 1, false)), frame);
+        }
+        let t = std::time::Instant::now();
+        let ms = Duration::from_millis;
+
+        // The first pass takes the full slice.
+        let pass = heap.texture_pass_at(frame, t).expect("a pass");
+        assert_eq!(pass.due.len(), 512);
+        heap.texture_pass_done(&pass, PassCounts::default());
+        assert_eq!(heap.texture_queue().stall, 1);
+
+        // The next frame's pass waits out the stall — not the one-a-frame
+        // gate, the frame differs.
+        assert!(heap.texture_pass_at(frame + 1, t + ms(50)).is_none());
+        // After [`PASS_STALL`] it runs, a probe.
+        let probe = heap
+            .texture_pass_at(frame + 1, t + ms(150))
+            .expect("a probe");
+        assert_eq!(probe.due.len(), PASS_STALL_SLOTS);
+        heap.texture_pass_done(&probe, PassCounts::default());
+        assert_eq!(heap.texture_queue().stall, 2);
+
+        // Uploads again: the full slice back at once.
+        heap.texture_queue().passed(1, t);
+        assert_eq!(heap.texture_queue().wake, None);
+        let full = heap
+            .texture_pass_at(frame + 2, t + ms(160))
+            .expect("a full pass after progress");
+        assert_eq!(full.due.len(), 512);
+    }
+
+    /// The stall's backoff doubles per pass in a row that uploaded nothing,
+    /// capped at [`PASS_STALL_MOST`]; a productive pass ends it, and so
+    /// does a queue with nothing waiting any more.
+    #[test]
+    fn the_stall_backoff_doubles_to_its_most() {
+        use std::time::{Duration, Instant};
+        let mut q = TextureQueue::default();
+        let t = Instant::now();
+        // Nothing waiting: a pass that uploads nothing is no stall.
+        q.passed(0, t);
+        assert_eq!(q.wake, None);
+
+        // A slot waiting, nothing uploaded: 100 ms, then 200, 400, 800,
+        // 1 s at the most.
+        q.written(1, 1, false, 1, 0);
+        let wake = |q: &TextureQueue| q.wake.unwrap();
+        q.passed(0, t);
+        assert_eq!(wake(&q) - t, PASS_STALL);
+        let mut when = wake(&q);
+        for wait in [200, 400, 800] {
+            q.passed(0, when);
+            assert_eq!(wake(&q) - when, Duration::from_millis(wait));
+            when = wake(&q);
+        }
+        q.passed(0, when);
+        assert_eq!(wake(&q) - when, PASS_STALL_MOST);
+        q.passed(0, when);
+        assert_eq!(wake(&q) - when, PASS_STALL_MOST, "capped");
+
+        // Uploaded again: the probes stop.
+        q.passed(1, when);
+        assert_eq!(q.stall, 0);
+        assert_eq!(q.wake, None);
+        // Or the last waiting slot gone.
+        q.passed(0, when);
+        q.remove(1);
+        q.passed(0, when);
+        assert_eq!(q.wake, None);
     }
 
     /// `XTP_HEAP_TEXTURES`: MiB a pass stages, 64 by default; 0, `off` or
