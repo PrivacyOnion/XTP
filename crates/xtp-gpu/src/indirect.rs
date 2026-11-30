@@ -1706,7 +1706,7 @@ void main() {
         let list = gpu.new_list().unwrap();
         const RECORDS: u32 = 512;
         let (args, data) = gpu.shared_buffer(u64::from(RECORDS) * 16).unwrap();
-        let (count, counts) = gpu.shared_buffer(12).unwrap();
+        let (count, counts) = gpu.shared_buffer(16).unwrap();
         // SAFETY: both mapped buffers have the stated sizes and the list is not submitted.
         unsafe {
             std::slice::from_raw_parts_mut(data.cast::<[u32; 4]>(), RECORDS as usize).fill([
@@ -1715,9 +1715,9 @@ void main() {
                 3,
                 8,
             ]);
-            counts.cast::<[u32; 3]>().write([0, 1, RECORDS + 1]);
+            counts.cast::<[u32; 4]>().write([0, 1, 0, RECORDS + 1]);
         }
-        let outputs = [0, 4, 8].map(|offset| {
+        let outputs = [0, 4, 8, 12].map(|offset| {
             bound(
                 &list,
                 (&args, 0),
@@ -1731,11 +1731,12 @@ void main() {
         });
         assert_eq!(
             outputs.each_ref().map(|out| out.dispatched),
-            [true, false, false]
+            [true, false, false, false]
         );
         let (_a, zero) = read_commands(&list, &outputs[0], 4);
         let (_b, one) = read_commands(&list, &outputs[1], 20);
-        let (_c, full) = read_commands(&list, &outputs[2], 4 + 24 + 16);
+        let (_c, another_zero) = read_commands(&list, &outputs[2], 4);
+        let (_d, full) = read_commands(&list, &outputs[3], 4 + 24 + 16);
         list.close();
         gpu.execute(&[&list]);
         gpu.drain();
@@ -1743,6 +1744,7 @@ void main() {
         unsafe {
             assert_eq!(zero.cast::<u32>().read(), 0);
             assert_eq!(one.cast::<[u32; 5]>().read(), [1, 1 << 24, 4, 3, 8]);
+            assert_eq!(another_zero.cast::<u32>().read(), 0);
             assert_eq!(full.cast::<[u32; 5]>().read(), [RECORDS, 1 << 24, 4, 3, 8]);
             assert_eq!(full.add(28).cast::<[u32; 4]>().read(), [0, 0, 3, 8]);
         }

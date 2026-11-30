@@ -128,6 +128,29 @@ impl Default for GraphicsState {
 }
 
 impl GraphicsState {
+    /// Compare owned state without comparing the addresses of semantic names.
+    pub(super) fn same_state(&self, other: &Self) -> bool {
+        self.blend == other.blend
+            && self.sample_mask == other.sample_mask
+            && self.rasterizer == other.rasterizer
+            && self.depth == other.depth
+            && self.depth_bounds == other.depth_bounds
+            && self.strip_cut == other.strip_cut
+            && self.topology == other.topology
+            && self.targets == other.targets
+            && self.title_targets == other.title_targets
+            && self.depth_format == other.depth_format
+            && self.samples == other.samples
+            && self.names == other.names
+            && self.inputs.len() == other.inputs.len()
+            && self.inputs.iter().zip(&other.inputs).all(|(a, b)| {
+                D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: b.SemanticName,
+                    ..*a
+                } == *b
+            })
+    }
+
     pub(super) fn typed_slots(&self) -> u8 {
         self.targets
             .RTFormats
@@ -1003,6 +1026,14 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        Self::new_with_translation_notice(shaders, g, None)
+    }
+
+    pub(super) fn new_with_translation_notice(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        translated: Option<&dyn Fn()>,
+    ) -> Option<HostPipeline> {
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -1069,11 +1100,15 @@ impl HostPipeline {
                 }
             }
         }
-        let translations: Vec<&Translated> = stages
+        let translations: Option<Vec<&Translated>> = stages
             .iter()
             .zip(&merged)
             .map(|((s, _), m)| m.as_deref().or_else(|| s.translated()))
-            .collect::<Option<_>>()?;
+            .collect();
+        if let Some(notify) = translated {
+            notify();
+        }
+        let translations = translations?;
         for ((s, _), t) in stages.iter().zip(&translations) {
             if let Some(why) = shader_refusal(s.stage, t) {
                 return refuse(format!("{} shader {why}", s.stage), shaders);

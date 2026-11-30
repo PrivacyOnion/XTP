@@ -573,12 +573,10 @@ impl Own {
         }
         let (i, at) = self.place(true, list, len)?;
         self.copied += len;
-        if self
-            .copy_batch
-            .as_ref()
-            .is_some_and(|(source, chunk)| source.as_raw() != from.as_raw() || *chunk != i)
+        if let Some((source, chunk)) = &self.copy_batch
+            && (source.as_raw() != from.as_raw() || *chunk != i)
         {
-            self.finish_gpu_copies(list);
+            self.flush_gpu_copies(list, *chunk == i);
         }
         if self.copy_batch.is_none() {
             self.copy_batch = Some((from.clone(), i));
@@ -596,20 +594,18 @@ impl Own {
     }
 
     fn finish_gpu_copies(&mut self, list: &HostList) {
+        self.flush_gpu_copies(list, false);
+    }
+
+    /// Within a bind, consecutive source batches can keep using the same
+    /// private chunk as COPY_DEST. Each source still returns to COMMON in
+    /// order, and the chunk becomes readable before any bound shader uses it.
+    fn flush_gpu_copies(&mut self, list: &HostList, keep_dest: bool) {
         use crate::host::transition;
         let Some((from, i)) = self.copy_batch.take() else {
             return;
         };
         let c = &mut self.gpu[i];
-        // Pixel shader resources are a state of direct lists only.
-        // SAFETY: an open list.
-        let direct = unsafe { list.list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
-        let read = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | if direct {
-                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
-            } else {
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            };
         let (common, source, dest) = (
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -639,9 +635,14 @@ impl Own {
                 before[n] = b;
                 n += 1;
             }
-            before[n] = transition(&c.buffer, c.state, dest);
-            n += 1;
-            list.list.ResourceBarrier(&before[..n]);
+            if c.state != dest {
+                before[n] = transition(&c.buffer, c.state, dest);
+                n += 1;
+                c.state = dest;
+            }
+            if n != 0 {
+                list.list.ResourceBarrier(&before[..n]);
+            }
             for region in self.copy_regions.drain(..) {
                 #[cfg(feature = "diagnostics")]
                 list.note_read(
@@ -668,11 +669,22 @@ impl Own {
                 after[n] = b;
                 n += 1;
             }
-            after[n] = transition(&c.buffer, dest, read);
-            n += 1;
-            list.list.ResourceBarrier(&after[..n]);
+            if !keep_dest {
+                // Pixel shader resources are a state of direct lists only.
+                let read = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                    | if list.list.GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT {
+                        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
+                    } else {
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    };
+                after[n] = transition(&c.buffer, dest, read);
+                n += 1;
+                c.state = read;
+            }
+            if n != 0 {
+                list.list.ResourceBarrier(&after[..n]);
+            }
         }
-        c.state = read;
     }
 
     /// Upload memory of the list's own holding `len` bytes of title memory
@@ -7409,6 +7421,57 @@ void main(uint3 id : SV_DispatchThreadID) {{
         list.close();
         host.execute(&[&list]);
         host.drain();
+    }
+
+    #[test]
+    fn gpu_copies_from_two_sources_keep_one_destination_open() {
+        let _serial = crate::host::submissions::serial();
+        let test = "draw::tests::gpu_copies_from_two_sources_keep_one_destination_open";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let list = gpu.new_list().unwrap();
+        let sources = [7u32, 11].map(|value| {
+            let (buffer, data) = gpu.shared_buffer(256).unwrap();
+            // SAFETY: the buffer is mapped and the list has not run.
+            unsafe { data.cast::<u32>().write(value) };
+            buffer
+        });
+        let mut state = state(std::ptr::null());
+        let copies = state.with_gpu_copy_batch(&list, |state| {
+            let copies = sources
+                .each_ref()
+                .map(|source| state.own.gpu_copy(&list, source, 0, 4, 252).unwrap());
+            assert_eq!(state.own.gpu.len(), 1);
+            assert_eq!(state.own.gpu[0].state, D3D12_RESOURCE_STATE_COPY_DEST);
+            copies
+        });
+        assert_ne!(state.own.gpu[0].state, D3D12_RESOURCE_STATE_COPY_DEST);
+        assert_eq!(list.take_barriers(), [2, 0], "each source is ordered");
+
+        heaps(&mut state, &list);
+        let reader = Reader::new(gpu.host(), ReaderView::RootCbv);
+        let bytes = WORDS as u64 * 4;
+        let (out, data) = gpu.shared_buffer(2 * bytes).unwrap();
+        for (i, (buffer, at)) in copies.into_iter().enumerate() {
+            // SAFETY: the copies are in the live chunk and each dispatch writes a separate slice.
+            unsafe {
+                reader.dispatch(
+                    &list,
+                    Bind::Cbv(buffer.GetGPUVirtualAddress() + at),
+                    out.GetGPUVirtualAddress() + i as u64 * bytes,
+                );
+            }
+        }
+        list.close();
+        gpu.execute(&[&list]);
+        gpu.drain();
+        // SAFETY: the GPU finished writing both mapped slices.
+        let words = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), 2 * WORDS) };
+        for (slice, expected) in words.as_chunks::<WORDS>().0.iter().zip([7, 11]) {
+            assert_eq!(slice[0], expected);
+            assert!(slice[1..64].iter().all(|&word| word == 0));
+        }
     }
 
     #[test]
