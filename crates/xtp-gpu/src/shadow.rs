@@ -620,10 +620,10 @@ const MIN_COLD_SECS: u64 = 5;
 /// Seconds a copy must go untouched before warm spare-mirror trimming
 /// may drop its spare mirrors: copies in active use keep theirs even
 /// when [`mirror_budget`] is exceeded.
-const WARM_GRACE_SECS: u64 = 5;
+const WARM_GRACE_SECS: u64 = 2;
 
 /// The seconds a copy is left unused before the sweeps may drop it, once
-/// per process: `XTP_SHADOW_COLD_SECS` or 20; `0` turns the time test off.
+/// per process: `XTP_SHADOW_COLD_SECS` or 12; `0` turns the time test off.
 /// Submissions alone stretch with a low frame rate (600 of them are ten
 /// seconds at 60 fps, three minutes at 3): a title that streams its world
 /// keeps every window it ever asked for until then, and the paging that
@@ -634,7 +634,7 @@ fn cold_secs() -> u64 {
         std::env::var("XTP_SHADOW_COLD_SECS")
             .ok()
             .and_then(|asked| asked.parse::<u64>().ok())
-            .map_or(20, |cold| {
+            .map_or(12, |cold| {
                 if cold == 0 {
                     0
                 } else {
@@ -834,21 +834,29 @@ fn mirror_budget() -> u64 {
 
 /// Drops the spare snapshot mirrors of the coldest non-recent copies in
 /// `shadows` while [`MIRRORS`] holds past `budget` (live snapshots keep
-/// theirs).
+/// theirs). If still past `budget`, trims excess spare mirrors (beyond one)
+/// from recently touched copies, coldest first.
 fn trim_spare_mirrors_past(shadows: &[Arc<Shadow>], budget: u64, secs: u64) {
     if MIRRORS.load(Ordering::Relaxed) <= budget {
         return;
     }
-    let mut coldest: Vec<&Arc<Shadow>> = shadows
+    let mut ordered: Vec<&Arc<Shadow>> = shadows.iter().collect();
+    ordered.sort_by_key(|shadow| shadow.cold_at.load(Ordering::Relaxed));
+    for shadow in ordered
         .iter()
+        .copied()
         .filter(|shadow| !recently_touched(shadow, secs))
-        .collect();
-    coldest.sort_by_key(|shadow| shadow.cold_at.load(Ordering::Relaxed));
-    for shadow in coldest {
+    {
         if MIRRORS.load(Ordering::Relaxed) <= budget {
             return;
         }
         shadow.trim_spare_mirrors();
+    }
+    for shadow in ordered {
+        if MIRRORS.load(Ordering::Relaxed) <= budget {
+            return;
+        }
+        shadow.trim_excess_spare_mirrors();
     }
 }
 
@@ -861,7 +869,7 @@ fn trim_spare_mirrors_to_budget(shadows: &[Arc<Shadow>], secs: u64) {
 }
 
 /// The most bytes the copies of registered buffers ([`find`]) may hold at
-/// once, once per process: `XTP_BUFFER_BUDGET_MB` or 896; `0` turns the
+/// once, once per process: `XTP_BUFFER_BUDGET_MB` or 640; `0` turns the
 /// budget off, leaving their eviction to the cold tests alone. Past it,
 /// the sweeps and every copy made drop the least recently touched lone
 /// copies however warm they are, bounded per call as
@@ -872,7 +880,7 @@ fn buffer_budget() -> u64 {
         std::env::var("XTP_BUFFER_BUDGET_MB")
             .ok()
             .and_then(|asked| asked.parse::<u64>().ok())
-            .unwrap_or(896)
+            .unwrap_or(640)
             << 20
     })
 }
@@ -1344,21 +1352,29 @@ impl Shadow {
             return b - a;
         }
         mirror.versions.resize(self.versions.len(), 0);
+        let shadow_len = self.len as usize;
         if wide && b - a >= WIDE_COPY_MIN {
             let chunks = page_chunk_count(start + a, start + b);
             let copied = AtomicUsize::new(0);
             let src_base = self.data as usize;
             let dst_base = mirror.bytes.as_mut_ptr() as usize;
-            let mirror_versions = &mirror.versions;
+            let mirror_versions_base = mirror.versions.as_mut_ptr() as usize;
+            let version_count = mirror.versions.len();
             crate::workers::each_wide(chunks, &|idx| {
                 let (lo, hi) = page_chunk_bounds(start + a, start + b, idx);
                 let (c_from, c_to) = (lo - start, hi - start);
                 // SAFETY: chunks partition `[a, b)` on page boundaries with disjoint
-                // writes to `mirror.bytes`; `self.data` and version slices are shared
+                // writes to `mirror.bytes` and disjoint whole-page writes to
+                // `mirror.versions`; `self.data` and `self.versions` are shared
                 // read-only.
                 let mine = unsafe {
+                    let mirror_versions = std::slice::from_raw_parts_mut(
+                        mirror_versions_base as *mut u64,
+                        version_count,
+                    );
                     snapshot_versioned_run(
                         start,
+                        shadow_len,
                         src_base as *const u8,
                         dst_base as *mut u8,
                         &self.versions,
@@ -1375,10 +1391,11 @@ impl Shadow {
         unsafe {
             snapshot_versioned_run(
                 start,
+                shadow_len,
                 self.data,
                 mirror.bytes.as_mut_ptr(),
                 &self.versions,
-                &mirror.versions,
+                &mut mirror.versions,
                 a,
                 b,
             )
@@ -1405,6 +1422,15 @@ impl Shadow {
             .unwrap_or_else(|e| e.into_inner())
             .spare
             .clear();
+    }
+
+    /// Drops any spare snapshot mirrors beyond the first, keeping one warm
+    /// mirror for active copies when [`mirror_budget`] is exceeded.
+    fn trim_excess_spare_mirrors(&self) {
+        let mut before = self.before.write().unwrap_or_else(|e| e.into_inner());
+        while before.spare.len() > 1 {
+            before.spare.remove(0);
+        }
     }
 
     /// At the preparation of `submission`: a buffer copy it records on the
@@ -1470,6 +1496,7 @@ impl Shadow {
                 self.census_view(start + from)
             });
             let mut synced = Vec::new();
+            let mut busy_writers: Option<Vec<(usize, usize, u64)>> = None;
             #[cfg(feature = "diagnostics")]
             let scan_start = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
@@ -1484,8 +1511,25 @@ impl Shadow {
                 // finished.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), end - at) };
                 if crate::readmap::enabled() {
-                    written +=
-                        self.put_mapped_range(submission, start + at, host, old, &mut synced);
+                    let writers = busy_writers.get_or_insert_with(|| {
+                        self.busy()
+                            .iter()
+                            .filter(|b| {
+                                b.shaders
+                                    && b.submission == submission
+                                    && b.from < start + to
+                                    && start + from < b.to
+                            })
+                            .map(|b| (b.from, b.to, b.writer))
+                            .collect()
+                    });
+                    written += self.put_mapped_range_with_writers(
+                        writers,
+                        start + at,
+                        host,
+                        old,
+                        &mut synced,
+                    );
                 } else {
                     written += self.put_back(at, end, host, old, &mut synced).0;
                 }
@@ -1673,7 +1717,13 @@ impl Shadow {
             // have touched since.
             let done = snapshots.live.swap_remove(i);
             if mirrors_kept() {
-                while snapshots.spare.len() >= SPARE_MIRRORS {
+                let cap =
+                    if mirror_budget() != 0 && MIRRORS.load(Ordering::Relaxed) >= mirror_budget() {
+                        1
+                    } else {
+                        SPARE_MIRRORS
+                    };
+                while snapshots.spare.len() >= cap {
                     snapshots.spare.remove(0);
                 }
                 snapshots.spare.push(done.mirror);
@@ -1713,7 +1763,8 @@ impl Shadow {
         Some(written)
     }
 
-    /// Publish each physical page independently. Unmapped pieces keep the
+    /// Publish each physical page independently, batching contiguous fallback
+    /// pieces into a single [`Shadow::put_back`] run. Unmapped pieces keep the
     /// GPU bytes in the shadow and the snapshot for its next submission.
     fn put_mapped_range(
         &self,
@@ -1732,23 +1783,10 @@ impl Shadow {
             })
             .map(|b| (b.from, b.to, b.writer))
             .collect();
-        let mut written = 0;
-        let mut at = 0;
-        while at < gpu.len() {
-            let next = (at + PAGE - (address + at) % PAGE).min(gpu.len());
-            written += self.put_mapped_piece(
-                &busy_writers,
-                address + at,
-                &mut gpu[at..next],
-                &mut before[at..next],
-                synced,
-            );
-            at = next;
-        }
-        written
+        self.put_mapped_range_with_writers(&busy_writers, address, gpu, before, synced)
     }
 
-    fn put_mapped_piece(
+    fn put_mapped_range_with_writers(
         &self,
         busy_writers: &[(usize, usize, u64)],
         address: usize,
@@ -1757,24 +1795,58 @@ impl Shadow {
         synced: &mut Vec<usize>,
     ) -> usize {
         let start = self.start as usize;
-        let from = address - start;
-        let piece_end = address + gpu.len();
-        let writer = busy_writers
-            .iter()
-            .find(|&&(b_from, b_to, _)| b_from < piece_end && address < b_to)
-            .map_or(0, |&(_, _, w)| w);
-        if let Some(written) = self.publish_piece(address, writer, gpu, Some(before)) {
-            before.copy_from_slice(gpu);
-            return written;
+        let flush_fallback = |fallback: &mut Option<(usize, usize)>,
+                              gpu: &mut [u8],
+                              before: &mut [u8],
+                              synced: &mut Vec<usize>|
+         -> usize {
+            let Some((fb_from, fb_to)) = fallback.take() else {
+                return 0;
+            };
+            let from = address - start + fb_from;
+            let to = address - start + fb_to;
+            let gpu_slice = &mut gpu[fb_from..fb_to];
+            let before_slice = &mut before[fb_from..fb_to];
+            let (written, read) = self.put_back(from, to, gpu_slice, before_slice, synced);
+            // put_back advanced the readable parts. Unmapped gaps keep the GPU bytes.
+            let mut end = 0;
+            for (a, b) in read {
+                before_slice[end..a].copy_from_slice(&gpu_slice[end..a]);
+                end = b;
+            }
+            before_slice[end..].copy_from_slice(&gpu_slice[end..]);
+            written
+        };
+
+        let mut written = 0;
+        let mut fallback: Option<(usize, usize)> = None;
+        let mut at = 0;
+        while at < gpu.len() {
+            let next = (at + PAGE - (address + at) % PAGE).min(gpu.len());
+            let piece_addr = address + at;
+            let piece_end = address + next;
+            let writer = busy_writers
+                .iter()
+                .find(|&&(b_from, b_to, _)| b_from < piece_end && piece_addr < b_to)
+                .map_or(0, |&(_, _, w)| w);
+            if let Some(published) = self.publish_piece(
+                piece_addr,
+                writer,
+                &mut gpu[at..next],
+                Some(&before[at..next]),
+            ) {
+                written += flush_fallback(&mut fallback, gpu, before, synced);
+                before[at..next].copy_from_slice(&gpu[at..next]);
+                written += published;
+            } else {
+                match &mut fallback {
+                    Some((_, fb_to)) => *fb_to = next,
+                    None => fallback = Some((at, next)),
+                }
+            }
+            at = next;
         }
-        let (written, read) = self.put_back(from, from + gpu.len(), gpu, before, synced);
-        // put_back advanced the readable parts. Unmapped gaps keep the GPU bytes.
-        let mut end = 0;
-        for (a, b) in read {
-            before[end..a].copy_from_slice(&gpu[end..a]);
-            end = b;
-        }
-        before[end..].copy_from_slice(&gpu[end..]);
+        written += flush_fallback(&mut fallback, gpu, before, synced);
         written
     }
 
@@ -1836,25 +1908,48 @@ impl Shadow {
             let mut p = from;
             let mut written = 0;
             let mut current = Vec::new();
+            let mut fallback: Option<(usize, usize)> = None;
+            let flush_fallback =
+                |fallback: &mut Option<(usize, usize)>, current: &mut Vec<usize>| -> usize {
+                    let Some((fb_from, fb_to)) = fallback.take() else {
+                        return 0;
+                    };
+                    let addr = start + fb_from;
+                    let len = fb_to - fb_from;
+                    crate::watch::writing(addr, len);
+                    // SAFETY: inside the mapping; the submitting thread leaves the
+                    // range alone until this submission has finished.
+                    let host = unsafe { self.data.add(fb_from) };
+                    write_title(addr, host, len);
+                    #[cfg(any(test, feature = "diagnostics"))]
+                    census::wrote(addr, len);
+                    let (first, last) = (addr.div_ceil(PAGE), (start + fb_to) / PAGE);
+                    if first < last {
+                        current.extend(first..last);
+                    }
+                    len
+                };
             while p < to {
                 let addr = start + p;
                 let n = (PAGE - addr % PAGE).min(to - p);
                 // SAFETY: this destination's fence completed. A later
                 // overlapping GPU writer waits for its CPU consumption.
                 let gpu = unsafe { std::slice::from_raw_parts_mut(self.data.add(p), n) };
-                written += self
-                    .publish_piece(addr, u64::MAX, gpu, None)
-                    .unwrap_or_else(|| {
-                        crate::watch::writing(addr, n);
-                        write_title(addr, gpu.as_ptr(), n);
-                        if n == PAGE {
-                            current.push(addr / PAGE);
-                        }
-                        n
-                    });
+                if let Some(w) = self.publish_piece(addr, u64::MAX, gpu, None) {
+                    written += flush_fallback(&mut fallback, &mut current);
+                    written += w;
+                } else {
+                    match &mut fallback {
+                        Some((_, fb_to)) => *fb_to = p + n,
+                        None => fallback = Some((p, p + n)),
+                    }
+                }
                 p += n;
             }
+            written += flush_fallback(&mut fallback, &mut current);
             self.mark_current(&current);
+            #[cfg(any(test, feature = "diagnostics"))]
+            census::after_back(census, submission, start + from, start + to);
             return written;
         }
         crate::watch::writing(start + from, to - from);
@@ -2496,17 +2591,20 @@ fn page_chunk_bounds(from: usize, to: usize, idx: usize) -> (usize, usize) {
 }
 
 /// Copies stale pages in `[a, b)` (coalesced into contiguous runs) from `src_base`
-/// into `dst_base`.
+/// into `dst_base`, updating `mirror_versions` for every whole page copied.
 ///
 /// # Safety
 /// `src_base` and `dst_base` must be valid for reads/writes across `[a, b)`, and
-/// no concurrent writer may touch `dst_base[a..b]`.
+/// no concurrent writer may touch `dst_base[a..b]` or the whole-page entries of
+/// `mirror_versions` inside `[a, b)`.
+#[allow(clippy::too_many_arguments)]
 unsafe fn snapshot_versioned_run(
     start: usize,
+    shadow_len: usize,
     src_base: *const u8,
     dst_base: *mut u8,
     shadow_versions: &[AtomicU64],
-    mirror_versions: &[u64],
+    mirror_versions: &mut [u64],
     a: usize,
     b: usize,
 ) -> usize {
@@ -2517,15 +2615,26 @@ unsafe fn snapshot_versioned_run(
         let page = (start + at) / PAGE;
         let next = b.min((page + 1) * PAGE - start);
         let index = page - base_page;
-        if mirror_versions[index] != shadow_versions[index].load(Ordering::Acquire) {
+        let v0 = shadow_versions[index].load(Ordering::Acquire);
+        if mirror_versions[index] != v0 {
             let run_start = at;
             let mut run_end = next;
+            let first0 = (page * PAGE).max(start) - start;
+            let last0 = ((page + 1) * PAGE).min(start + shadow_len) - start;
+            if run_start <= first0 && last0 <= next {
+                mirror_versions[index] = v0;
+            }
             while run_end < b {
                 let p = (start + run_end) / PAGE;
                 let p_next = b.min((p + 1) * PAGE - start);
                 let idx = p - base_page;
-                if mirror_versions[idx] == shadow_versions[idx].load(Ordering::Acquire) {
+                let v = shadow_versions[idx].load(Ordering::Acquire);
+                if mirror_versions[idx] == v {
                     break;
+                }
+                let last_p = ((p + 1) * PAGE).min(start + shadow_len) - start;
+                if last_p <= p_next {
+                    mirror_versions[idx] = v;
                 }
                 run_end = p_next;
             }
@@ -8012,9 +8121,9 @@ mod tests {
         let test = "shadow::tests::default_budgets_and_cold_secs_stay_generous";
         alone(test, || {
             assert_eq!(loose_budget(), 896 << 20);
-            assert_eq!(buffer_budget(), 896 << 20);
+            assert_eq!(buffer_budget(), 640 << 20);
             assert_eq!(mirror_budget(), 512 << 20);
-            assert_eq!(cold_secs(), 20);
+            assert_eq!(cold_secs(), 12);
         });
     }
 
@@ -11850,5 +11959,68 @@ mod tests {
                 assert_eq!(v.load(Ordering::Acquire), initial_versions[i]);
             }
         }
+    }
+
+    #[test]
+    fn snapshot_gap_updates_mirror_versions_so_second_snapshot_skips_clean_pages() {
+        let test = "shadow::tests::snapshot_gap_updates_mirror_versions_so_second_snapshot_skips_clean_pages";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = 4 * PAGE;
+        let buf = crate::testgpu::TitleBuffer::new(total_len);
+        let base = buf.address() as usize;
+        let (staging, data) = super::host()
+            .unwrap()
+            .shared_buffer(total_len as u64)
+            .unwrap();
+        let shadow = Arc::new(Shadow {
+            versions: (0..4)
+                .map(|_| std::sync::atomic::AtomicU64::new(1))
+                .collect(),
+            ..Shadow::new(staging, data, 0, base as u64, total_len as u64, None)
+        });
+        assert_eq!(shadow.update(base, total_len), total_len);
+        let mut mirror = Mirror::new(total_len);
+        let first = shadow.snapshot_gap(&mut mirror, 0, total_len, false);
+        assert_eq!(first, total_len);
+        let second = shadow.snapshot_gap(&mut mirror, 0, total_len, false);
+        assert_eq!(
+            second, 0,
+            "clean pages should be skipped on second snapshot"
+        );
+        shadow.invalidate_mirror(base + PAGE, PAGE);
+        let third = shadow.snapshot_gap(&mut mirror, 0, total_len, false);
+        assert_eq!(third, PAGE, "only the invalidated page should be recopied");
+    }
+
+    #[test]
+    fn mirror_budget_trims_excess_spare_mirrors_on_recent_copies_down_to_one() {
+        let test =
+            "shadow::tests::mirror_budget_trims_excess_spare_mirrors_on_recent_copies_down_to_one";
+        alone_with(test, &[("XTP_MIRROR_BUDGET_MB", "1")], || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let mib = 1 << 20;
+            let base = watched(4 * PAGE) as u64;
+            register(base as usize, base, mib as u64);
+            let recent = find(base, mib as u64).expect("recent buffer copy");
+            let secs = now_secs();
+            recent.cold_at.store(secs + cold_secs(), Ordering::Relaxed);
+            {
+                let mut before = recent.before.write().unwrap();
+                before.spare.push(Mirror::new(mib));
+                before.spare.push(Mirror::new(mib));
+            }
+            assert_eq!(MIRRORS.load(Ordering::Relaxed), 2 * mib as u64);
+            trim_spare_mirrors_to_budget(std::slice::from_ref(&recent), secs);
+            assert_eq!(
+                recent.before.read().unwrap().spare.len(),
+                1,
+                "excess spare mirror is trimmed down to 1 even for recently touched copies"
+            );
+            assert_eq!(MIRRORS.load(Ordering::Relaxed), mib as u64);
+        });
     }
 }
