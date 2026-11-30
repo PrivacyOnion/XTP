@@ -3174,10 +3174,10 @@ impl Host {
             total_written += shadow.write_back(p.submission, *address, *len);
         }
         total_written += crate::shadow::copy_back_all(p.submission, &p.back);
-        if crate::workers::wide()
-            && p.texture_backs.len() > 1
-            && Self::disjoint_texture_backs(&p.texture_backs)
-        {
+        // Disjoint texture backs land independently: [`texback::land`] holds
+        // the tickets' lock as a shared read for exactly these workers, so
+        // the parallel pass needs no `XTP_WIDE`, only disjoint ranges.
+        if p.texture_backs.len() > 1 && Self::disjoint_texture_backs(&p.texture_backs) {
             let tex_written = std::sync::atomic::AtomicUsize::new(0);
             crate::workers::each_wide(p.texture_backs.len(), &|i| {
                 tex_written.fetch_add(crate::texback::land(&p.texture_backs[i]), Ordering::Relaxed);
@@ -5661,6 +5661,12 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+    write_mapped_checked(dst, src, len);
+}
+
+/// [`Self::write_mapped`], telling whether every byte went in (a piece the
+/// kernel refused, as read-only title memory, leaves the answer false).
+pub(crate) fn write_mapped_checked(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let _pin = crate::readmap::enabled()
@@ -5673,15 +5679,17 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
     };
     if len == 0 || write(dst as usize, len) {
-        return;
+        return len != 0;
     }
+    let mut wrote = true;
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
-                write(at, n);
+                wrote &= write(at, n);
             });
         }
     });
+    wrote
 }
 
 /// For the frame-rate line: the video memory the adapter gives this

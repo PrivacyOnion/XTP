@@ -156,6 +156,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !tracking() {
         return;
     }
+    let mut dropped: Vec<usize> = Vec::new();
     TICKETS
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -164,11 +165,18 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
                 return false;
             };
             if matches(&ticket) {
+                dropped.push(ticket.owner);
                 ticket.valid.store(false, Ordering::Release);
                 return false;
             }
             true
         });
+    if !dropped.is_empty() {
+        // Their owners' landed hashes go too: a new texture in the same
+        // allocation must land once whatever its readback hashes to.
+        let mut landed = landed();
+        landed.retain(|owner, _| !dropped.contains(owner));
+    }
 }
 
 pub(crate) fn released(owner: usize) {
@@ -357,6 +365,61 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The content hash of the readback last landed for a title texture, by its
+/// owner (`Ticket::owner`). A readback hashing the same put those bytes in
+/// title memory already: its land repeats the title read, the tiling and
+/// the title write for nothing (every frame re-copies the same textures,
+/// far more often than they change), so it is skipped — the title's own
+/// writes there since, if any, keep, as the copy-back's three-way merge
+/// keeps them. Dropped with the owner's tickets in [`invalidate`].
+static LANDED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
+    std::sync::OnceLock::new();
+
+/// The lock of [`LANDED`], made on first use.
+fn landed() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, u64>> {
+    LANDED
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// A `u64`-word FNV-1a over the readback's subresource slices, in order,
+/// with the trailing bytes mixed in whole: the mapped readback's bytes
+/// hashed at a memory word per step (a byte per step would cost more than
+/// the tiling it spares). Padding between rows is hashed as it lies;
+/// differing padding just makes the hashes differ and the land repeat.
+fn readback_hash(data: *mut u8, back: &Back) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mix = |bytes: &[u8]| {
+        let mut hash = FNV_OFFSET;
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            hash = (hash ^ u64::from_le_bytes(*word)).wrapping_mul(FNV_PRIME);
+            hash = hash.rotate_left(17);
+        }
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            hash = (hash ^ u64::from_le_bytes(last)).wrapping_mul(FNV_PRIME);
+        }
+        hash
+    };
+    let mut combined = FNV_OFFSET;
+    for (footprint, &rows) in back.footprints.iter().zip(&back.rows) {
+        let f = footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let len = pitch * rows as usize * f.Depth as usize;
+        // SAFETY: subresource slice within the mapped readback buffer bounds
+        // checked when computing `total` (<= isize::MAX) in `record`.
+        let linear = unsafe {
+            std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len)
+        };
+        combined = (combined ^ mix(linear)).wrapping_mul(FNV_PRIME);
+    }
+    combined
+}
+
 /// Once the submission has run, tiles the copied texels back into the same
 /// title allocation. Returns the number of bytes written.
 pub(crate) fn land(back: &Back) -> usize {
@@ -384,13 +447,6 @@ pub(crate) fn land(back: &Back) -> usize {
         if tiled.capacity() < size {
             tiled.reserve(size);
         }
-        // Preserve title bytes that the subresources do not cover (padding/tail).
-        if !crate::host::read_into_uninit(at as *const u8, &mut tiled.spare_capacity_mut()[..size])
-        {
-            return 0;
-        }
-        // SAFETY: `read_into_uninit` returns `true` only when all `size` bytes were written.
-        unsafe { tiled.set_len(size) };
         let mut data = std::ptr::null_mut();
         // SAFETY: our readback buffer, written by the completed submission.
         unsafe {
@@ -399,6 +455,21 @@ pub(crate) fn land(back: &Back) -> usize {
             }
         }
         let mapped = MappedReadback(&back.buffer);
+        // Mapped and hashed before title memory is touched: a readback whose
+        // bytes the last land of this texture already put there is skipped
+        // whole (its title read, tiling and write cost more than the hash).
+        let hash = readback_hash(data.cast::<u8>(), back);
+        let owner = back.ticket.owner;
+        if landed().get(&owner).is_some_and(|&landed| landed == hash) {
+            return 0;
+        }
+        // Preserve title bytes that the subresources do not cover (padding/tail).
+        if !crate::host::read_into_uninit(at as *const u8, &mut tiled.spare_capacity_mut()[..size])
+        {
+            return 0;
+        }
+        // SAFETY: `read_into_uninit` returns `true` only when all `size` bytes were written.
+        unsafe { tiled.set_len(size) };
         for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
             let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
             let f = footprint.Footprint;
@@ -436,9 +507,15 @@ pub(crate) fn land(back: &Back) -> usize {
         // cannot be re-guarded by a concurrent refresh during `WriteProcessMemory`.
         let _write_guard = (!crate::readmap::enabled())
             .then(|| crate::watch::kernel_writing_range(at, size, false));
-        crate::host::write_mapped(at as *mut u8, tiled.as_ptr(), size);
+        let wrote = crate::host::write_mapped_checked(at as *mut u8, tiled.as_ptr(), size);
         drop(_write_guard);
         drop(_ticket_guard);
+        // Landed: its readback's hash is the one a same-content readback skips.
+        // A write the title's protections refused leaves no hash, so a later
+        // land of the same content tries again once the memory is writable.
+        if wrote {
+            landed().insert(owner, hash);
+        }
         if tiled.capacity() > MAX_RETAINED_SCRATCH {
             tiled.clear();
             tiled.shrink_to(TRIM_SCRATCH);
@@ -619,6 +696,117 @@ mod tests {
             ),
             vec![(16, 16, 41), (128, 128, 36)]
         );
+    }
+
+    #[test]
+    fn released_owner_drops_landed_hash() {
+        let a = track(3001, 0x1000, 0x2000);
+        let b = track(3002, 0x3000, 0x4000);
+        landed().insert(a.owner, 0x1234);
+        landed().insert(b.owner, 0x4321);
+
+        // A released owner's hash must go, its neighbour's stay.
+        released(a.owner);
+        let landed_map = landed();
+        assert!(!landed_map.contains_key(&a.owner));
+        assert_eq!(landed_map.get(&b.owner), Some(&0x4321));
+        drop(landed_map);
+
+        // So must one whose allocation was replaced or remapped over.
+        replaced(b.at + 0x800, 0x100);
+        assert!(!landed().contains_key(&b.owner));
+    }
+
+    #[test]
+    fn unchanged_readback_lands_once_and_changed_one_lands_again() {
+        use crate::testgpu::TitleList;
+
+        let test = "texback::tests::unchanged_readback_lands_once_and_changed_one_lands_again";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+
+        const W: u32 = 16;
+        const H: u32 = 16;
+        const R32_FLOAT: u32 = 41;
+        const UAV_TEX2D: u32 = 4;
+        let _reset = with_test_kinds(vec![(u64::from(W), H, R32_FLOAT)]);
+
+        let res = make_committed_uav_tex(W, H, 1, 1, R32_FLOAT);
+        let resource = res.0;
+        let (layout, at, size) =
+            crate::resource::title_texture(resource).expect("title texture layout");
+
+        let heap = crate::descriptor::TestHeap::views(1);
+        let gpu_handle = crate::descriptor::heap(heap.0).start;
+        let mut cpu = [0u64; 1];
+        let cpu_handle = cpu.as_mut_ptr() as u64;
+        let desc: [u32; 10] = [R32_FLOAT, UAV_TEX2D, 0, 0, 1, 0, 0, 0, 0, 0];
+        crate::descriptor::create_uav(
+            std::ptr::null(),
+            resource,
+            std::ptr::null(),
+            desc.as_ptr().cast(),
+            gpu_handle,
+        );
+
+        let landed = |expected: f32| {
+            // SAFETY: title resource is alive and committed for `size` bytes.
+            let tiled = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+            let pitch = (W * 4) as usize;
+            let depth_pitch = pitch * H as usize;
+            let mut linear = vec![0u8; depth_pitch];
+            layout
+                .detile(tiled, 0, 0, &mut linear, pitch, depth_pitch)
+                .expect("detile landed texture");
+            for &chunk in linear.as_chunks::<4>().0 {
+                assert_eq!(f32::from_le_bytes(chunk), expected);
+            }
+        };
+
+        // First land of 1.5: it reaches title memory.
+        let list = TitleList::new();
+        clear_uav_float(
+            list.this(),
+            gpu_handle,
+            cpu_handle,
+            resource,
+            &[1.5, 0.0, 0.0, 0.0],
+        );
+        list.run();
+        landed(1.5);
+
+        // The same readback content again: skipped, and the title's own bytes
+        // written meanwhile keep (the three-way merge's rule).
+        // SAFETY: title resource owns `size` committed writable bytes at `at`.
+        unsafe { std::slice::from_raw_parts_mut(at as *mut u8, size).fill(0x5A) };
+        let again = TitleList::new();
+        clear_uav_float(
+            again.this(),
+            gpu_handle,
+            cpu_handle,
+            resource,
+            &[1.5, 0.0, 0.0, 0.0],
+        );
+        again.run();
+        // SAFETY: as above.
+        let tiled = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+        assert!(
+            tiled.iter().all(|&b| b == 0x5A),
+            "an unchanged readback must not rewrite title memory"
+        );
+
+        // Changed content lands again.
+        let changed = TitleList::new();
+        clear_uav_float(
+            changed.this(),
+            gpu_handle,
+            cpu_handle,
+            resource,
+            &[2.5, 0.0, 0.0, 0.0],
+        );
+        changed.run();
+        landed(2.5);
     }
 
     #[test]
