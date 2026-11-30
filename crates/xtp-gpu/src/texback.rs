@@ -352,9 +352,16 @@ pub(crate) fn record(
     })
 }
 
+thread_local! {
+    static TILED_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Once the submission has run, tiles the copied texels back into the same
 /// title allocation. Returns the number of bytes written.
 pub(crate) fn land(back: &Back) -> usize {
+    const MAX_RETAINED_SCRATCH: usize = 64 << 20;
+    const TRIM_SCRATCH: usize = 16 << 20;
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let log_stale = || {
@@ -372,62 +379,74 @@ pub(crate) fn land(back: &Back) -> usize {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Preserve title bytes that the subresources do not cover (padding/tail).
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return 0;
-    }
-    let mut data = std::ptr::null_mut();
-    // SAFETY: our readback buffer, written by the completed submission.
-    unsafe {
-        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return 0;
+    TILED_SCRATCH.with_borrow_mut(|tiled| {
+        tiled.clear();
+        if tiled.capacity() < size {
+            tiled.reserve(size);
         }
-    }
-    let mapped = MappedReadback(&back.buffer);
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * rows as usize * f.Depth as usize;
-        // SAFETY: subresource slice within the mapped readback buffer bounds
-        // checked when computing `total` (<= isize::MAX) in `record`.
-        let linear = unsafe {
-            std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len)
-        };
-        if let Err(e) =
-            back.layout
-                .tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize)
+        // Preserve title bytes that the subresources do not cover (padding/tail).
+        if !crate::host::read_into_uninit(at as *const u8, &mut tiled.spare_capacity_mut()[..size])
         {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled")
-            });
             return 0;
         }
-    }
-    drop(mapped);
-    // Serialize the final write into title memory with resource release,
-    // replacement, and remap invalidations without holding `TICKETS` across
-    // `Map` and CPU tiling.
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !back.ticket.valid.load(Ordering::Acquire) {
-        log_stale();
-        return 0;
-    }
-    // `host::write_mapped` holds `kernel_writing_range` when `readmap` is on;
-    // when it is off, hold one here so guarded view blocks stay open and
-    // cannot be re-guarded by a concurrent refresh during `WriteProcessMemory`.
-    let _write_guard =
-        (!crate::readmap::enabled()).then(|| crate::watch::kernel_writing_range(at, size, false));
-    crate::host::write_mapped(at as *mut u8, tiled.as_ptr(), size);
-    drop(_write_guard);
-    drop(_ticket_guard);
-    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-    if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
-    }
-    size
+        // SAFETY: `read_into_uninit` returns `true` only when all `size` bytes were written.
+        unsafe { tiled.set_len(size) };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: our readback buffer, written by the completed submission.
+        unsafe {
+            if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+                return 0;
+            }
+        }
+        let mapped = MappedReadback(&back.buffer);
+        for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
+            let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let len = pitch * rows as usize * f.Depth as usize;
+            // SAFETY: subresource slice within the mapped readback buffer bounds
+            // checked when computing `total` (<= isize::MAX) in `record`.
+            let linear = unsafe {
+                std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len)
+            };
+            if let Err(e) =
+                back.layout
+                    .tile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
+            {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled")
+                });
+                return 0;
+            }
+        }
+        drop(mapped);
+        // Serialize the final write into title memory with resource release,
+        // replacement, and remap invalidations without holding `TICKETS` across
+        // `Map` and CPU tiling.
+        let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        if !back.ticket.valid.load(Ordering::Acquire) {
+            log_stale();
+            return 0;
+        }
+        // `host::write_mapped` holds `kernel_writing_range` when `readmap` is on;
+        // when it is off, hold one here so guarded view blocks stay open and
+        // cannot be re-guarded by a concurrent refresh during `WriteProcessMemory`.
+        let _write_guard = (!crate::readmap::enabled())
+            .then(|| crate::watch::kernel_writing_range(at, size, false));
+        crate::host::write_mapped(at as *mut u8, tiled.as_ptr(), size);
+        drop(_write_guard);
+        drop(_ticket_guard);
+        if tiled.capacity() > MAX_RETAINED_SCRATCH {
+            tiled.clear();
+            tiled.shrink_to(TRIM_SCRATCH);
+        }
+        let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+        if copied == 1 || copied.is_multiple_of(128) {
+            tracing::info!(copied, bytes = size, "texture readback landed");
+        }
+        size
+    })
 }
 
 #[cfg(test)]
