@@ -729,6 +729,9 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Whether any stage of this pipeline can write a UAV (root UAV, tabled
+    /// UAV, or run-time heap write).
+    pub(crate) writes_uav: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex (or mesh) stage, then pixel and geometry stages, or the
@@ -1279,10 +1282,12 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let writes_uav = stages_write_uav(&bound);
             return Some(HostPipeline {
                 dispatch_signature: Default::default(),
                 compute: true,
                 mesh: false,
+                writes_uav,
                 pso,
                 root,
                 stages: bound,
@@ -1321,10 +1326,12 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let writes_uav = stages_write_uav(&bound);
             return Some(HostPipeline {
                 dispatch_signature: Default::default(),
                 compute: false,
                 mesh: true,
+                writes_uav,
                 pso,
                 root,
                 stages: bound,
@@ -1478,10 +1485,12 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        let writes_uav = stages_write_uav(&bound);
         Some(HostPipeline {
             dispatch_signature: Default::default(),
             compute: false,
             mesh: false,
+            writes_uav,
             pso,
             root,
             stages: bound,
@@ -1491,6 +1500,17 @@ impl HostPipeline {
             loop_counter,
         })
     }
+}
+
+fn stages_write_uav(stages: &[Stage]) -> bool {
+    stages.iter().any(|stage| {
+        let t = stage.translated();
+        !stage.root_uavs.is_empty()
+            || t.used
+                .iter()
+                .any(|u| u.kind == xtp_shader::ResourceType::Uav)
+            || t.host.run_time_buffers & xtp_shader::emit::RUN_TIME_WRITES != 0
+    })
 }
 
 /// Chaque sous-objet D3D12 commence sur une frontière de la taille d’un pointeur.

@@ -1052,6 +1052,14 @@ impl Pools {
         }
         p.pool.store(pool as u8, Ordering::Relaxed);
         self.ready[pool].notify_one();
+        if pool == HEAVY
+            && self
+                .workers
+                .get()
+                .is_some_and(|w| w[CHEAP] >= 6 && queues[HEAVY].making.len() < w[HEAVY] + 2)
+        {
+            self.ready[CHEAP].notify_one();
+        }
         first
     }
 
@@ -1061,19 +1069,27 @@ impl Pools {
     /// 7 a minute in the world), and XTP's Series S world dropped 571 to
     /// 747 draws a frame waiting for a pipeline "being made".
     fn work(&self, pool: usize) {
-        let mut done: Option<Arc<Build>> = None;
+        let mut done: Option<(usize, Arc<Build>)> = None;
         loop {
-            let next = {
+            let (work_pool, next) = {
                 let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(done) = done.take()
-                    && queues[pool].made(&done)
+                if let Some((done_pool, done)) = done.take()
+                    && queues[done_pool].made(&done)
                 {
                     // What it passed over may be free now.
-                    self.ready[pool].notify_all();
+                    self.ready[done_pool].notify_all();
                 }
                 loop {
                     if let Some(p) = queues[pool].pop_for(Some(pool as u8)) {
-                        break p;
+                        break (pool, p);
+                    }
+                    if pool == CHEAP
+                        && self.workers.get().is_some_and(|w| {
+                            w[CHEAP] >= 6 && queues[HEAVY].making.len() < w[HEAVY] + 2
+                        })
+                        && let Some(p) = queues[HEAVY].pop_for(Some(HEAVY as u8))
+                    {
+                        break (HEAVY, p);
                     }
                     queues = self.ready[pool]
                         .wait(queues)
@@ -1081,7 +1097,7 @@ impl Pools {
                 }
             };
             self.finish(&next);
-            done = Some(next);
+            done = Some((work_pool, next));
         }
     }
 
