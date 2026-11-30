@@ -869,6 +869,42 @@ mod tests {
         assert_eq!(ranges(&batch), [(48, 52)]);
     }
 
+    /// Refreshes added in order take the append path (nothing before them
+    /// to search, nothing to merge); one that goes back, or touches its
+    /// neighbour, still merges through the search.
+    #[test]
+    fn refreshes_appended_in_order_merge_like_the_searched_ones() {
+        let Some(_gpu) =
+            crate::testgpu::device("refreshes_appended_in_order_merge_like_the_searched_ones")
+        else {
+            return;
+        };
+        let buffer = crate::testgpu::TitleBuffer::new(256);
+        let base = buffer.address() as usize;
+        let shadow = buffer.shadow();
+        let mut batch = Batch::default();
+        let ranges = |b: &Batch<'_>| {
+            b.scratch
+                .refreshes
+                .iter()
+                .map(|(_, a, z)| (a - base, z - base))
+                .collect::<Vec<_>>()
+        };
+        // In order, with a gap between them: appended.
+        batch.add(&shadow, base + 16, 8);
+        batch.add(&shadow, base + 40, 8);
+        batch.add(&shadow, base + 64, 8);
+        assert_eq!(ranges(&batch), [(16, 24), (40, 48), (64, 72)]);
+        // One that goes back: searched, and merged where it fits.
+        batch.add(&shadow, base + 24, 8);
+        assert_eq!(ranges(&batch), [(16, 32), (40, 48), (64, 72)]);
+        batch.add(&shadow, base + 32, 8);
+        assert_eq!(ranges(&batch), [(16, 48), (64, 72)]);
+        // One that touches the last: merged with it.
+        batch.add(&shadow, base + 72, 8);
+        assert_eq!(ranges(&batch), [(16, 48), (64, 80)]);
+    }
+
     #[test]
     fn flush_before_writes_flushes_only_overlapping_ranges() {
         let Some(_gpu) =
@@ -4660,6 +4696,19 @@ impl Batch<'_> {
         }
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow);
+        // Most refreshes of a submission's big buffers come in order: past
+        // everything pending (and before every range that could touch it,
+        // since the last ends at or below this one's start), an append
+        // merges nothing and skips the insert's memmove.
+        if self
+            .scratch
+            .refreshes
+            .last()
+            .is_none_or(|(s, _, to)| (std::sync::Arc::as_ptr(s), *to) < (key, address))
+        {
+            self.scratch.refreshes.push((shadow.clone(), address, end));
+            return;
+        }
         let first = self
             .scratch
             .refreshes
