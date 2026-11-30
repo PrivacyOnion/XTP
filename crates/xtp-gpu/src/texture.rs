@@ -1752,6 +1752,11 @@ static DECIDED: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static HASHED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// Each whole read a snapshot tried in tests: its staging state's
+/// [`Staging::id`].
+#[cfg(test)]
+static WHOLE_READS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
 /// The ids of staging states in tests.
 #[cfg(test)]
 static IDS: AtomicU64 = AtomicU64::new(0);
@@ -3012,29 +3017,58 @@ impl Staging {
     /// is not mapped reads as zeros). `None` otherwise (including hole-only
     /// reads with no complete committed unit): nothing is detiled from it, so
     /// the host copy keeps its staged texels and digest.
+    ///
+    /// A reserved host copy whose memory is only partly committed skips the
+    /// whole reads, which cannot succeed there (the first one copied every
+    /// committed byte before failing, and the sparse read copied them
+    /// again); its sparse read goes over the committed parts alone, so no
+    /// read fails on the holes between them.
     // Attribution: addresses sparse hole read digest preservation from
     // TaynanGT/Vice-Tay commit 26aeded1 (GPL-3.0-or-later) using committed
     // range/unit coverage rather than zero-content filtering.
     fn snapshot(&self, size: usize) -> Option<Vec<u8>> {
         let mut room = take_room(size);
+        let tiles = self.tiles();
+        let committed = tiles.as_ref().map(|_| committed_parts(self.memory, size));
+        let whole = committed
+            .as_ref()
+            .is_none_or(|parts| parts.as_slice() == [(0, size)]);
+        #[cfg(test)]
+        if whole {
+            WHOLE_READS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.id);
+        }
         let dst = &mut room.spare_capacity_mut()[..size];
-        if crate::shadow::read_title_all(dst, self.memory as usize) {
+        if whole && crate::shadow::read_title_all(dst, self.memory as usize) {
             // SAFETY: `read_title_all` returned `true`, so every byte of
             // `dst[..size]` was written cleanly.
             unsafe { room.set_len(size) };
             return Some(room);
         }
-        if crate::host::read_into_uninit(self.memory, dst) {
+        if whole && crate::host::read_into_uninit(self.memory, dst) {
             // SAFETY: `read_into_uninit` returned `true`, so all `size` bytes
             // of `dst[..size]` were transferred cleanly.
             unsafe { room.set_len(size) };
             return Some(room);
         }
-        if let Some(tiles) = self.tiles()
-            && any_committed(self.memory, size)
+        if let (Some(tiles), Some(committed)) = (tiles, committed)
+            && !committed.is_empty()
         {
             room.resize(size, 0);
-            let parts = crate::host::copy_mapped_parts(room.as_mut_ptr(), self.memory, size, false);
+            let mut parts = Vec::new();
+            for &(start, end) in &committed {
+                // SAFETY: `start..end` is inside the room's `size` bytes.
+                let at = unsafe { room.as_mut_ptr().add(start) };
+                let read = crate::host::copy_mapped_parts(
+                    at,
+                    self.memory.wrapping_add(start),
+                    end - start,
+                    false,
+                );
+                parts.extend(read.into_iter().map(|(a, b)| (start + a, start + b)));
+            }
             if !parts.is_empty() && self.units_in(&tiles, &parts).into_iter().any(|u| u) {
                 return Some(room);
             }
@@ -6493,6 +6527,24 @@ pub(crate) mod tests {
         sample_in(host, resource, 1);
         sample_in(host, resource, 1);
         assert_eq!(hashes(), before, "unwritten memory hashed again");
+
+        // A snapshot reads the committed parts alone, holes as zeros,
+        // without trying a whole read first.
+        let whole_reads = || {
+            WHOLE_READS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|&&id| id == state.id)
+                .count()
+        };
+        let tried = whole_reads();
+        let room = state.snapshot(size).expect("the committed units read");
+        assert_eq!(whole_reads(), tried, "a whole read tried");
+        assert!(room[..page].iter().all(|&b| b == 0x22), "before the hole");
+        assert!(room[page..page + PAGE].iter().all(|&b| b == 0), "the hole");
+        assert!(room[page + PAGE..].iter().all(|&b| b == 0x22), "after it");
+        give_room(room);
         assert!(state.change() != Change::Yes, "a pass sees a change");
 
         // The missing block committed and written: mip 0 mapped and copied.
