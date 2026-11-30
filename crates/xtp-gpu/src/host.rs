@@ -1242,6 +1242,80 @@ mod tests {
         );
     }
 
+    /// Preparation defaults to the worker pool; an explicit `XTP_WIDE`
+    /// setting decides as it always did.
+    #[test]
+    fn preparation_defaults_to_the_pool_and_xtp_wide_still_decides() {
+        assert!(prepared_wide_enabled(None));
+        assert!(prepared_wide_enabled(Some("1")));
+        assert!(prepared_wide_enabled(Some(" 1 ")));
+        assert!(!prepared_wide_enabled(Some("0")));
+        assert!(!prepared_wide_enabled(Some("")));
+        assert!(!prepared_wide_enabled(Some("true")));
+    }
+
+    /// The grouping walk and its `group_held` staleness pass are copy
+    /// preparation: a flush whose group is held counts them under
+    /// [`Phase::Copies`], where the per-range staleness of
+    /// [`crate::shadow::Shadow::update`] they replace used to be counted,
+    /// not under `Other`.
+    #[test]
+    fn a_held_flush_counts_its_group_walk_as_copies_not_other() {
+        let Some(_gpu) = crate::testgpu::device(
+            "host::tests::a_held_flush_counts_its_group_walk_as_copies_not_other",
+        ) else {
+            return;
+        };
+        let page = crate::watch::PAGE;
+        let window = super::submissions::watched(4 << 20);
+        let shadow = crate::shadow::find(window as u64, page as u64).expect("a host copy");
+        // The title writes sixty of the window's pages; the first flush
+        // takes them all.
+        let ranges: Vec<usize> = (0..60).map(|i| window + i * page).collect();
+        for &at in &ranges {
+            for i in 0..page / 4 {
+                // SAFETY: the test's write-watched memory.
+                unsafe { (at as *mut u32).add(i).write_volatile(0x2200_0000u32) };
+            }
+        }
+        let mut batch = Batch::default();
+        for &at in &ranges {
+            batch.add(&shadow, at, page);
+        }
+        batch.flush_all(false);
+        let runs: Vec<(u64, u64)> = ranges
+            .iter()
+            .map(|&at| (at as u64, (at + page) as u64))
+            .collect();
+        assert!(
+            shadow.holds_runs(runs.iter().copied()),
+            "the flush left the copy holding the pages"
+        );
+        let wide = prepared_wide();
+        for &at in &ranges {
+            batch.add(&shadow, at, page);
+        }
+        let _ = preparation::take();
+        let waited = waited_here();
+        let recording = preparation::Recording::start(std::time::Instant::now(), waited);
+        batch.flush_all(wide);
+        let after = waited_here();
+        recording.finish(
+            std::time::Instant::now(),
+            after,
+            std::time::Duration::ZERO,
+            &preparation::Work::default(),
+        );
+        let frame = preparation::take();
+        assert!(
+            frame.times[Phase::Copies as usize] > frame.times[Phase::Other as usize],
+            "the held group's walk went to {:?}, copies {:?}, all {:?}",
+            frame.times[Phase::Other as usize],
+            frame.times[Phase::Copies as usize],
+            frame.times,
+        );
+    }
+
     #[test]
     fn wide_fills_finish_before_a_host_callback_and_keep_overlapping_fill_order() {
         let Some(gpu) = crate::testgpu::device("wide_fills_finish_before_a_host_callback") else {
@@ -4656,7 +4730,7 @@ impl HostList {
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
     fn run_deferred(&self, batch: &mut Batch<'_>) {
-        self.run_deferred_with(batch, crate::workers::wide());
+        self.run_deferred_with(batch, prepared_wide());
     }
 
     fn run_deferred_with(&self, batch: &mut Batch<'_>, wide: bool) {
@@ -4939,6 +5013,21 @@ fn is_polled(
     let last = to.div_ceil(crate::watch::PAGE);
     let i = unwatched.partition_point(|&(_, e)| e <= first);
     unwatched.get(i).is_none_or(|&(a, _)| a >= last)
+}
+
+/// Whether independent preparation work (batched fills, texture runs, and
+/// refresh groups) may spread across the shared worker pool: on by default,
+/// with an explicit `XTP_WIDE=1` meaning what it always did and any other
+/// setting keeping the single-threaded paths. The pool itself still runs a
+/// lone item or a nested call on the calling thread
+/// ([`crate::workers::each_wide`]), so a parallel default cannot nest.
+fn prepared_wide() -> bool {
+    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WIDE.get_or_init(|| prepared_wide_enabled(std::env::var("XTP_WIDE").ok().as_deref()))
+}
+
+fn prepared_wide_enabled(setting: Option<&str>) -> bool {
+    setting.is_none_or(|v| v.trim() == "1")
 }
 
 /// Whether the copy holds every range of one shadow's group (title
@@ -5483,7 +5572,7 @@ impl Batch<'_> {
         }
         let mut drained = std::mem::take(&mut self.scratch.drained);
         drained.extend(self.scratch.refreshes.drain(first..first + count));
-        self.flush_ranges(&drained, crate::workers::wide());
+        self.flush_ranges(&drained, prepared_wide());
         drained.clear();
         self.scratch.drained = drained;
     }
@@ -5511,13 +5600,13 @@ impl Batch<'_> {
             }
             false
         }));
-        self.flush_ranges(&drained, crate::workers::wide());
+        self.flush_ranges(&drained, prepared_wide());
         drained.clear();
         self.scratch.drained = drained;
     }
 
     fn flush(&mut self) {
-        self.flush_all(crate::workers::wide());
+        self.flush_all(prepared_wide());
     }
 
     /// Flushes all pending disjoint shadow refreshes. When `wide` is enabled
@@ -5614,6 +5703,10 @@ impl Batch<'_> {
         // all its ranges), has nothing for `Shadow::update` to copy: it is
         // dropped here, with its per-range busy, gap and page walks, and
         // the runs left refresh as before — across the workers when `wide`.
+        // The walk and its staleness passes are copy preparation: the
+        // copies phase is entered before them, where the per-range checks
+        // of `Shadow::update` they replace used to be counted.
+        let _copy = Phase::Copies.enter();
         let groups = &mut self.scratch.groups;
         groups.clear();
         let mut start = 0;
@@ -5628,7 +5721,6 @@ impl Batch<'_> {
             }
             start = end;
         }
-        let _copy = Phase::Copies.enter();
         if !wide || groups.len() < 2 {
             for group in groups.iter() {
                 for (shadow, from, to) in &ranges[group.clone()] {
