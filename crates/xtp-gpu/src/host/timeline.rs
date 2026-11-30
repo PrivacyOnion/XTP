@@ -13,7 +13,8 @@
 //! Ported from Marvisak/VIctory#595 (wbkepler), as `timeline.rs` there.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use super::Host;
 
@@ -46,6 +47,121 @@ impl Ranges {
     fn meets(&self, other: &Ranges) -> bool {
         other.0.iter().any(|&(a, b)| self.overlaps(a, b))
     }
+}
+
+/// One bit per [`crate::watch::PAGE`] (64 KiB) of title memory, 2^21 pages
+/// (a 128 GiB span) before addresses fold onto the last bit: a summary of
+/// what the submissions in flight write or read, so the tens of thousands
+/// of hazard checks a frame make settle most ranges without the entries
+/// lock and the search of every entry. A bit is a conservative yes, set
+/// while any entry in flight covers the page and cleared only once none
+/// does: a clear bit settles the question, a set one falls back to the
+/// exact search under the lock.
+const SUMMARY_SHIFT: u32 = crate::watch::PAGE.trailing_zeros();
+const SUMMARY_PAGES: usize = 1 << 21;
+const SUMMARY_LAST_PAGE: usize = SUMMARY_PAGES - 1;
+
+/// The byte range a folded page stands for: past the summary's span, every
+/// address shares the last page.
+fn page_bytes(page: usize) -> (usize, usize) {
+    (
+        page << SUMMARY_SHIFT,
+        if page == SUMMARY_LAST_PAGE {
+            usize::MAX
+        } else {
+            (page + 1) << SUMMARY_SHIFT
+        },
+    )
+}
+
+fn page_of(at: usize) -> usize {
+    (at >> SUMMARY_SHIFT).min(SUMMARY_LAST_PAGE)
+}
+
+/// The mask of bits `b0..=b1` of one word.
+fn span_mask(b0: u32, b1: u32) -> u64 {
+    let bits = b1 - b0 + 1;
+    if bits == 64 {
+        u64::MAX
+    } else {
+        ((1u64 << bits) - 1) << b0
+    }
+}
+
+/// Runs `(word, mask)` over the words covering the (already folded) pages
+/// `first..=last`; a `false` from `f` stops it.
+fn for_words(first: usize, last: usize, mut f: impl FnMut(usize, u64) -> bool) {
+    let (w0, b0) = (first / 64, (first % 64) as u32);
+    let (w1, b1) = (last / 64, (last % 64) as u32);
+    if w0 == w1 {
+        f(w0, span_mask(b0, b1));
+        return;
+    }
+    if !f(w0, u64::MAX << b0) {
+        return;
+    }
+    for w in w0 + 1..w1 {
+        if !f(w, u64::MAX) {
+            return;
+        }
+    }
+    f(w1, u64::MAX >> (63 - b1));
+}
+
+struct Bits(Box<[AtomicU64]>);
+
+impl Bits {
+    fn new() -> Self {
+        Bits(Box::new([const { AtomicU64::new(0) }; SUMMARY_PAGES / 64]))
+    }
+
+    fn mark(&self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let (first, last) = (page_of(from), page_of(to - 1));
+        for_words(first, last, |w, mask| {
+            self.0[w].fetch_or(mask, Ordering::Release);
+            true
+        });
+    }
+
+    fn clear(&self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let (first, last) = (page_of(from), page_of(to - 1));
+        for_words(first, last, |w, mask| {
+            self.0[w].fetch_and(!mask, Ordering::Release);
+            true
+        });
+    }
+
+    fn clear_page(&self, page: usize) {
+        self.0[page / 64].fetch_and(!(1 << (page % 64)), Ordering::Release);
+    }
+
+    /// Whether any page of `[from, to)` is set.
+    fn any(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        let (first, last) = (page_of(from), page_of(to - 1));
+        let mut found = false;
+        for_words(first, last, |w, mask| {
+            found = self.0[w].load(Ordering::Acquire) & mask != 0;
+            !found
+        });
+        found
+    }
+}
+
+/// The pages the submissions in flight write and read, both summaries
+/// changed only with the entries lock held (a query may read them beside
+/// it: a missed fresh bit is a check that was not ordered after that push).
+struct Summary {
+    writes: Bits,
+    reads: Bits,
 }
 
 type Signal = Box<dyn FnOnce() + Send>;
@@ -90,6 +206,11 @@ pub(crate) struct Timeline<W> {
     added: Condvar,
     /// Held while submissions are finished: in order, by one thread.
     finishing: Mutex<()>,
+    /// The pages the entries in flight write and read (made on the first
+    /// push).
+    bits: OnceLock<Box<Summary>>,
+    /// Entries with queued CBV reads (for [`Timeline::refresh_conflict`]).
+    cbv: AtomicUsize,
 }
 
 impl<W> Timeline<W> {
@@ -98,6 +219,73 @@ impl<W> Timeline<W> {
             entries: Mutex::new(VecDeque::new()),
             added: Condvar::new(),
             finishing: Mutex::new(()),
+            bits: OnceLock::new(),
+            cbv: AtomicUsize::new(0),
+        }
+    }
+
+    /// The summaries, made on the first push.
+    fn summary(&self) -> &Summary {
+        self.bits.get_or_init(|| {
+            Box::new(Summary {
+                writes: Bits::new(),
+                reads: Bits::new(),
+            })
+        })
+    }
+
+    /// Marks what an entry (about to be pushed) writes and reads.
+    fn mark(&self, entry: &Entry<W>) {
+        let summary = self.summary();
+        for &(from, to) in &entry.writes.0 {
+            summary.writes.mark(from, to);
+        }
+        for &(from, to) in &entry.reads.0 {
+            summary.reads.mark(from, to);
+        }
+    }
+
+    /// Takes a popped entry's pages off the summaries: the bits no entry
+    /// left in flight covers. Caller holds the entries lock.
+    fn unmark(&self, done: &Entry<W>, remaining: &VecDeque<Entry<W>>) {
+        if !done.cbv_reads.is_empty() {
+            self.cbv.fetch_sub(1, Ordering::Release);
+        }
+        if done.writes.0.is_empty() && done.reads.0.is_empty() {
+            return;
+        }
+        let Some(summary) = self.bits.get() else {
+            return;
+        };
+        self.unmark_side(&done.writes.0, &summary.writes, remaining, |e| &e.writes);
+        self.unmark_side(&done.reads.0, &summary.reads, remaining, |e| &e.reads);
+    }
+
+    fn unmark_side(
+        &self,
+        ranges: &[(usize, usize)],
+        bits: &Bits,
+        remaining: &VecDeque<Entry<W>>,
+        side: impl Fn(&Entry<W>) -> &Ranges,
+    ) {
+        for &(from, to) in ranges {
+            let (first, last) = (page_of(from), page_of(to - 1));
+            // The entries left in flight that touch the pages the range
+            // folds onto: usually none, and the bits go in one go.
+            let touching: Vec<&Entry<W>> = remaining
+                .iter()
+                .filter(|e| side(e).overlaps(first << SUMMARY_SHIFT, page_bytes(last).1))
+                .collect();
+            if touching.is_empty() {
+                bits.clear(first << SUMMARY_SHIFT, page_bytes(last).1);
+                continue;
+            }
+            for page in first..=last {
+                let (a, b) = page_bytes(page);
+                if !touching.iter().any(|e| side(e).overlaps(a, b)) {
+                    bits.clear_page(page);
+                }
+            }
         }
     }
 
@@ -136,7 +324,14 @@ impl<W> Timeline<W> {
             signals: Vec::new(),
             work: Some(work),
         };
-        self.entries().push_back(entry);
+        {
+            let mut entries = self.entries();
+            if !entry.cbv_reads.is_empty() {
+                self.cbv.fetch_add(1, Ordering::Release);
+            }
+            self.mark(&entry);
+            entries.push_back(entry);
+        }
         self.added.notify_all();
     }
 
@@ -169,6 +364,12 @@ impl<W> Timeline<W> {
         if from >= to {
             return None;
         }
+        // Nothing in flight touches these pages: settled without the lock
+        // (the summary only says yes, never no).
+        let summary = self.bits.get()?;
+        if !summary.writes.any(from, to) && !(writing && summary.reads.any(from, to)) {
+            return None;
+        }
         self.entries()
             .iter()
             .rev()
@@ -181,6 +382,9 @@ impl<W> Timeline<W> {
     /// resolves other writers, labels and intervening title writes.
     pub(super) fn fill_writer(&self, from: usize, to: usize) -> Option<usize> {
         if from >= to {
+            return None;
+        }
+        if !self.bits.get()?.writes.any(from, to) {
             return None;
         }
         self.entries()
@@ -197,6 +401,15 @@ impl<W> Timeline<W> {
     /// touches them, writing or reading them, as for a step that writes
     /// them ([`Timeline::conflict`]); and the newest that writes them.
     pub(crate) fn remap_conflict(&self, pages: &Ranges) -> (Option<u64>, Option<u64>) {
+        // Page mappings are made of whole pages: when nothing in flight
+        // touches any of them, the summary says so at once.
+        if let Some(summary) = self.bits.get()
+            && let (Some(&(first, _)), Some(&(_, last))) = (pages.0.first(), pages.0.last())
+            && !summary.writes.any(first, last)
+            && !summary.reads.any(first, last)
+        {
+            return (None, None);
+        }
         let mut touched = None;
         for e in self.entries().iter().rev() {
             if e.writes.meets(pages) {
@@ -217,6 +430,9 @@ impl<W> Timeline<W> {
         if from >= to {
             return None;
         }
+        if !self.bits.get()?.writes.any(from, to) {
+            return None;
+        }
         self.entries()
             .iter()
             .rev()
@@ -234,6 +450,9 @@ impl<W> Timeline<W> {
     /// share `Card::after` across submissions at 64 KiB piece granularity.
     pub(crate) fn copy_piece_conflict(&self, copy: usize, from: usize, to: usize) -> Option<u64> {
         if from >= to {
+            return None;
+        }
+        if !self.bits.get()?.writes.any(from, to) {
             return None;
         }
         self.entries()
@@ -275,6 +494,12 @@ impl<W> Timeline<W> {
         stale: impl Fn(usize, usize) -> bool,
     ) -> Option<u64> {
         if from >= to {
+            return None;
+        }
+        // A refresh waits only for a write in flight over the range (the
+        // summary says whether any could) or a queued CBV copy still
+        // reading its shadow.
+        if !self.bits.get()?.writes.any(from, to) && self.cbv.load(Ordering::Acquire) == 0 {
             return None;
         }
         let (mut must, mut parts) = (None, Vec::new());
@@ -344,6 +569,9 @@ impl<W> Timeline<W> {
             }
             let mut entries = self.entries();
             if let Some(done) = entries.pop_front() {
+                // Under the lock, so the summary never loses a bit an
+                // entry still in flight needs.
+                self.unmark(&done, &entries);
                 // Under the lock: a signal queued now goes behind these.
                 done.signals.into_iter().for_each(|s| s());
             }
@@ -400,6 +628,130 @@ mod tests {
 
     fn note(log: &Log, what: &str) {
         log.lock().unwrap().push(what.to_owned());
+    }
+
+    /// The page summary answers the way the exact search does: a clear bit
+    /// where nothing in flight touches the range, a search (and so the
+    /// entry) where one does, and the bits gone once it finished.
+    #[test]
+    fn the_page_summary_agrees_with_the_search_as_entries_come_and_go() {
+        let t: Timeline<()> = Timeline::new();
+        // Nothing pushed: no summary, and no conflict to find.
+        assert!(t.bits.get().is_none());
+        assert_eq!(t.conflict(0x1000, 0x2000, false), None);
+        let page = 0x40_0000;
+        // The read-only entry is the older one, so finishing it leaves the
+        // writing one in flight.
+        t.push(
+            1,
+            Touches {
+                reads: vec![(page + 0x3000, page + 0x4000)],
+                ..Touches::default()
+            },
+            (),
+        );
+        t.push(
+            2,
+            Touches {
+                labels: vec![(page + 0x100, page + 0x200)],
+                ..Touches::default()
+            },
+            (),
+        );
+        let summary = t.bits.get().expect("the push made the summary");
+        assert!(summary.reads.any(page, page + 0x1000));
+        assert!(summary.writes.any(page, page + 0x1000));
+        // Over what it writes: the search runs and finds it.
+        assert_eq!(t.conflict(page + 0x180, page + 0x190, false), Some(2));
+        // Next to what it writes: the summary settles the question.
+        assert_eq!(t.conflict(page + 0x1000, page + 0x2000, false), None);
+        // Its reads matter to a writing step only.
+        assert_eq!(t.conflict(page + 0x3100, page + 0x3110, false), None);
+        assert_eq!(t.conflict(page + 0x3100, page + 0x3110, true), Some(1));
+        // Finished: its reads come off the summary; the writes in flight
+        // stay.
+        t.finish(1, |()| {});
+        let summary = t.bits.get().expect("the summary stays made");
+        assert!(!summary.reads.any(page, page + 0x1000));
+        assert!(summary.writes.any(page, page + 0x1000));
+        assert_eq!(t.conflict(page + 0x3100, page + 0x3110, true), None);
+        assert_eq!(t.conflict(page + 0x180, page + 0x190, false), Some(2));
+        t.finish(2, |()| {});
+        let summary = t.bits.get().expect("the summary stays made");
+        assert!(!summary.writes.any(page, page + 0x1000));
+        assert_eq!(t.conflict(page + 0x180, page + 0x190, false), None);
+    }
+
+    /// A page stays set while another entry in flight still covers it: a
+    /// finished entry takes only the bits nothing left needs. The finished
+    /// one is the older (finishing is oldest first).
+    #[test]
+    fn a_summary_bit_survives_while_another_entry_covers_the_page() {
+        let t: Timeline<()> = Timeline::new();
+        let page = 0x40_0000;
+        // The older one writes the page (and another it has to itself);
+        // the newer one the same page elsewhere in it, and the next.
+        t.push(
+            1,
+            Touches {
+                labels: vec![(page, page + 0x10), (page + 0x30_0000, page + 0x30_0010)],
+                ..Touches::default()
+            },
+            (),
+        );
+        t.push(
+            2,
+            Touches {
+                labels: vec![
+                    (page + 0x800, page + 0x810),
+                    (page + 0x1_0000, page + 0x1_0010),
+                ],
+                ..Touches::default()
+            },
+            (),
+        );
+        // Both cover the page: its bit stays set past the older one's
+        // finish, and the newer one is still found on it.
+        t.finish(1, |()| {});
+        assert!(t.bits.get().unwrap().writes.any(page, page + 0x1000));
+        assert_eq!(t.conflict(page + 0x800, page + 0x810, false), Some(2));
+        // The search under the mark stays exact: the older one's own range
+        // is settled.
+        assert_eq!(t.conflict(page, page + 0x10, false), None);
+        // The page only the finished one touched: its bit goes.
+        assert_eq!(t.conflict(page + 0x30_0000, page + 0x30_0010, false), None);
+        assert!(
+            !t.bits
+                .get()
+                .unwrap()
+                .writes
+                .any(page + 0x30_0000, page + 0x30_1000)
+        );
+        t.finish(2, |()| {});
+        assert!(!t.bits.get().unwrap().writes.any(page, page + 0x1000));
+        assert_eq!(t.conflict(page + 0x800, page + 0x810, false), None);
+    }
+
+    /// Addresses past the summary's span fold onto its last page: the bit
+    /// is a conservative yes there, and the search under it stays exact.
+    #[test]
+    fn a_page_past_the_summary_stays_conservative() {
+        let t: Timeline<()> = Timeline::new();
+        let high = 1usize << 40;
+        t.push(
+            1,
+            Touches {
+                labels: vec![(high, high + 0x1000)],
+                ..Touches::default()
+            },
+            (),
+        );
+        // Folded onto the same page, but not overlapping: the search says no.
+        assert_eq!(t.conflict(high + 0x1_0000, high + 0x1_0010, false), None);
+        assert_eq!(t.conflict(high + 0x800, high + 0x810, false), Some(1));
+        // And nothing at all in flight says no at once.
+        t.finish(1, |()| {});
+        assert_eq!(t.conflict(high + 0x800, high + 0x810, false), None);
     }
 
     #[test]
