@@ -104,7 +104,14 @@ fn word_runs_scalar_into(at: usize, a: &[u8], b: &[u8], runs: &mut Vec<(usize, u
     let tail = head + ((n - head) & !3);
     let mut i = head;
     while i < tail {
-        if a[i..i + 4] != b[i..i + 4] {
+        // SAFETY: `i + 4 <= tail <= n == a.len() == b.len()`; unaligned loads of mapped bytes.
+        let (wa, wb) = unsafe {
+            (
+                a.as_ptr().add(i).cast::<u32>().read_unaligned(),
+                b.as_ptr().add(i).cast::<u32>().read_unaligned(),
+            )
+        };
+        if wa != wb {
             push_run(runs, i, 4);
         }
         i += 4;
@@ -381,9 +388,10 @@ unsafe fn first_same_avx2(a: &[u8], b: &[u8], mut at: usize) -> usize {
 }
 
 fn word(bytes: &[u8], at: usize) -> u64 {
-    let mut w = [0; 8];
-    w.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(w)
+    // SAFETY: `at + 8 <= bytes.len()` (the callers' 8-byte step); an
+    // unaligned load of mapped bytes, in place of a copy through a bounds
+    // check a step.
+    unsafe { bytes.as_ptr().add(at).cast::<u64>().read_unaligned() }
 }
 
 #[cfg(test)]
