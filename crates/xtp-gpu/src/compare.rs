@@ -3,7 +3,17 @@
 //! Used by copy-back scanning ([`differ`]), dword-run discovery
 //! ([`word_runs`]), and three-way merge scanning ([`first_change`],
 //! [`first_same`]) on slices that are already safely mapped and readable.
-//! AVX2 paths are chosen at runtime via `is_x86_feature_detected!("avx2")`.
+//! AVX2 paths are chosen at runtime: the CPU's answer is asked once and
+//! kept, so a call in a tight loop (a piece of a copy-back scan, a run of
+//! a merge) costs a load of it, not a feature query.
+
+/// Whether the CPU has AVX2, asked once (`std::arch::is_x86_feature_detected!`
+/// caches per feature too, but behind an atomic bitset each call reloads).
+#[cfg(target_arch = "x86_64")]
+fn avx2() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
 
 /// Returns whether two equal-length slices differ in any byte.
 pub(crate) fn differ(a: &[u8], b: &[u8]) -> bool {
@@ -11,7 +21,7 @@ pub(crate) fn differ(a: &[u8], b: &[u8]) -> bool {
         return true;
     }
     #[cfg(target_arch = "x86_64")]
-    if a.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+    if a.len() >= 32 && avx2() {
         // SAFETY: AVX2 support was checked at runtime and both slices have the
         // same length.
         return unsafe { differ_avx2(a, b) };
@@ -61,7 +71,7 @@ pub(crate) fn word_runs(at: usize, a: &[u8], b: &[u8], runs: &mut Vec<(usize, us
     assert_eq!(a.len(), b.len());
     runs.clear();
     #[cfg(target_arch = "x86_64")]
-    if a.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+    if a.len() >= 32 && avx2() {
         // SAFETY: AVX2 support was checked at runtime and both slices have the
         // same length.
         return unsafe { word_runs_avx2_into(at, a, b, runs) };
@@ -171,7 +181,7 @@ pub(crate) fn byte_runs(a: &[u8], b: &[u8], runs: &mut Vec<(usize, usize)>) {
     runs.clear();
     let mut at = 0;
     #[cfg(target_arch = "x86_64")]
-    if a.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+    if a.len() >= 64 && avx2() {
         // SAFETY: AVX2 was checked and the slices have equal lengths.
         at = unsafe { byte_runs_avx2(a, b, runs) };
     }
@@ -225,7 +235,7 @@ pub(crate) fn first_change(a: &[u8], b: &[u8], at: usize) -> usize {
     assert_eq!(a.len(), b.len());
     let at = at.min(a.len());
     #[cfg(target_arch = "x86_64")]
-    if a.len().saturating_sub(at) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+    if a.len().saturating_sub(at) >= 32 && avx2() {
         // SAFETY: AVX2 support was checked at runtime and both slices have the
         // same length.
         return unsafe { first_change_avx2(a, b, at) };
@@ -252,6 +262,26 @@ fn first_change_scalar(a: &[u8], b: &[u8], mut at: usize) -> usize {
 unsafe fn first_change_avx2(a: &[u8], b: &[u8], mut at: usize) -> usize {
     use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
 
+    // Two vectors a step, one mask of both: half the loop's steps of the
+    // 32-byte walk for the first changed byte of a long clean span.
+    while at + 64 <= a.len() {
+        // SAFETY: `at + 64 <= a.len() == b.len()`.
+        let mask = unsafe {
+            (_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                _mm256_loadu_si256(a.as_ptr().add(at).cast::<__m256i>()),
+                _mm256_loadu_si256(b.as_ptr().add(at).cast::<__m256i>()),
+            )) as u32 as u64)
+                | ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(a.as_ptr().add(at + 32).cast::<__m256i>()),
+                    _mm256_loadu_si256(b.as_ptr().add(at + 32).cast::<__m256i>()),
+                )) as u32 as u64)
+                    << 32)
+        };
+        if mask != u64::MAX {
+            return at + (!mask).trailing_zeros() as usize;
+        }
+        at += 64;
+    }
     while at + 32 <= a.len() {
         // SAFETY: `at + 32 <= a.len() == b.len()`.
         let same = unsafe {
@@ -274,7 +304,7 @@ pub(crate) fn first_same(a: &[u8], b: &[u8], at: usize) -> usize {
     assert_eq!(a.len(), b.len());
     let at = at.min(a.len());
     #[cfg(target_arch = "x86_64")]
-    if a.len().saturating_sub(at) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+    if a.len().saturating_sub(at) >= 32 && avx2() {
         // SAFETY: AVX2 support was checked at runtime and both slices have the
         // same length.
         return unsafe { first_same_avx2(a, b, at) };
@@ -304,6 +334,26 @@ fn first_same_scalar(a: &[u8], b: &[u8], mut at: usize) -> usize {
 unsafe fn first_same_avx2(a: &[u8], b: &[u8], mut at: usize) -> usize {
     use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
 
+    // Two vectors a step, as [`first_change_avx2`]: the first equal byte of
+    // a long changed span.
+    while at + 64 <= a.len() {
+        // SAFETY: `at + 64 <= a.len() == b.len()`.
+        let mask = unsafe {
+            (_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                _mm256_loadu_si256(a.as_ptr().add(at).cast::<__m256i>()),
+                _mm256_loadu_si256(b.as_ptr().add(at).cast::<__m256i>()),
+            )) as u32 as u64)
+                | ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(a.as_ptr().add(at + 32).cast::<__m256i>()),
+                    _mm256_loadu_si256(b.as_ptr().add(at + 32).cast::<__m256i>()),
+                )) as u32 as u64)
+                    << 32)
+        };
+        if mask != 0 {
+            return at + mask.trailing_zeros() as usize;
+        }
+        at += 64;
+    }
     while at + 32 <= a.len() {
         // SAFETY: `at + 32 <= a.len() == b.len()`.
         let same = unsafe {
@@ -433,6 +483,45 @@ mod tests {
                     now.elapsed().as_nanos() / 2048
                 );
             }
+        }
+    }
+
+    #[test]
+    fn first_change_and_first_same_agree_across_64_byte_steps() {
+        // The two-vector step of the AVX2 walks: a change at every offset
+        // around and past the 64-byte boundary, in clean and changed spans
+        // that cross it, must answer as the byte loop does.
+        let len = 320;
+        let base: Vec<u8> = (0..len).map(|i| ((i * 7) ^ 0x3c) as u8).collect();
+        let mut changed = base.clone();
+        for i in 0..len {
+            changed[i] ^= 0xa5;
+            let a = &base[..];
+            let b = &changed[..];
+            assert_eq!(first_change(a, b, 0), i);
+            assert_eq!(first_change_scalar(a, b, 0), i);
+            // The same walk from inside: first equal byte after the change.
+            assert_eq!(first_same(b, a, i), i + 1);
+            assert_eq!(first_same_scalar(b, a, i), i + 1);
+            changed[i] ^= 0xa5;
+        }
+        // Long spans: one change at or after the walk's start, the rest
+        // equal (and the reverse: no equal byte in a changed span).
+        for at in [0usize, 31, 32, 33, 63, 64, 65, 127, 128, 191, 192, 255, 256] {
+            for step in [0usize, 31, 63, 64] {
+                let Some(at_change) = at.checked_add(step).filter(|&i| i < len) else {
+                    continue;
+                };
+                changed[at_change] ^= 0xa5;
+                assert_eq!(first_change(&base, &changed, at), at_change);
+                assert_eq!(first_change_scalar(&base, &changed, at), at_change);
+                changed[at_change] ^= 0xa5;
+            }
+            changed[at..].fill(0xff);
+            let first_same_expected = (at..len).find(|&i| changed[i] == base[i]).unwrap_or(len);
+            assert_eq!(first_same(&base, &changed, at), first_same_expected);
+            assert_eq!(first_same_scalar(&base, &changed, at), first_same_expected);
+            changed[at..].copy_from_slice(&base[at..]);
         }
     }
 

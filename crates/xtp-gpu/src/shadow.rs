@@ -1187,11 +1187,9 @@ impl Shadow {
                     std::slice::from_raw_parts(self.data.add(a), b - a)
                 };
                 let differs = |before: &[u8], a: usize, b: usize| {
-                    if crate::workers::wide() {
-                        crate::compare::differ(host(a, b), &before[a - from..b - from])
-                    } else {
-                        host(a, b) != &before[a - from..b - from]
-                    }
+                    // [`crate::compare::differ`] chooses AVX2 by the CPU, and
+                    // its scalar answer is the slice compare's.
+                    crate::compare::differ(host(a, b), &before[a - from..b - from])
                 };
                 let mut at = from;
                 while at < to {
@@ -1595,8 +1593,11 @@ impl Shadow {
             static RUNS: std::cell::RefCell<Vec<(usize, usize)>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
-        let wide = once() && crate::workers::wide();
-        if wide && !crate::compare::differ(title, old) {
+        // The vector compares ([`crate::compare`]) choose themselves by the
+        // CPU's AVX2, which needs no `XTP_WIDE`: their answer is the scalar
+        // merge's, only sooner ([`first_change`], [`byte_runs`]).
+        let simd = once();
+        if simd && !crate::compare::differ(title, old) {
             RUNS.with_borrow_mut(|runs| {
                 crate::compare::byte_runs(host, old, runs);
                 if let (Some(&(first, _)), Some(&(last, len))) = (runs.first(), runs.last()) {
@@ -1656,7 +1657,7 @@ impl Shadow {
                 }
             }
         };
-        if wide {
+        if simd {
             RUNS.with_borrow_mut(|runs| {
                 crate::compare::word_runs(at, host, old, runs);
                 let mut cursor = 0;
@@ -2155,23 +2156,16 @@ unsafe fn snapshot_versioned_run(
 }
 
 /// The first offset from `at` where `a` and `b` differ (their length if
-/// none), 8 bytes at a time: the copy-back's byte loop cost about 1 ns a
-/// byte, 8 ms for each 8 MiB range the GPU wrote here and there
-/// (`world_frame_copies_cost`). A byte at a time as before W1
-/// (`XTP_SHADOW_ONCE=0`).
-fn first_change(a: &[u8], b: &[u8], mut at: usize) -> usize {
-    if once() && crate::workers::wide() {
+/// none): [`crate::compare::first_change`], whose AVX2 path the CPU's
+/// answer chooses, without `XTP_SHADOW_ONCE=0`, where it was 8 bytes at a
+/// time (the copy-back's byte loop cost about 1 ns a byte, 8 ms for each
+/// 8 MiB range the GPU wrote here and there, `world_frame_copies_cost`);
+/// a byte at a time as before W1 (`XTP_SHADOW_ONCE=0`).
+fn first_change(a: &[u8], b: &[u8], at: usize) -> usize {
+    if once() {
         return crate::compare::first_change(a, b, at);
     }
-    if once() {
-        while at + 8 <= a.len() {
-            let x = word(a, at) ^ word(b, at);
-            if x != 0 {
-                return at + (x.trailing_zeros() / 8) as usize;
-            }
-            at += 8;
-        }
-    }
+    let mut at = at;
     while at < a.len() && a[at] == b[at] {
         at += 1;
     }
@@ -2179,36 +2173,16 @@ fn first_change(a: &[u8], b: &[u8], mut at: usize) -> usize {
 }
 
 /// The first offset from `at` where `a` and `b` are the same (their length
-/// if none), 8 bytes at a time as [`first_change`].
-fn first_same(a: &[u8], b: &[u8], mut at: usize) -> usize {
-    if once() && crate::workers::wide() {
+/// if none), as [`first_change`].
+fn first_same(a: &[u8], b: &[u8], at: usize) -> usize {
+    if once() {
         return crate::compare::first_same(a, b, at);
     }
-    const ONES: u64 = u64::from_le_bytes([1; 8]);
-    const HIGHS: u64 = u64::from_le_bytes([0x80; 8]);
-    if once() {
-        while at + 8 <= a.len() {
-            let x = word(a, at) ^ word(b, at);
-            // The high bit of each zero byte of `x` (bytes above the first
-            // may be marked wrongly, not the first).
-            let zero = x.wrapping_sub(ONES) & !x & HIGHS;
-            if zero != 0 {
-                return at + (zero.trailing_zeros() / 8) as usize;
-            }
-            at += 8;
-        }
-    }
+    let mut at = at;
     while at < a.len() && a[at] != b[at] {
         at += 1;
     }
     at
-}
-
-/// The 8 bytes of `bytes` at `at`, the first lowest.
-fn word(bytes: &[u8], at: usize) -> u64 {
-    let mut w = [0; 8];
-    w.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(w)
 }
 
 /// Whether the copy-back finds its changed pieces on the worker pool
@@ -10134,6 +10108,106 @@ mod tests {
 
         unregister(0x5eed_1001, w_fast as u64);
         unregister(0x5eed_1002, w_slow as u64);
+    }
+
+    /// The copy-back's vector merges no longer follow `XTP_WIDE` (which
+    /// keeps gating the thread pool): without it, [`Shadow::write_gpu_runs`]
+    /// takes the byte-runs fast path where the title wrote nothing since the
+    /// snapshot and the dword-run merge where it did, and both answers are
+    /// the scalar three-way merge's, byte for byte, written counts included.
+    #[test]
+    fn write_gpu_runs_vector_paths_match_the_three_way_merge() {
+        let test = "shadow::tests::write_gpu_runs_vector_paths_match_the_three_way_merge";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let w_fast = watched(PAGE);
+        let w_slow = watched(PAGE);
+        register(0x5eed_1101, w_fast as u64, PAGE as u64);
+        register(0x5eed_1102, w_slow as u64, PAGE as u64);
+        let shadow_fast = find(w_fast as u64, PAGE as u64).unwrap();
+        let shadow_slow = find(w_slow as u64, PAGE as u64).unwrap();
+
+        // (run start, length, whether the title wrote the run too since the
+        // snapshot), at offsets around dword and vector boundaries.
+        let patterns: &[&[(usize, usize, bool)]] = &[
+            &[],
+            &[(0, 1, false)],
+            &[(PAGE - 1, 1, false)],
+            &[(5, 37, false), (63, 130, true), (PAGE - 5, 5, false)],
+            &[(100, 1, true), (4096, 100, false), (4099, 5, true)],
+            &[(64, 64, false), (4096, 64, false)],
+            &[(1, PAGE - 2, false)],
+            &[(1, PAGE - 2, true)],
+        ];
+        for (p, pattern) in patterns.iter().enumerate() {
+            let tag = 0x40 + p as u8;
+            let old: Vec<u8> = (0..PAGE)
+                .map(|i| (i.wrapping_mul(29) ^ usize::from(tag)) as u8)
+                .collect();
+            let title_untouched = old.clone();
+            let mut title_written = old.clone();
+            let mut gpu_fast = old.clone();
+            let mut gpu_slow = old.clone();
+            for &(from, len, title_too) in *pattern {
+                for k in from..from + len {
+                    gpu_fast[k] ^= 0x33;
+                    gpu_slow[k] ^= 0x33;
+                    if title_too {
+                        title_written[k] = gpu_slow[k] ^ 0x5c;
+                    }
+                }
+            }
+            // SAFETY: both title windows fit inside their committed `PAGE`s.
+            unsafe {
+                std::ptr::copy_nonoverlapping(title_untouched.as_ptr(), w_fast as *mut u8, PAGE);
+                std::ptr::copy_nonoverlapping(title_written.as_ptr(), w_slow as *mut u8, PAGE);
+            }
+            let (mut host_fast, mut host_slow) = (gpu_fast.clone(), gpu_slow.clone());
+            let (mut before_fast, mut before_slow) = (old.clone(), old.clone());
+            let written_fast = shadow_fast.write_gpu_runs(
+                w_fast,
+                &mut host_fast,
+                &mut before_fast,
+                &title_untouched,
+                &mut || crate::watch::writing(w_fast, PAGE),
+            );
+            let written_slow = shadow_slow.write_gpu_runs(
+                w_slow,
+                &mut host_slow,
+                &mut before_slow,
+                &title_written,
+                &mut || crate::watch::writing(w_slow, PAGE),
+            );
+            // The scalar three-way merge, byte for byte: a byte the title
+            // wrote keeps the title's, else the GPU's goes back; written are
+            // only the bytes the GPU changed and the title left alone.
+            let reference = |gpu: &[u8], title: &[u8]| {
+                let mut merged = gpu.to_vec();
+                let mut written = 0;
+                for i in 0..PAGE {
+                    if title[i] != old[i] {
+                        merged[i] = title[i];
+                    } else if gpu[i] != old[i] {
+                        written += 1;
+                    }
+                }
+                (merged, written)
+            };
+            let (merged_fast, expected_fast) = reference(&gpu_fast, &title_untouched);
+            let (merged_slow, expected_slow) = reference(&gpu_slow, &title_written);
+            assert_eq!(host_fast, merged_fast, "pattern {p}: fast-path merge");
+            assert_eq!(host_slow, merged_slow, "pattern {p}: dword-run merge");
+            assert_eq!(written_fast, expected_fast, "pattern {p}: fast path");
+            assert_eq!(written_slow, expected_slow, "pattern {p}: dword run");
+            assert_eq!(before_fast, host_fast, "pattern {p}: fast preimage");
+            assert_eq!(before_slow, host_slow, "pattern {p}: merged preimage");
+            assert_eq!(title(w_fast, PAGE), merged_fast, "pattern {p}: title");
+            assert_eq!(title(w_slow, PAGE), merged_slow, "pattern {p}: title");
+        }
+
+        unregister(0x5eed_1101, w_fast as u64);
+        unregister(0x5eed_1102, w_slow as u64);
     }
 
     #[test]
