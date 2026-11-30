@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Phase {
     Copies,
     Fills,
@@ -59,11 +59,18 @@ impl Phase {
         // entire wait is already taken off the enclosing region.
         // One read of the thread's wait depth and time serves both.
         let (depth, waited) = super::WAITING.get();
-        Region(if depth == 0 {
-            self.switch(waited)
-        } else {
-            None
-        })
+        if depth != 0 {
+            return Region(None);
+        }
+        // Already in this phase: the steps of a submission enter it one
+        // after another (a copy inside a flush enters Copies again), and
+        // stopping and restarting the clock reads it twice for no time of
+        // its own. Leaving it running keeps the time in the phase, where
+        // a drop would have restored it to all the same.
+        if CLOCK.with_borrow(|clock| clock.as_ref().is_some_and(|clock| clock.phase == self)) {
+            return Region(None);
+        }
+        Region(self.switch(waited))
     }
 }
 
@@ -183,6 +190,32 @@ mod tests {
             clock.times.iter().sum::<Duration>(),
             now - start - Duration::from_micros(after - waited)
         );
+    }
+
+    /// A step that enters the phase it is already in is a no-op: the time
+    /// between the two entries stays in the phase, the inner region's drop
+    /// does not end it, and without a recording an entry changes nothing.
+    #[test]
+    fn a_step_that_enters_its_phase_again_keeps_the_clock_running() {
+        // Without a recording, entering a phase changes nothing.
+        drop(Phase::Steps.enter());
+        let start = Instant::now();
+        let _recording = Recording::start(start, 0);
+        let outer = Phase::Steps.enter();
+        {
+            let inner = Phase::Steps.enter();
+            std::thread::sleep(Duration::from_millis(1));
+            drop(inner);
+        }
+        {
+            let copies = Phase::Copies.enter();
+            std::thread::sleep(Duration::from_millis(1));
+            drop(copies);
+        }
+        drop(outer);
+        let clock = CLOCK.take().unwrap();
+        assert!(clock.times[Phase::Steps as usize] >= Duration::from_millis(1));
+        assert!(clock.times[Phase::Copies as usize] >= Duration::from_millis(1));
     }
 
     #[test]
