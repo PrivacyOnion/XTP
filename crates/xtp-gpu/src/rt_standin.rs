@@ -934,6 +934,7 @@ fn clear(
     if !heap.make_at(slot, view) {
         return Err("the host cannot place the view in its heap");
     }
+    let mut transitioned = false;
     if let Some((shadow, address, len)) = shadow {
         shadow.refresh(list, address, len);
         shadow.gpu_writes(list, address, len);
@@ -941,7 +942,11 @@ fn clear(
         let texture = *texture as This;
         list.twin_use(texture, true, true);
         list.twins_written();
-        crate::list::ensure_state(list, texture, UNORDERED_ACCESS);
+        if let Some(barrier) = crate::list::texture_transition(list, texture, UNORDERED_ACCESS) {
+            // SAFETY: an open list and a live texture.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            transitioned = true;
+        }
         // A view clears one subresource, not every texel of the texture.
         crate::resource::decode::wrote(list, texture);
         crate::texture::gpu_write(list, texture, false);
@@ -961,8 +966,10 @@ fn clear(
             list.keep(&heap.heap);
             list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::uav_barrier_for(&target)]);
+        if !transitioned {
+            list.list
+                .ResourceBarrier(&[crate::host::uav_barrier_for(&target)]);
+        }
         // Only the clear is predicated: the copies that bring a buffer's
         // host copy up to date above run whatever the count.
         if let Some((words, at)) = predicate {

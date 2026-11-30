@@ -242,6 +242,8 @@ pub(crate) struct State {
     depth: usize,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
+    /// Host primitive topology already set on this recording.
+    host_topology: Option<u32>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1128,11 +1130,15 @@ impl State {
             }
             t => t,
         };
+        if self.host_topology == Some(host) {
+            return;
+        }
         // SAFETY: an open list.
         unsafe {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+        self.host_topology = Some(host);
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -1175,9 +1181,11 @@ impl State {
         self.host_heaps = [AFTER_OUR_PASS; 2];
         // No topology since the list's reset: none again, as before the
         // pass (a draw then draws nothing).
+        self.host_topology = None;
         if self.topology == 0 {
             // SAFETY: an open list.
             unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(0)) };
+            self.host_topology = Some(0);
         }
         // The pass may come before a dispatch, under a compute pipeline:
         // the views of missing targets set below then have its formats,
@@ -1193,6 +1201,8 @@ impl State {
             0 | 4 | RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP
         ) {
             self.set_topology(list, self.topology);
+        } else if self.topology != 0 {
+            self.host_topology = Some(4);
         }
         match &mut self.title_target_views {
             Some(views) => {
@@ -1523,7 +1533,7 @@ impl State {
         }
         const RENDER_TARGET: u32 = 0x4;
         const DEPTH_WRITE: u32 = 0x10;
-        let mut transitions = std::array::from_fn::<_, 8, _>(|_| Default::default());
+        let mut transitions = std::array::from_fn::<_, 9, _>(|_| Default::default());
         let mut count = 0;
         for &t in &self.targets {
             crate::resource::decode::wrote(list, t as This);
@@ -1532,15 +1542,20 @@ impl State {
                 count += 1;
             }
         }
-        if count != 0 {
-            // SAFETY: an open list and its live color targets.
-            unsafe { list.list.ResourceBarrier(&transitions[..count]) };
-        }
         if self.depth != 0 {
             // The draw's pipeline is set: no pass of ours before its depth.
             list.twin_target();
             list.twin_use(self.depth as This, false, true);
-            crate::list::ensure_state(list, self.depth as This, DEPTH_WRITE);
+            if let Some(barrier) =
+                crate::list::texture_transition(list, self.depth as This, DEPTH_WRITE)
+            {
+                transitions[count] = barrier;
+                count += 1;
+            }
+        }
+        if count != 0 {
+            // SAFETY: an open list and its live color and depth targets.
+            unsafe { list.list.ResourceBarrier(&transitions[..count]) };
         }
         Ok(())
     }
