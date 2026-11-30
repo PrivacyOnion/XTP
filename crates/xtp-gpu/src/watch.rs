@@ -103,13 +103,30 @@ type StampRegion = [OnceLock<Box<Stamps>>; 256];
 static STAMPS: [OnceLock<Box<StampRegion>>; 1 << 15] = [const { OnceLock::new() }; 1 << 15];
 
 fn stamp(page: usize, now: u64) {
-    let Some(region) = STAMPS.get(page >> 16) else {
-        return;
-    };
-    let region = region.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
-    let stamps =
-        region[(page >> 8) & 255].get_or_init(|| Box::new(std::array::from_fn(|_| 0.into())));
-    stamps[page & 255].store(now, std::sync::atomic::Ordering::Release);
+    stamp_pages(page..page + 1, now);
+}
+
+/// Stamps the consecutive pages `pages` with `now`: one region and one
+/// sub-table lookup per 256 pages, where a per-page [`stamp`] pays them
+/// again for every page of a dirty run.
+fn stamp_pages(pages: Range<usize>, now: u64) {
+    let mut at = pages.start;
+    while at < pages.end {
+        let Some(region) = STAMPS.get(at >> 16) else {
+            return;
+        };
+        let region = region.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        let region_end = (((at >> 16) + 1) << 16).min(pages.end);
+        while at < region_end {
+            let stamps =
+                region[(at >> 8) & 255].get_or_init(|| Box::new(std::array::from_fn(|_| 0.into())));
+            let table_end = (((at >> 8) + 1) << 8).min(region_end);
+            for page in at..table_end {
+                stamps[page & 255].store(now, std::sync::atomic::Ordering::Release);
+            }
+            at = table_end;
+        }
+    }
 }
 
 /// A concurrent poll or kernel write may already have advanced the stamp.
@@ -205,7 +222,7 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
         let j = &mut *guard_lock;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        let ask_guard = |first: usize, last: usize| -> Option<Vec<usize>> {
+        let ask_guard = |first: usize, last: usize| -> Option<Vec<(usize, usize)>> {
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
             let written = guard(first * PAGE, last * PAGE);
@@ -217,7 +234,8 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
             written
         };
 
-        let mut stamps = Vec::new();
+        let mut pages: Vec<usize> = Vec::new();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut unwatched: Vec<(usize, usize)> = Vec::new();
         let mut stack: Vec<(usize, usize)> = merged.into_iter().rev().collect();
         while let Some((a, b)) = stack.pop() {
@@ -227,14 +245,14 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                     stack.push((k, b));
                 }
                 if let Some(dirty) = ask_guard(a, k) {
-                    stamps.extend(dirty);
+                    runs.extend(dirty);
                 } else {
                     unwatched.push((a, k));
                 }
                 continue;
             }
             if let Some(count) = j.poll(a..b) {
-                stamps.extend(j.found[..count].iter().map(|&at| at / PAGE));
+                pages.extend(j.found[..count].iter().map(|&at| at / PAGE));
                 continue;
             }
             let Some(info) = query_region(a) else {
@@ -265,7 +283,7 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                     stack.push((seg_end, b));
                 }
                 if let Some(dirty) = ask_guard(a, seg_end) {
-                    stamps.extend(dirty);
+                    runs.extend(dirty);
                 } else {
                     unwatched.push((a, seg_end));
                 }
@@ -287,7 +305,7 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                 if alloc_end < b {
                     stack.push((alloc_end, b));
                     if let Some(count) = j.poll(a..alloc_end) {
-                        stamps.extend(j.found[..count].iter().map(|&at| at / PAGE));
+                        pages.extend(j.found[..count].iter().map(|&at| at / PAGE));
                     } else {
                         unwatched.push((a, alloc_end));
                     }
@@ -312,8 +330,11 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
         }
         j.asked += 1;
         let now = j.asked;
-        for page in stamps {
+        for &page in &pages {
             stamp(page, now);
+        }
+        for (first, last) in &runs {
+            stamp_pages(*first..*last, now);
         }
         (now, unwatched)
     };
@@ -380,9 +401,11 @@ fn with_writes<T>(
     }
     j.asked += 1;
     let now = j.asked;
-    let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(dirty);
-    for page in pages {
-        stamp(page, now);
+    for &at in &j.found[..count] {
+        stamp(at / PAGE, now);
+    }
+    for (first, last) in dirty {
+        stamp_pages(first..last, now);
     }
     Some(result(now))
 }
@@ -706,8 +729,11 @@ fn dirty_runs(g: &Guards, first: usize, last: usize) -> Vec<(usize, usize)> {
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (through any view of them), guarding them again
-/// before the caller copies them. `None` if the memory is not a view.
-fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+/// before the caller copies them, as runs of consecutive 64 KiB pages
+/// (`(first, past last)`, ascending and disjoint — the blocks are asked in
+/// order, and each dirty block's 16 pages follow the previous block's).
+/// `None` if the memory is not a view.
+fn guard(start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
     install();
     let mut g = guards();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
@@ -724,7 +750,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         KNOWN_VIEWS.set(first..info.end_page.min(last).max(first + 1), true);
     }
-    let mut written = Vec::new();
+    let mut written: Vec<(usize, usize)> = Vec::new();
     let mut run: Option<usize> = None;
     // Blocks the kernel is writing for the runtime: left open, reported
     // written, not clean (see `kernel_writing`).
@@ -744,7 +770,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 crate::copystat::add(crate::copystat::C::Absent, 1);
             }
             if !absent_here {
-                written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+                let page = block * (BLOCK / PAGE);
+                match written.last_mut() {
+                    Some(last) if last.1 == page => last.1 = page + BLOCK / PAGE,
+                    _ => written.push((page, page + BLOCK / PAGE)),
+                }
                 if landing {
                     // Its write opens it if a guard got there first.
                 } else if g.protected.contains(&block) {
@@ -1315,9 +1345,7 @@ fn kernel_write_done(pages: Range<usize>) {
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     j.asked += 1;
     let now = j.asked;
-    for page in pages {
-        stamp(page, now);
-    }
+    stamp_pages(pages, now);
 }
 
 /// Before the kernel writes into title memory `[at, at + len)` for us (a
@@ -1872,6 +1900,25 @@ pub(crate) mod tests {
         guards().aliased.contains(&(at / BLOCK))
     }
 
+    /// A stamped run publishes each page of it ([`last_write`]), and
+    /// nothing past it; one page at a time is the same.
+    #[test]
+    fn a_stamped_run_publishes_each_page_of_the_run() {
+        let first = 0x0abc_0000;
+        let now = {
+            let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+            j.asked += 1;
+            j.asked
+        };
+        stamp_pages(first..first + 300, now);
+        for page in first..first + 300 {
+            assert_eq!(last_write(page), now);
+        }
+        assert_ne!(last_write(first + 300), now, "past the run");
+        stamp(first + 300, now);
+        assert_eq!(last_write(first + 300), now);
+    }
+
     #[test]
     fn an_opening_keeps_aliases_dirty_until_the_kernel_can_write() {
         use std::sync::mpsc;
@@ -1883,7 +1930,7 @@ pub(crate) mod tests {
         // SAFETY: les deux vues gardent la section en vie.
         unsafe { windows_sys::Win32::Foundation::CloseHandle(section) };
         same_pages(&[a, b], 1);
-        assert_eq!(guard(a, a + PAGE), Some(vec![a / PAGE]));
+        assert_eq!(guard(a, a + PAGE), Some(vec![(a / PAGE, a / PAGE + 1)]));
 
         std::thread::scope(|s| {
             let (ready, paused) = mpsc::channel();
@@ -1902,13 +1949,13 @@ pub(crate) mod tests {
             assert!(guarding());
             assert!(!writable(a) && !writable(b));
             assert!(write_fault(b, false));
-            assert_eq!(guard(a, a + PAGE), Some(vec![a / PAGE]));
-            assert_eq!(guard(b, b + PAGE), Some(vec![b / PAGE]));
+            assert_eq!(guard(a, a + PAGE), Some(vec![(a / PAGE, a / PAGE + 1)]));
+            assert_eq!(guard(b, b + PAGE), Some(vec![(b / PAGE, b / PAGE + 1)]));
 
             let kernel = s.spawn(move || {
                 let _token = kernel_writing(b, 1);
                 assert!(writable(b));
-                assert_eq!(guard(a, a + PAGE), Some(vec![a / PAGE]));
+                assert_eq!(guard(a, a + PAGE), Some(vec![(a / PAGE, a / PAGE + 1)]));
                 assert!(writable(b));
                 poke(b, 17);
             });
@@ -1922,7 +1969,7 @@ pub(crate) mod tests {
             kernel.join().unwrap();
         });
         assert_eq!(peek(a), 17);
-        assert_eq!(guard(a, a + PAGE), Some(vec![a / PAGE]));
+        assert_eq!(guard(a, a + PAGE), Some(vec![(a / PAGE, a / PAGE + 1)]));
         assert_eq!(guard(a, a + PAGE), Some(vec![]));
         unmapped(a, 1);
         unmapped(b, 1);
@@ -1932,7 +1979,10 @@ pub(crate) mod tests {
     fn unwinding_an_opening_restores_write_access() {
         let _serial = serial();
         let view = mapped(1);
-        assert_eq!(guard(view, view + PAGE), Some(vec![view / PAGE]));
+        assert_eq!(
+            guard(view, view + PAGE),
+            Some(vec![(view / PAGE, view / PAGE + 1)])
+        );
         REOPENING.set(Some(Box::new(|_| panic!("interrupt the opening"))));
         assert!(std::panic::catch_unwind(|| writing(view, PAGE)).is_err());
         assert!(!guards().opening.contains(&(view / PAGE)));
@@ -1941,7 +1991,10 @@ pub(crate) mod tests {
         let token = kernel_writing(view, PAGE);
         poke(view, 42);
         drop(token);
-        assert_eq!(guard(view, view + PAGE), Some(vec![view / PAGE]));
+        assert_eq!(
+            guard(view, view + PAGE),
+            Some(vec![(view / PAGE, view / PAGE + 1)])
+        );
         unmapped(view, 1);
     }
 
@@ -2191,7 +2244,7 @@ pub(crate) mod tests {
         let (a, b) = (view_of(section, 1), view_of(section, 1));
         same_pages(&[a, b], 1);
         // A copy of view `a` takes the block and guards it, and `b`.
-        assert_eq!(guard(a, a + BLOCK), Some(vec![a / PAGE]));
+        assert_eq!(guard(a, a + BLOCK), Some(vec![(a / PAGE, a / PAGE + 1)]));
         assert_eq!(guard(a, a + BLOCK), Some(vec![]), "clean");
         assert!(!writable(a) && !writable(b), "both views guarded");
         assert_eq!(GUARDED.load(SeqCst), 2);
@@ -2203,19 +2256,19 @@ pub(crate) mod tests {
         assert!(!linked(a) && !linked(b), "unlinked, none of them clean");
         assert_eq!(
             guard(a, a + BLOCK),
-            Some(vec![a / PAGE]),
+            Some(vec![(a / PAGE, a / PAGE + 1)]),
             "written through the alias"
         );
         // And the other way round: a kernel write into `a` opens `b`.
         assert_eq!(
             guard(b, b + BLOCK),
-            Some(vec![b / PAGE]),
+            Some(vec![(b / PAGE, b / PAGE + 1)]),
             "no copy of `b` took it yet"
         );
         assert_eq!(guard(b, b + BLOCK), Some(vec![]));
         writing(a + 16, 4);
         assert!(writable(b));
-        assert_eq!(guard(b, b + BLOCK), Some(vec![b / PAGE]));
+        assert_eq!(guard(b, b + BLOCK), Some(vec![(b / PAGE, b / PAGE + 1)]));
         unmapped(a, 1);
         unmapped(b, 1);
         assert_eq!(GUARDED.load(SeqCst), 0);
@@ -2238,7 +2291,7 @@ pub(crate) mod tests {
         let _serial = serial();
         let section = section(1);
         let a = view_of(section, 1);
-        assert_eq!(guard(a, a + BLOCK), Some(vec![a / PAGE]));
+        assert_eq!(guard(a, a + BLOCK), Some(vec![(a / PAGE, a / PAGE + 1)]));
         assert_eq!(guard(a, a + BLOCK), Some(vec![]), "clean");
         // The second view, as xmem maps it: noted, then reported.
         let b = view_of(section, 1);
@@ -2248,13 +2301,13 @@ pub(crate) mod tests {
         poke(b + 8, 1);
         assert_eq!(
             guard(a, a + BLOCK),
-            Some(vec![a / PAGE]),
+            Some(vec![(a / PAGE, a / PAGE + 1)]),
             "the write through the late view"
         );
         assert!(!writable(b), "guarded with `a`");
         // From now on, through the handler.
         poke(b + 8, 2);
-        assert_eq!(guard(a, a + BLOCK), Some(vec![a / PAGE]));
+        assert_eq!(guard(a, a + BLOCK), Some(vec![(a / PAGE, a / PAGE + 1)]));
         assert_eq!(guard(a, a + BLOCK), Some(vec![]));
         // `b` unmapped while `a` stays: reported, unmapped, forgotten in the
         // index, reported again.
@@ -2271,7 +2324,7 @@ pub(crate) mod tests {
         assert!(!noted(b, BLOCK), "nothing kept of `b`");
         assert_eq!(
             guard(a, a + BLOCK),
-            Some(vec![a / PAGE]),
+            Some(vec![(a / PAGE, a / PAGE + 1)]),
             "written through `b`"
         );
         assert_eq!(peek(a + 8), 3);
@@ -2301,10 +2354,10 @@ pub(crate) mod tests {
         let (a, b) = (view_of(section, 1), placeholder_of(1));
         let view = map_view(section, b, 0, 1);
         same_pages(&[a, b], 1);
-        assert_eq!(guard(a, a + BLOCK), Some(vec![a / PAGE]));
+        assert_eq!(guard(a, a + BLOCK), Some(vec![(a / PAGE, a / PAGE + 1)]));
         // xmem unmaps `b`: reported, `a`'s copy guards both again, unmapped.
         title_memory_remapped(b, BLOCK);
-        assert_eq!(guard(a, a + BLOCK), Some(vec![a / PAGE]));
+        assert_eq!(guard(a, a + BLOCK), Some(vec![(a / PAGE, a / PAGE + 1)]));
         assert!(!writable(a) && guards().protected.contains(&(b / BLOCK)));
         // Keep the address reserved until the alias index forgets it.
         assert_ne!(
@@ -2320,15 +2373,19 @@ pub(crate) mod tests {
         assert_eq!(unsafe { GetLastError() }, 1234, "the title's last error");
         assert!(writable(a));
         // A copy of `a` cannot guard `b`: `a` is left open, reported again.
-        assert_eq!(guard(a, a + BLOCK), Some(vec![a / PAGE]));
+        assert_eq!(guard(a, a + BLOCK), Some(vec![(a / PAGE, a / PAGE + 1)]));
         assert!(writable(a), "not clean while `b` cannot be guarded");
-        assert_eq!(guard(a, a + BLOCK), Some(vec![a / PAGE]), "tried again");
+        assert_eq!(
+            guard(a, a + BLOCK),
+            Some(vec![(a / PAGE, a / PAGE + 1)]),
+            "tried again"
+        );
         assert_eq!(GUARDED.load(SeqCst), 0);
         // Forgotten in the index, reported again: `a` alone.
         not_same(b, 1);
         title_memory_remapped(b, BLOCK);
         assert!(!noted(b, BLOCK));
-        assert_eq!(guard(a, a + BLOCK), Some(vec![a / PAGE]));
+        assert_eq!(guard(a, a + BLOCK), Some(vec![(a / PAGE, a / PAGE + 1)]));
         assert_eq!(guard(a, a + BLOCK), Some(vec![]));
         assert!(!writable(a) && !linked(a));
         released(b, 1);
@@ -2377,7 +2434,7 @@ pub(crate) mod tests {
     fn neighbouring_blocks_open_in_one_protection_change() {
         let _serial = serial();
         let view = mapped(64);
-        let all: Vec<usize> = (view / PAGE..view / PAGE + 64).collect();
+        let all = vec![(view / PAGE, view / PAGE + 64)];
         let before = protected();
         assert_eq!(guard(view, view + 64 * BLOCK), Some(all.clone()));
         assert_eq!(protected() - before, 1, "guarded in one change");
@@ -2403,7 +2460,7 @@ pub(crate) mod tests {
     fn remapped_memory_is_writable_again() {
         let _serial = serial();
         let view = mapped(2);
-        let all: Vec<usize> = (view / PAGE..view / PAGE + 2).collect();
+        let all = vec![(view / PAGE, view / PAGE + 2)];
         assert_eq!(guard(view, view + 2 * BLOCK), Some(all.clone()));
         assert!(!writable(view) && !writable(view + BLOCK));
         title_memory_remapped(view, 2 * BLOCK);
@@ -2547,7 +2604,7 @@ pub(crate) mod tests {
         let other = mapped(1);
         assert_eq!(
             guard(other, other + BLOCK),
-            Some(vec![other / PAGE]),
+            Some(vec![(other / PAGE, other / PAGE + 1)]),
             "something else guarded"
         );
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2591,7 +2648,7 @@ pub(crate) mod tests {
         let view = mapped(2);
         assert_eq!(
             guard(view + BLOCK, view + 2 * BLOCK),
-            Some(vec![view / PAGE + 1])
+            Some(vec![(view / PAGE + 1, view / PAGE + 2)])
         );
         assert!(!writable(view + BLOCK) && writable(view));
         assert_eq!(GUARDED.load(SeqCst), 1);
@@ -2614,7 +2671,7 @@ pub(crate) mod tests {
         // never guarded, so it was not reported.
         assert_eq!(
             guard(view + BLOCK, view + 2 * BLOCK),
-            Some(vec![view / PAGE + 1])
+            Some(vec![(view / PAGE + 1, view / PAGE + 2)])
         );
         assert_eq!(guard(view + BLOCK, view + 2 * BLOCK), Some(Vec::new()));
         unmapped(view, 2);
@@ -2630,7 +2687,7 @@ pub(crate) mod tests {
         let view = mapped(4);
         assert_eq!(
             guard(view, view + 4 * BLOCK),
-            Some((view / PAGE..view / PAGE + 4).collect())
+            Some(vec![(view / PAGE, view / PAGE + 4)])
         );
         let (asked, set) = (queried(), protected());
         for _ in 0..3 {
@@ -2640,7 +2697,10 @@ pub(crate) mod tests {
         // One written block in the middle: reported alone, guarded alone.
         poke(view + 2 * BLOCK + 8, 1);
         let before = protected();
-        assert_eq!(guard(view, view + 4 * BLOCK), Some(vec![view / PAGE + 2]));
+        assert_eq!(
+            guard(view, view + 4 * BLOCK),
+            Some(vec![(view / PAGE + 2, view / PAGE + 3)])
+        );
         assert_eq!(protected() - before, 1, "the written block alone");
         assert_eq!(guard(view, view + 4 * BLOCK), Some(Vec::new()));
         unmapped(view, 4);
@@ -2909,7 +2969,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             guard(view, view + 2 * BLOCK),
-            Some((view / PAGE..view / PAGE + 1).collect())
+            Some(vec![(view / PAGE, view / PAGE + 1)])
         );
         unmapped(view, 2);
     }
@@ -3158,8 +3218,7 @@ pub(crate) mod tests {
             view
         };
         let first = map(0);
-        let pages = |block: usize| (p + block * BLOCK) / PAGE..(p + (block + 1) * BLOCK) / PAGE;
-        let all: Vec<usize> = (0..3).flat_map(pages).collect();
+        let all = vec![(p / PAGE, p / PAGE + 3)];
         assert_eq!(guard(p, p + 3 * BLOCK), Some(all));
         assert_eq!(
             guard(p, p + 3 * BLOCK),
@@ -3168,7 +3227,10 @@ pub(crate) mod tests {
         );
         let second = map(1);
         title_memory_remapped(p + BLOCK, BLOCK);
-        assert_eq!(guard(p, p + 3 * BLOCK), Some(pages(1).collect()));
+        assert_eq!(
+            guard(p, p + 3 * BLOCK),
+            Some(vec![(p / PAGE + 1, p / PAGE + 2)])
+        );
         assert_eq!(guard(p, p + 3 * BLOCK), Some(Vec::new()));
         // As xmem unmaps and the title frees: reported before and after.
         title_memory_remapped(p, 3 * BLOCK);
@@ -3257,14 +3319,13 @@ pub(crate) mod tests {
         let _serial = serial();
         let section = section(1);
         let (p, view) = view_then_reservation(section, true);
-        let pages = |block: usize| (p + block * BLOCK) / PAGE..(p + (block + 1) * BLOCK) / PAGE;
-        let both: Vec<usize> = (0..2).flat_map(pages).collect();
+        let both = vec![(p / PAGE, p / PAGE + 2)];
         assert_eq!(guard(p, p + 2 * BLOCK), Some(both));
         let asked = (queried(), protected());
         for _ in 0..3 {
             assert_eq!(
                 guard(p, p + 2 * BLOCK),
-                Some(pages(1).collect()),
+                Some(vec![(p / PAGE + 1, p / PAGE + 2)]),
                 "not committed, but no placeholder"
             );
         }
@@ -3277,15 +3338,24 @@ pub(crate) mod tests {
             ((p + BLOCK + 8) as *mut u8).write_volatile(1);
         }
         // A commit xmem did not see is still reported, not guarded.
-        assert_eq!(guard(p, p + 2 * BLOCK), Some(pages(1).collect()));
+        assert_eq!(
+            guard(p, p + 2 * BLOCK),
+            Some(vec![(p / PAGE + 1, p / PAGE + 2)])
+        );
         assert!(writable(p + BLOCK));
         // xmem reports the commit.
         title_memory_remapped(p + BLOCK, BLOCK);
-        assert_eq!(guard(p, p + 2 * BLOCK), Some(pages(1).collect()));
+        assert_eq!(
+            guard(p, p + 2 * BLOCK),
+            Some(vec![(p / PAGE + 1, p / PAGE + 2)])
+        );
         assert_eq!(guard(p, p + 2 * BLOCK), Some(Vec::new()));
         // SAFETY: the committed block, now guarded: into our handler.
         unsafe { ((p + BLOCK + 8) as *mut u8).write_volatile(2) };
-        assert_eq!(guard(p, p + 2 * BLOCK), Some(pages(1).collect()));
+        assert_eq!(
+            guard(p, p + 2 * BLOCK),
+            Some(vec![(p / PAGE + 1, p / PAGE + 2)])
+        );
         view_and_reservation_gone(p, view, section);
     }
 
@@ -3298,8 +3368,7 @@ pub(crate) mod tests {
         let _serial = serial();
         let section = section(1);
         let (p, view) = view_then_reservation(section, false);
-        let pages = |block: usize| (p + block * BLOCK) / PAGE..(p + (block + 1) * BLOCK) / PAGE;
-        let both: Vec<usize> = (0..2).flat_map(pages).collect();
+        let both = vec![(p / PAGE, p / PAGE + 2)];
         assert_eq!(guard(p, p + 2 * BLOCK), Some(both));
         assert_eq!(guard(p, p + 2 * BLOCK), Some(Vec::new()), "absent");
         // SAFETY: our reservation; one byte of the committed block.
@@ -3309,11 +3378,17 @@ pub(crate) mod tests {
             ((p + BLOCK + 8) as *mut u8).write_volatile(1);
         }
         title_memory_remapped(p + BLOCK, BLOCK);
-        assert_eq!(guard(p, p + 2 * BLOCK), Some(pages(1).collect()));
+        assert_eq!(
+            guard(p, p + 2 * BLOCK),
+            Some(vec![(p / PAGE + 1, p / PAGE + 2)])
+        );
         assert_eq!(guard(p, p + 2 * BLOCK), Some(Vec::new()));
         // SAFETY: the committed block, now guarded: into our handler.
         unsafe { ((p + BLOCK + 8) as *mut u8).write_volatile(2) };
-        assert_eq!(guard(p, p + 2 * BLOCK), Some(pages(1).collect()));
+        assert_eq!(
+            guard(p, p + 2 * BLOCK),
+            Some(vec![(p / PAGE + 1, p / PAGE + 2)])
+        );
         view_and_reservation_gone(p, view, section);
     }
 
@@ -3336,7 +3411,7 @@ pub(crate) mod tests {
         let p = (0..8)
             .find_map(|_| {
                 let p = placeholder_of(2);
-                let all: Vec<usize> = (p / PAGE..p / PAGE + 2).collect();
+                let all = vec![(p / PAGE, p / PAGE + 2)];
                 let view = map_view(section, p, 0, 2);
                 assert_eq!(guard(p, p + 2 * BLOCK), Some(all.clone()));
                 // xmem's unmapping, a copy guarding the view in between.
@@ -3385,7 +3460,7 @@ pub(crate) mod tests {
             .find_map(|_| {
                 let p = placeholder_of(2);
                 let view = map_view(section, p, 0, 1);
-                let pages: Vec<usize> = (p / PAGE..p / PAGE + 2).collect();
+                let pages = vec![(p / PAGE, p / PAGE + 2)];
                 assert_eq!(guard(p, p + 2 * BLOCK), Some(pages));
                 assert_eq!(guard(p, p + 2 * BLOCK), Some(Vec::new()), "absent");
                 released(p + BLOCK, 1);
@@ -3418,7 +3493,7 @@ pub(crate) mod tests {
                 None
             })
             .expect("the freed address stays free");
-        let reused: Vec<usize> = ((p + BLOCK) / PAGE..(p + 2 * BLOCK) / PAGE).collect();
+        let reused = vec![((p + BLOCK) / PAGE, (p + 2 * BLOCK) / PAGE)];
         assert_eq!(guard(p, p + 2 * BLOCK), Some(reused));
         assert_eq!(guard(p, p + 2 * BLOCK), Some(Vec::new()));
         view_and_reservation_gone(p, view, section);
@@ -3440,8 +3515,11 @@ pub(crate) mod tests {
         let _serial = serial();
         let section = section(3);
         let p = placeholder_of(3);
-        let pages = |blocks: Range<usize>| -> Vec<usize> {
-            (p / PAGE + blocks.start * BLOCK / PAGE..p / PAGE + blocks.end * BLOCK / PAGE).collect()
+        let pages = |blocks: Range<usize>| -> Vec<(usize, usize)> {
+            vec![(
+                p / PAGE + blocks.start * BLOCK / PAGE,
+                p / PAGE + blocks.end * BLOCK / PAGE,
+            )]
         };
         let whole = map_view(section, p, 0, 3);
         let before = protected();
@@ -3513,10 +3591,12 @@ pub(crate) mod tests {
         let len = BLOCKS * BLOCK;
         // What a copy does: asks, then copies the pages reported.
         let refresh = |copy: &mut [u64]| {
-            for page in guard(view, view + len).expect("a view") {
-                let from = (page * PAGE - view) / 8;
-                for (i, w) in copy[from..from + PAGE / 8].iter_mut().enumerate() {
-                    *w = word(view + (from + i) * 8).load(Relaxed);
+            for (first, last) in guard(view, view + len).expect("a view") {
+                for page in first..last {
+                    let from = (page * PAGE - view) / 8;
+                    for (i, w) in copy[from..from + PAGE / 8].iter_mut().enumerate() {
+                        *w = word(view + (from + i) * 8).load(Relaxed);
+                    }
                 }
             }
         };
@@ -3920,7 +4000,7 @@ pub(crate) mod tests {
         guard(view, view + len);
         drop(kernel_writing(view, len));
         let written = guard(view, view + len).unwrap();
-        assert_eq!(written.len(), len / PAGE);
+        assert_eq!(written, vec![(view / PAGE, view / PAGE + BLOCKS)]);
         unmapped(view, BLOCKS);
     }
 
@@ -4055,7 +4135,10 @@ pub(crate) mod tests {
         let one = view_of(section, BLOCKS);
         let guarded = one + BLOCK + KERNEL_PAGE;
         title_sets_guard(guarded);
-        assert_eq!(guard(one, one + SIZE).map(|written| written.len()), Some(4));
+        assert_eq!(
+            guard(one, one + SIZE),
+            Some(vec![(one / PAGE, one / PAGE + BLOCKS)])
+        );
         assert_eq!(
             protection(guarded),
             PAGE_READWRITE | PAGE_GUARD,
@@ -4074,7 +4157,11 @@ pub(crate) mod tests {
             );
         }
         // Not made read-only, so it is reported as written at every asking.
-        assert!(guard(one, one + SIZE).is_some_and(|written| written.contains(&(one / PAGE + 1))));
+        assert!(guard(one, one + SIZE).is_some_and(|written| {
+            written
+                .iter()
+                .any(|&(a, b)| a <= one / PAGE + 1 && one / PAGE + 2 <= b)
+        }));
         writing(one, SIZE);
         assert_eq!(
             protection(guarded),
@@ -4123,7 +4210,9 @@ pub(crate) mod tests {
         // guard, so the guarded block stays open and is reported at every asking.
         let again = guard(guarded, guarded + SIZE).unwrap();
         assert!(
-            again.contains(&(guarded / PAGE + 1)),
+            again
+                .iter()
+                .any(|&(a, b)| a <= guarded / PAGE + 1 && guarded / PAGE + 2 <= b),
             "reported as written at every asking"
         );
         unmapped(guarded, BLOCKS);

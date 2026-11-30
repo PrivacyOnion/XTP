@@ -706,6 +706,47 @@ mod tests {
         assert_eq!(spare_room(64 * MIB, &[100 * MIB]), 0);
     }
 
+    /// A hazard question is asked once per submission and its answer kept
+    /// for the same range ([`Batch::hazard`]): a later step asking the
+    /// same question is answered from the memo, without the timeline's
+    /// entries lock. A writing question is another key; an empty range is
+    /// never asked; and the scratch given back between submissions asks
+    /// again. (An answer that went stale can only name a submission that
+    /// finished meanwhile — nothing is pushed while a submission prepares —
+    /// so settling it returns at once.)
+    #[test]
+    fn a_hazard_answer_is_kept_for_the_submission_and_dropped_with_its_scratch() {
+        let Some(gpu) = crate::testgpu::device(
+            "host::tests::a_hazard_answer_is_kept_for_the_submission_and_dropped_with_its_scratch",
+        ) else {
+            return;
+        };
+        let host = gpu.host();
+        let buffer = crate::testgpu::TitleBuffer::new(256);
+        let base = buffer.address() as usize;
+        let mut batch = Batch {
+            host: Some(host),
+            ..Batch::default()
+        };
+        // Nothing in flight touches the buffer: asked once, and kept.
+        assert_eq!(batch.hazard(base, 64, false), None);
+        assert_eq!(batch.scratch.settles.len(), 1);
+        // The same question again: answered from the memo, still one entry.
+        assert_eq!(batch.hazard(base, 64, false), None);
+        assert_eq!(batch.scratch.settles.len(), 1);
+        // A writing question is asked for itself, under its own key.
+        assert_eq!(batch.hazard(base, 64, true), None);
+        assert_eq!(batch.scratch.settles.len(), 2);
+        // An empty range is never asked.
+        assert_eq!(batch.hazard(base, 0, false), None);
+        assert_eq!(batch.scratch.settles.len(), 2);
+        assert!(!batch.scratch.settles.contains_key(&(base, base, false)));
+        // The scratch given back between submissions: cleared, asked again.
+        batch.scratch.settles.clear();
+        assert_eq!(batch.hazard(base, 64, false), None);
+        assert_eq!(batch.scratch.settles.len(), 1);
+    }
+
     #[test]
     fn submission_callbacks_run_after_the_heap_sync_join() {
         let Some(gpu) = crate::testgpu::device(
@@ -2600,6 +2641,7 @@ impl Host {
         batch.scratch.title_write_ranges.clear();
         batch.scratch.groups.clear();
         batch.scratch.fill_destinations.clear();
+        batch.scratch.settles.clear();
         *scratch = batch.scratch;
         let waited_now = waited_here();
         let waited = std::time::Duration::from_micros(waited_now - waited_before);
@@ -2801,20 +2843,6 @@ impl Host {
         f();
         let waited = waited_here() - before;
         SUBMISSION_US[FRAME_END_US].fetch_add(waited, Ordering::Relaxed);
-    }
-
-    /// Before a submission's step reads title memory `[address, address +
-    /// len)` (or, with `writing`, writes it): finishes the submissions in
-    /// flight whose GPU work writes it (or reads it), so that the step sees
-    /// title memory and host copies as if they had run when submitted.
-    #[track_caller]
-    fn settle_range(&self, address: usize, len: usize, writing: bool) {
-        if let Some(value) = self
-            .timeline
-            .conflict(address, address.saturating_add(len), writing)
-        {
-            self.settle(value);
-        }
     }
 
     /// Identity of the host copy an earlier submission is writing in a CBV's range.
@@ -4620,6 +4648,14 @@ struct BatchScratch {
     title_write_ranges: Vec<(usize, usize)>,
     drained: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     groups: Vec<std::ops::Range<usize>>,
+    /// Answers to the hazard questions this submission asked
+    /// ([`Batch::hazard`]), by (from, to, writing). Nothing is pushed while
+    /// a submission prepares (the submission lock is held from preparation
+    /// to submission) and submissions finish in order, so an answer can
+    /// only grow stale by the submission it names finishing meanwhile: a
+    /// settled wait for it returns at once. Cleared when the submission's
+    /// scratch is given back ([`Host::run_part`]).
+    settles: std::collections::HashMap<(usize, usize, bool), Option<u64>>,
 }
 
 impl Batch<'_> {
@@ -4627,9 +4663,30 @@ impl Batch<'_> {
     /// `[address, address + len)`: earlier submissions whose GPU work
     /// writes (or reads) it are finished first.
     #[track_caller]
-    fn settle(&self, address: usize, len: usize, writing: bool) {
-        if let Some(host) = self.host {
-            host.settle_range(address, len, writing);
+    fn settle(&mut self, address: usize, len: usize, writing: bool) {
+        if let Some(value) = self.hazard(address, len, writing)
+            && let Some(host) = self.host
+        {
+            host.settle(value);
+        }
+    }
+
+    /// The submissions in flight whose GPU work touches a range, answered
+    /// for this submission's steps off a memo of the ranges asked
+    /// ([`BatchScratch::settles`]).
+    fn hazard(&mut self, address: usize, len: usize, writing: bool) -> Option<u64> {
+        let to = address.saturating_add(len);
+        if address >= to {
+            return None;
+        }
+        let key = (address, to, writing);
+        match self.scratch.settles.get(&key) {
+            Some(found) => *found,
+            None => {
+                let found = self.host?.timeline.conflict(address, to, writing);
+                self.scratch.settles.insert(key, found);
+                found
+            }
         }
     }
 
@@ -4746,10 +4803,8 @@ impl Batch<'_> {
         })
     }
 
-    fn read_conflict(&self, address: usize, len: usize) -> Option<u64> {
-        self.host?
-            .timeline
-            .conflict(address, address.saturating_add(len), false)
+    fn read_conflict(&mut self, address: usize, len: usize) -> Option<u64> {
+        self.hazard(address, address.saturating_add(len), false)
     }
 
     fn refresh_textures_with(&mut self, decisions: &mut Vec<&dyn Fn()>) {
