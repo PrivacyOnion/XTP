@@ -749,15 +749,22 @@ impl Queues {
         }
     }
 
-    /// Queues `p` as `how` if it advances the state. Returns whether this
-    /// was the first enqueue, or `None` if nothing changed.
+    /// Queues `p` as `how` if it advances the state (or `reroute` moves it
+    /// from another pool). Returns whether this was the first enqueue, or
+    /// `None` if nothing changed.
+    #[cfg(test)]
     fn push(&mut self, p: &Arc<Build>, how: u8) -> Option<bool> {
+        self.push_for_pool(p, how, false)
+    }
+
+    fn push_for_pool(&mut self, p: &Arc<Build>, how: u8, reroute: bool) -> Option<bool> {
         let was = p.queued.load(Ordering::Relaxed);
-        if was >= how {
+        if was >= MAKING || (was >= how && !reroute) {
             return None;
         }
-        p.queued.store(how, Ordering::Relaxed);
-        match how {
+        let next = was.max(how);
+        p.queued.store(next, Ordering::Relaxed);
+        match next {
             PRIORITY => self.priority.push_back(p.clone()),
             HOT => self.hot.push_back(p.clone()),
             URGENT => self.urgent.push_back(p.clone()),
@@ -771,7 +778,12 @@ impl Queues {
     /// of the pool. With two pipelines of one program, a worker would wait for the
     /// first one's translation, which takes up to 38 s for a heavy program
     /// ([`waits_for`]). Those passed over keep their place.
+    #[cfg(test)]
     fn pop(&mut self) -> Option<Arc<Build>> {
+        self.pop_for(None)
+    }
+
+    fn pop_for(&mut self, pool: Option<u8>) -> Option<Arc<Build>> {
         let Queues {
             priority,
             hot,
@@ -780,10 +792,10 @@ impl Queues {
             making,
             passed,
         } = self;
-        let p = take(priority, making, Some(PRIORITY), passed)
-            .or_else(|| take(hot, making, Some(HOT), passed))
-            .or_else(|| take(urgent, making, Some(URGENT), passed))
-            .or_else(|| take(early, making, Some(EARLY), passed))?;
+        let p = take(priority, making, Some(PRIORITY), pool, passed)
+            .or_else(|| take(hot, making, Some(HOT), pool, passed))
+            .or_else(|| take(urgent, making, Some(URGENT), pool, passed))
+            .or_else(|| take(early, making, Some(EARLY), pool, passed))?;
         p.queued.store(MAKING, Ordering::Relaxed);
         making.push(p.clone());
         Some(p)
@@ -799,18 +811,21 @@ impl Queues {
 
 /// The first entry of `queue` that does not wait for one of `making`,
 /// removed; an entry no longer queued as `live` (an early entry since
-/// used, or taken) is dropped on the way. `passed` is set if one was
-/// passed over.
+/// used, or taken) or moved to another `pool` is dropped on the way.
+/// `passed` is set if one was passed over.
 fn take(
     queue: &mut VecDeque<Arc<Build>>,
     making: &[Arc<Build>],
     live: Option<u8>,
+    pool: Option<u8>,
     passed: &mut bool,
 ) -> Option<Arc<Build>> {
     let mut i = 0;
     while i < queue.len() {
         let p = &queue[i];
-        if live.is_some_and(|how| p.queued.load(Ordering::Relaxed) != how) {
+        if live.is_some_and(|how| p.queued.load(Ordering::Relaxed) != how)
+            || pool.is_some_and(|expected| p.pool.load(Ordering::Relaxed) != expected)
+        {
             queue.remove(i);
         } else if waits_for(p, making) {
             *passed = true;
@@ -988,11 +1003,15 @@ impl Pools {
     /// ahead of the early ones on a first use, unless a worker has taken
     /// it already.
     fn start(&'static self, p: &Arc<Build>, how: u8) -> bool {
-        if p.queued.load(Ordering::Relaxed) >= how {
+        let queued = p.queued.load(Ordering::Relaxed);
+        if queued >= MAKING {
             return false;
         }
         let workers = self.workers();
         if workers == [0, 0] {
+            if queued >= how {
+                return false;
+            }
             // No worker: made here instead.
             let was = {
                 let _held = self.queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -1008,9 +1027,13 @@ impl Pools {
             return was == IDLE;
         }
         let pool = pool_for(p, workers);
+        if queued >= how && p.pool() == pool {
+            return false;
+        }
         let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
         let was = p.pool();
-        let Some(first) = queues[pool].push(p, how) else {
+        let reroute = queued != IDLE && was != pool;
+        let Some(first) = queues[pool].push_for_pool(p, how, reroute) else {
             return false;
         };
         match first {
@@ -1049,7 +1072,7 @@ impl Pools {
                     self.ready[pool].notify_all();
                 }
                 loop {
-                    if let Some(p) = queues[pool].pop() {
+                    if let Some(p) = queues[pool].pop_for(Some(pool as u8)) {
                         break p;
                     }
                     queues = self.ready[pool]
@@ -1062,10 +1085,48 @@ impl Pools {
         }
     }
 
-    /// Recheck blocked jobs as soon as the shader cells are published.
+    /// Recheck blocked jobs as soon as the shader cells are published, and
+    /// move any heavy-pool pipelines whose shaders are now translated to the
+    /// cheap pool when it has workers.
     /// The same lock as `pop` and `wait` prevents a missed wakeup.
     fn translations_ready(&self, pool: usize) {
         let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        if pool == HEAVY && self.workers.get().is_some_and(|w| w[CHEAP] > 0) {
+            let mut moved = 0u64;
+            let [cheap, heavy_q] = &mut *queues;
+            for (how, src, dst) in [
+                (PRIORITY, &mut heavy_q.priority, &mut cheap.priority),
+                (HOT, &mut heavy_q.hot, &mut cheap.hot),
+                (URGENT, &mut heavy_q.urgent, &mut cheap.urgent),
+                (EARLY, &mut heavy_q.early, &mut cheap.early),
+            ] {
+                let mut i = 0;
+                while i < src.len() {
+                    let p = &src[i];
+                    if p.queued.load(Ordering::Relaxed) != how
+                        || p.pool.load(Ordering::Relaxed) != HEAVY as u8
+                    {
+                        src.remove(i);
+                    } else if !heavy(p) {
+                        let p = src.remove(i).unwrap();
+                        p.pool.store(CHEAP as u8, Ordering::Relaxed);
+                        dst.push_back(p);
+                        moved += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if moved > 0 {
+                self.counts[HEAVY]
+                    .waiting
+                    .fetch_sub(moved, Ordering::Relaxed);
+                self.counts[CHEAP]
+                    .waiting
+                    .fetch_add(moved, Ordering::Relaxed);
+                self.ready[CHEAP].notify_all();
+            }
+        }
         if std::mem::take(&mut queues[pool].passed) {
             self.ready[pool].notify_all();
         }
@@ -2055,5 +2116,60 @@ mod tests {
         assert!(rt_without_bvh_reason(&activate, false, true).is_none());
         assert!(rt_without_bvh_reason(&other, false, false).is_none());
         assert!(rt_without_bvh_reason(&vertex, false, false).is_none());
+    }
+
+    #[test]
+    fn translated_heavy_pipeline_reroutes_to_cheap_pool_even_at_same_priority() {
+        let large = program("compute", HEAVY_BYTES);
+        let p = Arc::new(Build::new(vec![large.clone()], None, None));
+
+        // Simulate `p` queued as HOT in HEAVY while its shader was untranslated.
+        let mut queues = [Queues::new(), Queues::new()];
+        p.pool.store(HEAVY as u8, Ordering::Relaxed);
+        assert_eq!(queues[HEAVY].push_for_pool(&p, HOT, false), Some(true));
+        assert_eq!(p.queued.load(Ordering::Relaxed), HOT);
+
+        // Once the shader finishes translating, `heavy(&p)` becomes false.
+        let _ = large.translated.set(None);
+        assert!(!heavy(&p));
+
+        // Re-routing at URGENT (below HOT) must move `p` to CHEAP without
+        // downgrading its priority lane, and HEAVY must drop the stale entry.
+        p.pool.store(CHEAP as u8, Ordering::Relaxed);
+        assert_eq!(queues[CHEAP].push_for_pool(&p, URGENT, true), Some(false));
+        assert_eq!(p.queued.load(Ordering::Relaxed), HOT);
+        assert!(queues[HEAVY].pop_for(Some(HEAVY as u8)).is_none());
+        assert!(Arc::ptr_eq(
+            &queues[CHEAP].pop_for(Some(CHEAP as u8)).unwrap(),
+            &p
+        ));
+    }
+
+    #[test]
+    fn translations_ready_moves_translated_heavy_pipelines_to_cheap_pool() {
+        let split = Pools::new();
+        let _ = split.workers.set([3, 1]);
+        let large = program("compute", HEAVY_BYTES);
+        let p = Arc::new(Build::new(vec![large.clone()], None, None));
+
+        {
+            let mut queues = split.queues.lock().unwrap_or_else(|e| e.into_inner());
+            p.pool.store(HEAVY as u8, Ordering::Relaxed);
+            assert_eq!(queues[HEAVY].push(&p, EARLY), Some(true));
+            split.counts[HEAVY].waiting.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Complete the shader translation, then trigger `translations_ready(HEAVY)`.
+        let _ = large.translated.set(None);
+        split.translations_ready(HEAVY);
+
+        let mut queues = split.queues.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(p.pool(), CHEAP);
+        assert!(queues[HEAVY].pop_for(Some(HEAVY as u8)).is_none());
+        assert!(Arc::ptr_eq(
+            &queues[CHEAP].pop_for(Some(CHEAP as u8)).unwrap(),
+            &p
+        ));
+        split.counts[CHEAP].waiting.fetch_sub(1, Ordering::Relaxed);
     }
 }
