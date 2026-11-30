@@ -53,25 +53,16 @@
 //! fall between submissions in their order; ranges a texture gives back
 //! return to the heaps once the host fence passes the submission after the
 //! unmapping (a heap is never released under an in-flight read). Only
-//! resident heaps get tiles. On where the pool is; `XTP_TEXTURE_TILES=0`
-//! (or `off`, or `false`) keeps these textures placed whole. The idea of
-//! reserved textures mapped by level from their
+//! resident heaps get tiles. Off until a world session measures it:
+//! `XTP_TEXTURE_TILES=1` turns it on (unset or `0`, these textures are
+//! placed as before). The idea of reserved textures mapped by level from their
 //! title memory comes from xcl #258 (branch
 //! `d3d12x/streamed-texture-level-tiles`, GPL-2.0-only: its behaviour
 //! only, this is written without its code).
 //!
-//! The pool is on by default (wt-w11-ram): a committed host copy holds its
-//! bytes for as long as the title's texture lives, whatever the run's
-//! memory does — the world's private commit kept 3,191 address textures'
-//! copies (6.0 GiB) alive through a 16 GiB host's paging, where a pooled
-//! copy gives the idle ones' tiles back (`texture::evict_idle`) and its
-//! empty heaps are released under pressure. The in-game measure that kept
-//! it off (docs/analysis/vram.md §3.3: loading time and the Series S
-//! ceiling) does not decide this host's failure mode, which is commit. To
-//! keep it off: `XTP_TEXTURE_POOL=0`. In a test harness (this crate's
-//! `cargo test`, or one run with `XTP_TEST_ADAPTER` set) it stays off
-//! unless asked, so the tests of committed textures stay so
-//! (`tests::Pooled` turns it on per test). `XTP_TEXTURE_HEAP_MIB` sets the heap size (the small class gets
+//! The pool is off by default: `XTP_TEXTURE_POOL=1` turns it on (unset or
+//! `0`: every host texture a committed resource, as before; measured in
+//! game in docs/analysis/vram.md §3.2). `XTP_TEXTURE_HEAP_MIB` sets the heap size (the small class gets
 //! an eighth), `XTP_TEXTURE_RESERVE_MIB` the reserve (one heap).
 
 use std::collections::HashMap;
@@ -112,27 +103,19 @@ const PIECES: usize = 16;
 const HEAP_WAIT: Duration = Duration::from_millis(100);
 const PLACE_WAIT: Duration = Duration::from_millis(10);
 
-/// Whether host textures go to the pool: on by default (see the module
-/// head), off with `XTP_TEXTURE_POOL=0` (or empty), and off under a test
-/// harness (`XTP_TEST_ADAPTER` set, or this crate's own `cargo test`),
-/// whose tests of committed textures would be something else otherwise.
+/// Whether host textures go to the pool: only with `XTP_TEXTURE_POOL` set
+/// (and not `0`). Off by default: in game (Series X, docs/analysis/vram.md
+/// §3.2) it reached the world without loading faster than committed
+/// textures, with more video memory resident (its reserve).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = match std::env::var("XTP_TEXTURE_POOL").ok().as_deref() {
-            Some(asked) => asks_pool(Some(asked)),
-            None => pool_by_default(),
-        };
+        let on = asks_pool(std::env::var("XTP_TEXTURE_POOL").ok().as_deref());
         if on {
             tracing::info!("XTP_TEXTURE_POOL: host textures the title fills go to pooled heaps");
         }
         on
     })
-}
-
-/// The pool's way without `XTP_TEXTURE_POOL`: on outside a test harness.
-fn pool_by_default() -> bool {
-    !cfg!(test) && std::env::var_os("XTP_TEST_ADAPTER").is_none()
 }
 
 fn asks_pool(value: Option<&str>) -> bool {
@@ -228,8 +211,8 @@ pub(crate) struct Config {
 impl Config {
     /// From `XTP_TEXTURE_HEAP_MIB` (256), `XTP_TEXTURE_RESERVE_MIB` (one
     /// heap: making a heap not resident takes about a millisecond) and
-    /// `XTP_TEXTURE_TILES` (on where the pool is: `0`, `off` or `false`
-    /// keeps every placed texture whole).
+    /// `XTP_TEXTURE_TILES` (off unless set to something else than `0`,
+    /// `off` or `false`).
     pub(crate) fn from_env() -> Config {
         let mib = |name: &str| {
             std::env::var(name)
@@ -240,7 +223,7 @@ impl Config {
         let heap = mib("XTP_TEXTURE_HEAP_MIB").unwrap_or(256).clamp(8, 4096) * MIB;
         let reserve = mib("XTP_TEXTURE_RESERVE_MIB").map_or(heap, |v| v * MIB);
         Config {
-            tiles: tiles_switch(std::env::var("XTP_TEXTURE_TILES").ok().as_deref()),
+            tiles: asks_tiles(std::env::var("XTP_TEXTURE_TILES").ok().as_deref()),
             ..Config::sized(heap, reserve)
         }
     }
@@ -268,14 +251,6 @@ fn asks_tiles(value: Option<&str>) -> bool {
             || v.eq_ignore_ascii_case("off")
             || v.eq_ignore_ascii_case("false"))
     })
-}
-
-/// Whether reserved textures are asked for by `XTP_TEXTURE_TILES`'s value:
-/// unset, where the pool is on ([`pool_by_default`]), they are — the idle
-/// giveback (`texture::evict_idle`) is what makes a pooled texture's bytes
-/// come back, and it has no tiles to give without them.
-fn tiles_switch(value: Option<&str>) -> bool {
-    value.map_or_else(pool_by_default, |v| asks_tiles(Some(v)))
 }
 
 /// Whether D3D12's small resource rule may give the host texture `d` a
@@ -1705,32 +1680,25 @@ impl Inner {
         self.release_empty("past the budget");
     }
 
-    /// Whether the pool's memory is under pressure: the process's local
-    /// video memory past [`crate::dxgi::pressure_pct`] percent of its
-    /// budget, or the host's commit or shared segment pressed
-    /// ([`crate::host::pressure::pressured`]) — on a 16 GiB host it is the
-    /// commit that pages, and the idle textures' tiles and empty heaps
-    /// should go for it as they do for the video memory's. `None` (DXGI
-    /// cannot tell) is only the host's part.
+    /// Whether the process's local video memory is under pressure: its
+    /// use past [`crate::dxgi::pressure_pct`] percent of its budget. `None`
+    /// (DXGI cannot tell) is not.
     fn pressured(&self) -> bool {
-        self.video_pressured() || crate::host::pressure::pressured()
-    }
-
-    /// The video memory's part of [`Self::pressured`].
-    fn video_pressured(&self) -> bool {
         (self.budget)(&self.device).is_some_and(|(budget, usage)| {
             crate::dxgi::under_pressure(budget, usage, crate::dxgi::pressure_pct())
         })
     }
 
-    /// Under pressure (the video memory's, or the host's commit and shared
-    /// segment's): every empty heap goes, well before the budget's
+    /// Under pressure: every empty heap goes, well before the budget's
     /// change event would say so, so the tiles the eviction gives back
     /// find their heaps released and the process's use falls; no heap is
-    /// made meanwhile (`add_heap` refuses on the video memory's part), so
-    /// the pool does not grow again while the eviction catches up.
+    /// made meanwhile (`add_heap` refuses), so the pool does not grow
+    /// again while the eviction catches up.
     fn budget_pressure(&self) {
-        if !self.video_pressured() && !crate::host::pressure::pressured() {
+        let Some((budget, usage)) = (self.budget)(&self.device) else {
+            return;
+        };
+        if !crate::dxgi::under_pressure(budget, usage, crate::dxgi::pressure_pct()) {
             return;
         }
         self.release_empty("under pressure");
@@ -1994,21 +1962,7 @@ pub(crate) mod tests {
         assert!(asks_pool(Some("1")));
         assert!(!asks_pool(Some("0")));
         assert!(!asks_pool(Some("")));
-        assert!(!asks_pool(None), "the variable asks nothing by itself");
-    }
-
-    /// The pool's own default: on outside a test harness, off inside one
-    /// (`XTP_TEST_ADAPTER` set, or this crate's `cargo test`), where the
-    /// tests of committed textures would be of pooled ones.
-    #[test]
-    fn the_pool_is_on_by_default_outside_a_test_harness() {
-        // This is a test harness by definition here.
-        assert!(!pool_by_default());
-        assert!(!tiles_switch(None), "the tiles follow the pool's default");
-        assert!(tiles_switch(Some("1")));
-        for off in ["0", "off", "FALSE", " 0 ", ""] {
-            assert!(!tiles_switch(Some(off)), "{off}");
-        }
+        assert!(!asks_pool(None), "off by default");
     }
 
     #[test]
@@ -2675,7 +2629,7 @@ pub(crate) mod tests {
 
     #[test]
     fn tiles_are_off_unless_asked() {
-        assert!(!asks_tiles(None), "the variable asks nothing by itself");
+        assert!(!asks_tiles(None), "off by default");
         assert!(asks_tiles(Some("1")));
         for off in ["0", "off", "FALSE", " 0 ", ""] {
             assert!(!asks_tiles(Some(off)), "{off}");
