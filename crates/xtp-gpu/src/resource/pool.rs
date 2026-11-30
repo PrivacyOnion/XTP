@@ -52,7 +52,9 @@
 //! room (task cba81604). Mappings are queued on the host queue, so they
 //! fall between submissions in their order; ranges a texture gives back
 //! return to the heaps once the host fence passes the submission after the
-//! unmapping (a heap is never released under an in-flight read). Only
+//! unmapping (a heap is never released under an in-flight read), and a
+//! reserved texture that goes waits as long, with its ranges, for a mapping
+//! of it still queued (a heap is never released under one either). Only
 //! resident heaps get tiles. Off until a world session measures it:
 //! `XTP_TEXTURE_TILES=1` turns it on (unset or `0`, these textures are
 //! placed as before). The idea of reserved textures mapped by level from their
@@ -389,6 +391,10 @@ struct State {
     /// to their heap: the unmapping was queued before the submission that
     /// signals it.
     retired: std::collections::VecDeque<(u64, u64, u64, u64)>,
+    /// Reserved textures whose tiles went ([`Tiles`]'s drop), and the host
+    /// fence value after which they are released: a mapping of theirs may
+    /// still wait on the host queue ([`Inner::reclaim`]).
+    dropped: std::collections::VecDeque<(u64, ID3D12Resource)>,
     stop: bool,
     woken: bool,
     next_id: u64,
@@ -467,6 +473,8 @@ pub(crate) struct Holding {
     pub(crate) reserved: u64,
     pub(crate) mapped: u64,
     pub(crate) retired: u64,
+    /// Reserved textures dropped, released once the fence passes.
+    pub(crate) dropped: u64,
 }
 
 /// A texture's memory in the pool: its range (a placed texture), given
@@ -854,13 +862,36 @@ impl Tiles {
 impl Drop for Tiles {
     fn drop(&mut self) {
         // The texture goes: the lists that named it were reset (they held
-        // its host copy), so nothing reads its tiles; its ranges go back now,
-        // as a placed texture's do.
+        // its host copy), so no list reads its tiles. A mapping or unmapping
+        // of it may still wait on the host queue, though: the last holder
+        // can be the one that just queued it (an upload's mapping, the idle
+        // eviction's unmapping) while the title released the texture. Its
+        // ranges and the reserved resource itself wait for the host fence
+        // past the next submission ([`Inner::reclaim`]), as an unmapping's
+        // ranges do: given back at once, another texture or a released heap
+        // could be under a mapping the GPU has yet to apply.
         let pieces = std::mem::take(self.pieces.get_mut().unwrap_or_else(|e| e.into_inner()));
         let mapped = self.mapped_of(&pieces);
-        for p in pieces.into_iter().flatten() {
-            for (at, len) in p.ranges {
-                self.inner.give_range(Class::Normal, p.heap, at, len);
+        match crate::host::host() {
+            Some(host) => {
+                let after = host.executing() + 1;
+                let mut s = self.inner.lock();
+                for p in pieces.into_iter().flatten() {
+                    s.retired.extend(
+                        p.ranges
+                            .into_iter()
+                            .map(|(at, len)| (after, p.heap, at, len)),
+                    );
+                }
+                s.dropped.push_back((after, self.texture.clone()));
+            }
+            // No host queue: nothing can be in flight.
+            None => {
+                for p in pieces.into_iter().flatten() {
+                    for (at, len) in p.ranges {
+                        self.inner.give_range(Class::Normal, p.heap, at, len);
+                    }
+                }
             }
         }
         self.inner.mapped.fetch_sub(mapped, Ordering::Relaxed);
@@ -965,6 +996,7 @@ impl Pool {
                 classes: [Vec::new(), Vec::new()],
                 releasing: Vec::new(),
                 retired: std::collections::VecDeque::new(),
+                dropped: std::collections::VecDeque::new(),
                 stop: false,
                 woken: true,
                 next_id: 1,
@@ -1116,8 +1148,9 @@ impl Pool {
         let (h, s) = (self.holding(), self.stats());
         format!(
             "texture pool: {} heaps ({} not resident yet), {} MiB, {} MiB placed in {} ranges \
-             ({} reserved textures, {} MiB of their tiles mapped, {} MiB given back waiting for \
-             the fence); so far {} heaps made ({} by the title's thread), {} released, {} textures \
+             ({} reserved textures, {} MiB of their tiles mapped, {} MiB given back and {} \
+             textures dropped waiting for the fence); so far {} heaps made ({} by the title's \
+             thread), {} released, {} textures \
              not placed, {} handed out before their heap was resident, {} heaps held back by the \
              budget, {} not made under the pressure, {} textures reserved, tile units {} mapped, \
              {} unmapped, {} left for want of \
@@ -1130,6 +1163,7 @@ impl Pool {
             h.reserved,
             h.mapped / MIB,
             h.retired / MIB,
+            h.dropped,
             s.heaps,
             s.emergency,
             s.released,
@@ -1314,8 +1348,24 @@ impl Inner {
 
     /// Gives back the ranges reserved textures retired before the host
     /// fence reached `completed`, oldest first (one retired a little out of
-    /// order waits for those before it).
+    /// order waits for those before it). The reserved textures dropped
+    /// before it are released first, out of the lock: a heap their ranges
+    /// empty is released only once nothing maps into it.
     fn reclaim(&self, completed: u64) {
+        let textures: Vec<ID3D12Resource> = {
+            let mut s = self.lock();
+            let mut gone = Vec::new();
+            while let Some(&(after, _)) = s.dropped.front()
+                && after <= completed
+            {
+                gone.extend(s.dropped.pop_front().map(|(_, texture)| texture));
+            }
+            gone
+        };
+        drop(textures);
+        // What is retired from now on waits for a later value than
+        // `completed` (the host's executing one, past it), so nothing of a
+        // texture still held above is given back below.
         let mut s = self.lock();
         while let Some(&(after, heap, at, len)) = s.retired.front()
             && after <= completed
@@ -1614,6 +1664,7 @@ impl Inner {
             h.textures += u64::from(heap.textures);
         }
         h.retired = s.retired.iter().map(|&(.., len)| len).sum();
+        h.dropped = s.dropped.len() as u64;
         h.reserved = self.reserved.load(Ordering::Relaxed);
         h.mapped = self.mapped.load(Ordering::Relaxed);
         h
@@ -2601,12 +2652,31 @@ pub(crate) mod tests {
         fill_sub(host, &texture, 1, 0x7c);
         assert!(rows_are(&read_sub(host, &texture, 1), 128 * 4, 0x7c));
 
-        // Dropped: its ranges go back at once, and it leaves the registry.
+        // Dropped right after a mapping change queued while the queue is
+        // held (the eviction's unmapping, the last holder being the
+        // sweep): it leaves the registry at once, but its ranges and the
+        // reserved resource wait for the fence past a submission queued
+        // after the drop, the unmapping being still in flight.
+        let mapped = pool.holding().used;
+        let mut gate = crate::host::Gate::close(host);
+        let done = tiles.map(host, &wanted);
+        assert!(done.removed > 0, "{done:?}");
         drop(placed);
         drop(tiles);
         assert!(tiles_of(&texture).is_none());
+        pool.inner.reclaim(host.completed());
+        let held = pool.holding();
+        assert_eq!((held.mapped, held.reserved), (0, 0));
+        assert_eq!(held.dropped, 1, "the resource kept for the fence");
+        assert_eq!(held.used, mapped, "nothing back before the fence: {held:?}");
+        gate.open();
+        let list = host.new_list().unwrap();
+        list.close();
+        host.execute(&[&list]);
+        host.drain();
+        pool.inner.reclaim(host.completed());
         let after = pool.holding();
-        assert_eq!((after.mapped, after.reserved), (0, 0));
+        assert_eq!((after.dropped, after.retired), (0, 0), "{after:?}");
         assert_eq!(after.used, used - both, "{after:?}");
     }
 
