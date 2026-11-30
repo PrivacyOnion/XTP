@@ -153,6 +153,95 @@ const CLEAR: u32 = 0;
 const MAKE: u32 = 1;
 const ZERO_IF_FLAGGED: u32 = 2;
 
+/// Clears every indexed entry's flag on each execution. Small or very wide
+/// batches can use the existing per-entry path.
+fn clear_flags(rec: &Recorder<'_>, built: &ID3D12Resource, offsets: &[u64]) -> Option<()> {
+    let count = u32::try_from(offsets.len()).ok()?;
+    let bytes = count.checked_mul(4)?;
+    if count < 2 || offsets.iter().any(|&at| u32::try_from(at).is_err()) {
+        return None;
+    }
+    static PIPELINE: OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = OnceLock::new();
+    let (root, pso) = PIPELINE
+        .get_or_init(|| {
+            instances::compute_pass(
+                rec.device,
+                include_bytes!("clear_flags.hlsl"),
+                s!("rt_clear_flags"),
+            )
+        })
+        .as_ref()?;
+    let (table, data) = rec.list.scratch(u64::from(bytes))?;
+    let (x, y) = groups(count);
+    // SAFETY: the recording keeps the upload table and the allocated UAV.
+    // Each offset names a distinct, aligned flag word in `built`.
+    unsafe {
+        for (i, &at) in offsets.iter().enumerate() {
+            data.cast::<u32>().add(i).write(at as u32);
+        }
+        let c = &rec.commands;
+        c.SetComputeRootSignature(root);
+        c.SetPipelineState(pso);
+        c.SetComputeRoot32BitConstant(0, count, 0);
+        c.SetComputeRootShaderResourceView(1, table);
+        c.SetComputeRootUnorderedAccessView(2, built.GetGPUVirtualAddress());
+        c.Dispatch(x, y, 1);
+    }
+    Some(())
+}
+
+#[test]
+fn batch_clear_zeroes_only_indexed_flag_words_on_each_execution() {
+    let test = "rt::indices::batch_clear_zeroes_only_indexed_flag_words_on_each_execution";
+    let Some(gpu) = crate::testgpu::device(test) else {
+        return;
+    };
+    let list = gpu.new_list().unwrap();
+    let device = gpu.device.cast().unwrap();
+    let rec = Recorder {
+        device: &device,
+        commands: list.list.cast().unwrap(),
+        list: &list,
+    };
+    // More than one thread group, with an untouched word next to each flag.
+    const FLAGS: usize = 70;
+    const BYTES: u64 = FLAGS as u64 * 16;
+    let (upload, data) = gpu.upload_buffer(BYTES).unwrap();
+    let built = buffer(&rec, BYTES, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+    let (out, read) = gpu.shared_buffer(BYTES).unwrap();
+    let offsets: Vec<_> = (0..FLAGS).map(|i| i as u64 * 16).collect();
+    let (dst, uav, src) = (
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    // SAFETY: all buffers are live and have at least BYTES bytes.
+    unsafe {
+        data.write_bytes(0xff, BYTES as usize);
+        list.list.CopyBufferRegion(&built, 0, &upload, 0, BYTES);
+        list.list
+            .ResourceBarrier(&[crate::host::transition(&built, dst, uav)]);
+    }
+    clear_flags(&rec, &built, &offsets).expect("batch flag clear");
+    // SAFETY: the clear leaves built in UAV state and the output is a COMMON buffer.
+    unsafe {
+        list.list
+            .ResourceBarrier(&[crate::host::transition(&built, uav, src)]);
+        list.list.CopyBufferRegion(&out, 0, &built, 0, BYTES);
+    }
+    list.close();
+    for _ in 0..2 {
+        gpu.execute(&[&list]);
+        gpu.drain();
+        // SAFETY: the GPU is done writing the mapped output.
+        let read = unsafe { std::slice::from_raw_parts(read.cast::<[u32; 4]>(), FLAGS) };
+        assert!(
+            read.iter()
+                .all(|&words| words == [0, u32::MAX, u32::MAX, u32::MAX])
+        );
+    }
+}
+
 /// Patches each geometry's decoded host formats (and non-zero transform
 /// placeholder when needed) so `GetRaytracingAccelerationStructurePrebuildInfo`
 /// sees the decoded vertex/index formats before `record_batch` sets GPU VAs.
@@ -286,6 +375,12 @@ pub(super) fn record_batch(
         }
     });
     let any_flags = plans.iter().any(|plan| plan.flag.is_some());
+    let flag_offsets: Vec<_> = plans
+        .iter()
+        .filter(|plan| plan.indexed)
+        .map(|plan| plan.entry_base)
+        .collect();
+    let cleared_together = clear_flags(rec, &built, &flag_offsets).is_some();
     // SAFETY: our pass's root signature and pipeline; every root view lies
     // in a live buffer the list keeps (each window was checked to lie in
     // its title copy, a packed index buffer's within its limit); every entry's
@@ -331,11 +426,13 @@ pub(super) fn record_batch(
             let (x, y) = groups(job.count);
             c.Dispatch(x, y, 1);
         };
-        let indexed = plans.iter().any(|plan| plan.indexed);
-        for plan in plans.iter().filter(|plan| plan.indexed) {
-            let entry_gpu = gpu + plan.entry_base;
-            c.SetComputeRootUnorderedAccessView(2, entry_gpu);
-            run(entry_gpu, None, CLEAR);
+        let indexed = !flag_offsets.is_empty();
+        if !cleared_together {
+            for &at in &flag_offsets {
+                let entry_gpu = gpu + at;
+                c.SetComputeRootUnorderedAccessView(2, entry_gpu);
+                run(entry_gpu, None, CLEAR);
+            }
         }
         // Order title writers before reading inputs, and flag resets before
         // any index job updates them. Vertex-only jobs have no flag access.

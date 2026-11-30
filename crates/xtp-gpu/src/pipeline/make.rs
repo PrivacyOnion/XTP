@@ -183,6 +183,12 @@ pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> 
 }
 
 impl Pending {
+    /// Claims the first successful use. Once claimed, recording threads
+    /// can read this flag without contending for a write to it on every bind.
+    fn first_use(&self) -> bool {
+        !self.used.load(Ordering::Relaxed) && !self.used.swap(true, Ordering::Relaxed)
+    }
+
     /// A title pipeline of `shaders`, with the graphics state `graphics`
     /// read from the title's `stream` (none for a compute pipeline or a
     /// plain description).
@@ -834,7 +840,7 @@ impl Pools {
             }
         }
         let made = p.made.get()?.as_ref();
-        if made.is_some() && !p.used.swap(true, Ordering::Relaxed) {
+        if made.is_some() && p.first_use() {
             super::library::note_used(&p.key);
         }
         made
@@ -936,6 +942,28 @@ impl Pools {
             super::library::save(false);
         }
     }
+}
+
+#[test]
+fn concurrent_pipeline_lookups_claim_use_once() {
+    let pipeline = Pending::new(Vec::new(), None, None);
+    let start = std::sync::Barrier::new(4);
+    let claimed = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    pipeline.first_use()
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .filter_map(|t| t.join().unwrap().then_some(()))
+            .count()
+    });
+    assert_eq!(claimed, 1);
+    assert!(!pipeline.first_use());
 }
 
 /// The pool that makes `p`: the heavy one for a heavy pipeline
