@@ -39,7 +39,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, s};
 
-use crate::host::{HostList, host, transition};
+use crate::host::{HostList, host, transition, uav_barrier_for};
 
 const SOURCE: &str = r#"
 #define RS "SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
@@ -516,23 +516,21 @@ struct Page {
 }
 
 impl Page {
-    fn state(&mut self, list: &HostList, indirect: bool) {
+    fn transition_to(&mut self, indirect: bool) -> Option<D3D12_RESOURCE_BARRIER> {
         if self.indirect == indirect {
-            return;
+            return None;
         }
         let states = [
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         ];
-        // SAFETY: la liste conserve la page jusqu’à la fin de sa soumission.
-        unsafe {
-            list.list.ResourceBarrier(&[transition(
-                &self.buffer,
-                states[self.indirect as usize],
-                states[indirect as usize],
-            )])
-        };
+        let barrier = transition(
+            &self.buffer,
+            states[self.indirect as usize],
+            states[indirect as usize],
+        );
         self.indirect = indirect;
+        Some(barrier)
     }
 }
 
@@ -716,7 +714,9 @@ fn bound_with(
                 });
             }
             _timed = crate::timestamps::command(list, crate::timestamps::What::Clamp, None);
-            let mut barriers = Vec::new();
+            // Leave room for the page's transition before the opening UAV barriers.
+            let mut barriers = std::array::from_fn::<_, 5, _>(|_| Default::default());
+            let mut used = 1;
             // La première lecture ordonne aussi les écritures des listes précédentes.
             let dirty = list.uav_dirty();
             for (b, revision) in [
@@ -726,23 +726,31 @@ fn bound_with(
                 if let Some(b) = b
                     && barrier_due(&mut runs.ordered, b.as_raw() as usize, revision, dirty)
                 {
-                    barriers.push(uav_barrier(b));
+                    barriers[used] = uav_barrier_for(b);
+                    used += 1;
                 }
             }
             if runs.open.is_some() {
-                barriers.push(uav_barrier(&budget));
+                barriers[used] = uav_barrier_for(&budget);
+                used += 1;
             }
             let page = runs.page.as_mut()?;
             if !new_page && !page.indirect {
                 // La dernière expansion de rectangles a lu cette page en UAV.
-                barriers.push(uav_barrier(&page.buffer));
+                barriers[used] = uav_barrier_for(&page.buffer);
+                used += 1;
             }
-            page.state(list, false);
+            let first = if let Some(barrier) = page.transition_to(false) {
+                barriers[0] = barrier;
+                0
+            } else {
+                1
+            };
             let l = &list.list;
             // SAFETY: les entrées, la table et la sortie sont gardées par l’enregistrement.
             unsafe {
-                if !barriers.is_empty() {
-                    l.ResourceBarrier(&barriers);
+                if used > first {
+                    l.ResourceBarrier(&barriers[first..used]);
                 }
                 let budget = budget.GetGPUVirtualAddress();
                 l.SetComputeRootSignature(&c.root);
@@ -761,10 +769,12 @@ fn bound_with(
     };
     let page = runs.page.as_mut()?;
     page.used = at + bytes;
-    page.state(list, output != Output::Uav);
-    if output == Output::Uav && dispatched {
+    if let Some(barrier) = page.transition_to(output != Output::Uav) {
+        // SAFETY: the recording retains the page through GPU execution.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    } else if output == Output::Uav && dispatched {
         // SAFETY: la passe des rectangles lit la sortie via une UAV.
-        unsafe { list.list.ResourceBarrier(&[uav_barrier(&page.buffer)]) };
+        unsafe { list.list.ResourceBarrier(&[uav_barrier_for(&page.buffer)]) };
     }
     Some(Bounded {
         buffer: page.buffer.clone(),
@@ -879,19 +889,6 @@ pub(crate) fn direct(
         }
     }
     true
-}
-
-fn uav_barrier(buffer: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: la barrière emprunte la ressource pour ResourceBarrier.
-                pResource: unsafe { std::mem::transmute_copy(buffer) },
-            }),
-        },
-    }
 }
 
 /// Whether the opening unordered access barrier of a clamp run on buffer

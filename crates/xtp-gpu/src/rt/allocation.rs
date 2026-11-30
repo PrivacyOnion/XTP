@@ -123,6 +123,10 @@ impl ResultBuffer {
         unsafe { self.page.resource.GetGPUVirtualAddress() + self.offset }
     }
 
+    pub(super) fn resource(&self) -> &ID3D12Resource {
+        &self.page.resource
+    }
+
     /// Notes a full build or a whole-structure copy recorded at this
     /// range: it replaces whatever the memory's addresses held, so a
     /// later update may build over it ([`Page::grant`]).

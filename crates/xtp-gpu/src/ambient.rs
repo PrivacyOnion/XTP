@@ -449,7 +449,10 @@ impl Passes {
             (_, Mode::Constant(level)) => (0.0, level),
         };
         let [width, height, slices] = bound.size;
-        let (passes, groups) = match bound.role {
+        const IMAGE: u8 = 1;
+        const CELLS: u8 = 2;
+        const POINTS: u8 = 4;
+        let (passes, groups, barriers) = match bound.role {
             Role::Radiance => {
                 let Some((keep, mean)) = &self.keep else {
                     return false;
@@ -457,6 +460,7 @@ impl Passes {
                 (
                     [Some(keep), Some(mean), None],
                     [[8, 9, 1], [1, 1, 1], [0; 3]],
+                    [IMAGE, IMAGE | CELLS, CELLS, 0],
                 )
             }
             Role::Resolve => {
@@ -475,6 +479,11 @@ impl Passes {
                         [20, 45, 1],
                         [width.div_ceil(8), height.div_ceil(8), 1],
                     ],
+                    if estimate {
+                        [0, CELLS, IMAGE | POINTS, IMAGE | CELLS | POINTS]
+                    } else {
+                        [0, 0, IMAGE, IMAGE | CELLS | POINTS]
+                    },
                 )
             }
             Role::Air => {
@@ -486,6 +495,7 @@ impl Passes {
                         [0; 3],
                         [0; 3],
                     ],
+                    [IMAGE, IMAGE | CELLS | POINTS, 0, 0],
                 )
             }
             Role::Specular => {
@@ -499,6 +509,7 @@ impl Passes {
                         [20, 45, 1],
                         [width.div_ceil(8), height.div_ceil(8), 1],
                     ],
+                    [0, CELLS, IMAGE | POINTS, IMAGE | CELLS | POINTS],
                 )
             }
         };
@@ -526,17 +537,35 @@ impl Passes {
             list.keep(&depth.resource);
         }
         let l = &list.list;
-        let barriers = [
-            uav_barrier_for(&bound.image.resource),
-            uav_barrier_for(&self.cells),
-            uav_barrier_for(&self.points),
-        ];
+        let barrier = |mask| {
+            let mut batch: [D3D12_RESOURCE_BARRIER; 3] =
+                std::array::from_fn(|_| Default::default());
+            let mut len = 0;
+            for (bit, resource) in [
+                (IMAGE, &bound.image.resource),
+                (CELLS, &self.cells),
+                (POINTS, &self.points),
+            ] {
+                if mask & bit != 0 {
+                    batch[len] = uav_barrier_for(resource);
+                    len += 1;
+                }
+            }
+            if len > 0 {
+                // SAFETY: an open list and the UAV resources of this pass.
+                unsafe { l.ResourceBarrier(&batch[..len]) };
+            }
+        };
+        // Place writes cells for Gather. Gather writes points for the final
+        // image pass, so it can share that pass's opening image barrier.
+        // The trailing barriers also order current reads before future writes
+        // to persistent scratch or to the title's image.
+        barrier(barriers[0]);
         // SAFETY: the open list has the validated views' heap bound and the
         // title's dispatch prepared their states. The scratch buffers are
         // persistent UAVs. Targeted barriers order the title's and each
         // pass's writes to these resources before subsequent accesses.
         unsafe {
-            l.ResourceBarrier(&barriers[..1]);
             l.SetComputeRootSignature(&self.root);
             l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             if let Some(depth) = &bound.depth {
@@ -545,12 +574,12 @@ impl Passes {
             l.SetComputeRootDescriptorTable(2, bound.image.handle);
             l.SetComputeRootUnorderedAccessView(3, self.cells.GetGPUVirtualAddress());
             l.SetComputeRootUnorderedAccessView(4, self.points.GetGPUVirtualAddress());
-            for (pass, [x, y, z]) in passes.into_iter().zip(groups) {
+            for ((pass, [x, y, z]), after) in passes.into_iter().zip(groups).zip(&barriers[1..]) {
                 if let Some(pass) = pass {
                     l.SetPipelineState(pass);
                     l.Dispatch(x, y, z);
-                    l.ResourceBarrier(&barriers);
                 }
+                barrier(*after);
             }
         }
         true
