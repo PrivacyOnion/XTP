@@ -1581,15 +1581,9 @@ fn clear_uav(
             return;
         }
         with_state(this, |list, state| {
-            let (Some(heap), Some(slots)) = (crate::descriptor::own_view_heap(), clear_slots())
-            else {
+            let Some(slots) = clear_slots() else {
                 return;
             };
-            let Some(slot) = heap.dynamic(1) else {
-                warn_once!("a UAV clear without a dynamic slot of XTP's view heap: not done");
-                return;
-            };
-            list.keep_dynamic(crate::descriptor::OWN_VIEW_HEAP, slot, 1);
             // Held until the clear is recorded: the host reads the CPU-only
             // descriptor then.
             let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -1601,13 +1595,13 @@ fn clear_uav(
                 );
                 return;
             };
-            if !heap.make_at(slot, &view) {
+            let Some(gpu) = state.bind_clear_heap(list, &view) else {
                 warn_once!(
                     ?view,
-                    "a UAV clear of a view the host cannot place in its heap: not done"
+                    "a UAV clear without a shader-visible copy of its view: not done"
                 );
                 return;
-            }
+            };
             // Drivers differ on values wider than their channels: give them
             // the low bits only (format::uint_clear).
             let clear = match clear {
@@ -1649,14 +1643,11 @@ fn clear_uav(
             list.note_op(|| format!("clear UAV {clear:?} of {resource:?}"));
             #[cfg(not(feature = "diagnostics"))]
             let _ = resource;
-            list.keep(&heap.heap);
             list.keep(&target);
-            let gpu = heap.gpu_handle(slot);
-            // SAFETY: an open list; our shader-visible heap, bound here,
-            // holds the view at `gpu`, the CPU-only one at `at`, both of
-            // the live `target`.
+            // SAFETY: an open list; the bound shader-visible heap holds
+            // the view at `gpu`, the CPU-only one at `at`, both of the live
+            // `target`.
             unsafe {
-                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
                 match clear {
                     Clear::Uint(v) => list
                         .list
@@ -1665,8 +1656,8 @@ fn clear_uav(
                         .list
                         .ClearUnorderedAccessViewFloat(gpu, at, &target, &v, rects),
                 }
-                // Later shader access sees the clear; for buffers, batch the
-                // UAV flush and COMMON transition into one barrier call.
+                // The buffer transition orders the clear and restores the
+                // state expected by subsequent copies and writes.
                 if buffer {
                     // The clear promoted the buffer's host copy from COMMON
                     // to UNORDERED_ACCESS for the rest of the list: back to
@@ -1677,23 +1668,17 @@ fn clear_uav(
                     use windows::Win32::Graphics::Direct3D12::{
                         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     };
-                    list.list.ResourceBarrier(&[
-                        crate::host::uav_barrier_for(&target),
-                        crate::host::transition(
-                            &target,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_COMMON,
-                        ),
-                    ]);
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &target,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
                     list.note_buffer_common(&target);
                 } else {
                     list.list
                         .ResourceBarrier(&[crate::host::uav_barrier_for(&target)]);
                 }
             }
-            drop(slots);
-            // The title's heaps go back on the list at its next draw.
-            state.forget_host();
         });
     }
     #[cfg(not(windows))]
@@ -4327,6 +4312,35 @@ mod tests {
                 })
                 .collect();
             assert_eq!(buffer.words(), want);
+        }
+
+        #[test]
+        fn buffer_clear_is_ordered_before_a_copy_in_the_same_list() {
+            let Some(_gpu) =
+                device("list::tests::gpu::buffer_clear_is_ordered_before_a_copy_in_the_same_list")
+            else {
+                return;
+            };
+            let src = TitleBuffer::new(256);
+            let dst = TitleBuffer::new(256);
+            src.set_words(|i| i as u32);
+            let heap = crate::descriptor::TestHeap::views(4);
+            let mut cpu = [0u64; 4];
+            let typed = [42, 1, 0, 0, 64, 0, 0, 0, 0, 0];
+            let (gpu, cpu) = console_handles(src.resource(), Some(&typed), &mut cpu, &heap);
+            let list = TitleList::new();
+            clear_uav_uint(
+                list.this(),
+                gpu,
+                cpu,
+                src.resource(),
+                &[1234, 0, 0, 0],
+                0,
+                std::ptr::null(),
+            );
+            copy_resource(list.this(), dst.resource(), src.resource());
+            list.run();
+            assert_eq!(dst.words(), vec![1234; 64]);
         }
 
         /// Clears of typed buffer views whose channels are narrower than

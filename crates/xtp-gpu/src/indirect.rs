@@ -174,7 +174,8 @@ void main(uint lane : SV_GroupIndex) {
                     }
                 }
             }
-            GroupMemoryBarrierWithGroupSync();
+            // The next tile writes costs and sizes lane by lane. Its first
+            // sync protects starts from being overwritten before these reads.
         }
         if (lane == 0) {
             pieces.Store(offsets.z, kind > 1 ? written : active);
@@ -186,6 +187,8 @@ void main(uint lane : SV_GroupIndex) {
                 stats.Store4(offsets.w + 48, uint4(metrics[12], BUDGET - left, metrics[14], metrics[15]));
             }
         }
+        // Keep activeRecords and the metrics live until all lanes that use
+        // them are done, including rows whose GPU count is zero.
         GroupMemoryBarrierWithGroupSync();
     }
     if (lane == 0) budget.Store(0, BUDGET - left);
@@ -1692,6 +1695,60 @@ void main() {
             assert_eq!(one.cast::<[u32; 5]>().read(), [1, 1 << 24, 4, 3, 8]);
             assert_eq!(full.cast::<[u32; 5]>().read(), [RECORDS, 1 << 24, 4, 3, 8]);
             assert_eq!(full.add(28).cast::<[u32; 4]>().read(), [0, 0, 3, 8]);
+        }
+    }
+
+    #[test]
+    fn mixed_counts_keep_compacted_commands_across_tiles() {
+        let Some(gpu) = crate::testgpu::device(
+            "indirect::tests::mixed_counts_keep_compacted_commands_across_tiles",
+        ) else {
+            return;
+        };
+        const RECORDS: u32 = 130;
+        let bytes = u64::from(RECORDS) * 12;
+        let list = gpu.new_list().unwrap();
+        let (args, data) = gpu.shared_buffer(bytes + 8).unwrap();
+        // SAFETY: the list has not been submitted and the mapped buffer has
+        // room for RECORDS dispatches and both count words.
+        unsafe {
+            for i in 0..RECORDS {
+                data.cast::<[u32; 3]>()
+                    .add(i as usize)
+                    .write([300 + i, 1, 1]);
+            }
+            data.add(bytes as usize).cast::<[u32; 2]>().write([0, 65]);
+        }
+        let results =
+            [(None, RECORDS), (Some(bytes), 0), (Some(bytes + 4), 65)].map(|(count, active)| {
+                let out = bound(
+                    &list,
+                    (&args, 0),
+                    (2, 12, RECORDS),
+                    count.map(|at| (&args, at)),
+                    None,
+                    Writes::default(),
+                    Output::Native,
+                )
+                .unwrap();
+                assert_eq!(out.dispatched, count.is_none(), "one clamp dispatch");
+                (
+                    read_commands(&list, &out, 4 + u64::from(active) * 12),
+                    active,
+                )
+            });
+        list.close();
+        gpu.execute(&[&list]);
+        gpu.drain();
+        for ((_buffer, data), active) in results {
+            // SAFETY: the list has finished and copied the count and commands.
+            unsafe {
+                assert_eq!(data.cast::<u32>().read(), active);
+                for i in 0..active {
+                    let at = data.add(4).cast::<[u32; 3]>().add(i as usize);
+                    assert_eq!(at.read(), [300 + i, 1, 1], "record {i}");
+                }
+            }
         }
     }
 
