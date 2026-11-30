@@ -1010,6 +1010,14 @@ struct Listing {
     changed_at: HashMap<usize, u64>,
     /// Host copies looked at catching up (tests, the sweep's log).
     visits: u64,
+    /// The pages of the runs of the last [`Listing::due_within`] as the
+    /// write watch answered for them ([`Listing::poll_runs`]), and those it
+    /// cannot serve: runs there never skip ([`Listing::held`]).
+    unwatched: Vec<(usize, usize)>,
+    /// Scratch for [`Listing::poll_runs`] and [`Listing::held`], kept
+    /// between calls so a submission's steps allocate nothing for them.
+    pages: Vec<(usize, usize)>,
+    group: Vec<(u64, u64)>,
     /// What submissions were given of it.
     due: Due,
 }
@@ -1285,6 +1293,57 @@ impl Listing {
         }
     }
 
+    /// Asks the write watch once for the pages of `runs` (each a run of a
+    /// copy, by title address), so that asking a copy whether it holds
+    /// them ([`Listing::held`]) reads the journal instead of asking the
+    /// kernel per run or per copy: `poll_merged` sorts and coalesces the
+    /// pages, stamps those it finds written, and keeps the answers for the
+    /// refresh that follows. The pages it cannot serve are kept
+    /// ([`Listing::unwatched`]): runs there never skip.
+    fn poll_runs(&mut self, runs: impl Iterator<Item = (u64, u64)>) {
+        let pages = &mut self.pages;
+        pages.clear();
+        pages.extend(runs.filter(|&(from, to)| from < to).map(|(from, to)| {
+            (
+                from as usize / crate::watch::PAGE,
+                to as usize / crate::watch::PAGE + 1,
+            )
+        }));
+        if pages.is_empty() {
+            self.unwatched.clear();
+            return;
+        }
+        let (_, unwatched) = crate::watch::poll_merged(pages);
+        self.unwatched = unwatched;
+    }
+
+    /// Whether the copy holds the bytes of `runs` (one copy's runs, by
+    /// title address, ordered) as title memory has them now, one asking of
+    /// its staleness ([`Shadow::holds_runs`]) after the write watch was
+    /// asked for their pages ([`Listing::poll_runs`]): refreshing them
+    /// would copy nothing, and the submission reads the copy as it is. A
+    /// copy the watch cannot serve, or one of whose pages it does not
+    /// hold, keeps its runs.
+    fn held(&self, copy: &Arc<Shadow>, runs: &[(u64, u64)]) -> bool {
+        if !copy.can_batch_poll() {
+            return false;
+        }
+        for &(from, to) in runs {
+            if from >= to {
+                continue;
+            }
+            let (first, last) = (
+                from as usize / crate::watch::PAGE,
+                to as usize / crate::watch::PAGE + 1,
+            );
+            let i = self.unwatched.partition_point(|&(_, e)| e <= first);
+            if self.unwatched.get(i).is_some_and(|&(a, _)| a < last) {
+                return false;
+            }
+        }
+        copy.holds_runs(runs.iter().copied())
+    }
+
     /// At a list's step in `submission` ([`PickedStep::due`]), after
     /// `written` steps of its preparation that wrote title memory: the runs
     /// to refresh, and (`writing`: the list's shaders write through slots
@@ -1294,6 +1353,14 @@ impl Listing {
     /// only what changed since (none if nothing did), or every run again
     /// after a step that wrote title memory. Runs are declared written once
     /// per submission, and those that changed since.
+    ///
+    /// Runs their copy already holds as title memory has them
+    /// ([`Listing::held`], the write watch asked once for every run's
+    /// pages, then each copy once) are given by neither: refreshing them
+    /// would copy nothing, and nothing of theirs is registered as read of
+    /// the submission ([`Listing::touches`]), which reads the copy as it
+    /// is. A copy the title or a copy-back writes is asked again after, and
+    /// its pages found written ([`Listing::poll_runs`]).
     #[cfg(test)]
     fn due(&mut self, submission: u64, written: u64, writing: bool) -> (Vec<Span>, Vec<Span>) {
         self.due_within(submission, written, None, writing)
@@ -1320,8 +1387,25 @@ impl Listing {
         Due::catch_up(self, &mut due.reads, due.seen, false, all, &mut reads);
         due.seen = self.changes;
         if all {
-            reads = Due::every(&due.reads);
             (due.current, due.written) = (true, written);
+            // The write watch asked once for every run's pages, then each
+            // copy once: a copy already holding its runs as title memory
+            // has them is given nothing (refreshing them would copy
+            // nothing; the submission reads the copy as it is).
+            self.poll_runs(
+                due.reads
+                    .values()
+                    .flat_map(|(_, runs)| runs.iter().map(|(&from, &to)| (from, to))),
+            );
+            for (copy, runs) in due.reads.values() {
+                self.group.clear();
+                self.group
+                    .extend(runs.iter().map(|(&from, &to)| (from, to)));
+                if self.held(copy, &self.group) {
+                    continue;
+                }
+                reads.extend(runs.iter().map(|(&from, &to)| (copy.clone(), from, to)));
+            }
         } else if written_changed && let Some(ranges) = write_ranges {
             let from_idx = usize::try_from(due.written)
                 .unwrap_or(ranges.len())
@@ -1341,6 +1425,29 @@ impl Listing {
                     false
                 }
             });
+            // The write watch asked once for the changed runs' pages, then
+            // each copy once, its runs in one asking
+            // ([`Listing::held`]): what the copy holds as title memory has
+            // it now is given for nothing.
+            if !reads.is_empty() {
+                self.poll_runs(reads.iter().map(|&(_, from, to)| (from, to)));
+                let mut kept = Vec::with_capacity(reads.len());
+                let mut at = 0;
+                while at < reads.len() {
+                    let mut end = at + 1;
+                    while end < reads.len() && Arc::ptr_eq(&reads[end].0, &reads[at].0) {
+                        end += 1;
+                    }
+                    self.group.clear();
+                    self.group
+                        .extend(reads[at..end].iter().map(|&(_, from, to)| (from, to)));
+                    if !self.held(&reads[at].0, &self.group) {
+                        kept.extend_from_slice(&reads[at..end]);
+                    }
+                    at = end;
+                }
+                reads = kept;
+            }
         }
         let mut writes = Vec::new();
         if writing {
@@ -8279,6 +8386,170 @@ void main() {
         let held = heap.listed.listing().due.reads.len();
         assert_eq!(held, N, "the copy no view reads is not held");
         RUN_TIME_VIEWS_TEST.set(None);
+    }
+
+    /// Title memory as the runtime reserves it, write-watched and touched:
+    /// `len` bytes (a multiple of a watch page) at the start of a
+    /// reservation of its own. Never freed: the copy outlives the test
+    /// (as `shadow`'s tests' one).
+    fn watched_title(len: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        // SAFETY: a fresh reservation of our own.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * len,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(base, 0, "write-watched memory");
+        let at = base.next_multiple_of(crate::watch::PAGE);
+        // SAFETY: inside the reservation.
+        unsafe { (at as *mut u8).write_bytes(0, len) };
+        at
+    }
+
+    /// The runs a copy already holds as title memory has them are given by
+    /// no submission's step ([`Listing::held`]): refreshing them would
+    /// copy nothing, and the submission reads the copy as it is, and
+    /// nothing of theirs is registered as read of it
+    /// ([`Listing::touches`]). The title writing a run has it given again,
+    /// in the submission's first step (every run) and in a later step's
+    /// (a step of the submission wrote title memory over it:
+    /// [`Due::touched`]), and only it: a step that wrote elsewhere gives
+    /// nothing.
+    #[test]
+    fn a_run_the_copy_holds_is_not_given_until_the_title_writes_it() {
+        let Some(_gpu) = crate::testgpu::device(
+            "descriptor::host::tests::a_run_the_copy_holds_is_not_given_until_the_title_writes_it",
+        ) else {
+            return;
+        };
+        let len = 2 * crate::watch::PAGE;
+        let at = watched_title(len);
+        crate::shadow::register(0x5eed_2001, at as u64, len as u64);
+        let shadow = crate::shadow::find(at as u64, len as u64).expect("a copy");
+        let mut listing = Listing::default();
+        listing.add(
+            &shadow,
+            &Read {
+                copy: Arc::as_ptr(&shadow) as usize,
+                from: at as u64,
+                to: at as u64 + 64,
+                unordered: false,
+            },
+        );
+        // Never copied: the run is given, and registered as read of the
+        // submission that took it.
+        assert_eq!(listing.due(1, 0, false).0.len(), 1);
+        assert_eq!(listing.touches(1).0, [(at, at + 64)]);
+        // The copy takes it (as a refresh would), and holds it: the next
+        // submission is given nothing, and registers nothing read.
+        assert_eq!(shadow.update(at, 64), 64);
+        assert!(listing.due(2, 0, false).0.is_empty(), "held");
+        assert!(listing.touches(2).0.is_empty(), "nothing registered read");
+        assert!(listing.due(2, 0, false).0.is_empty(), "still held");
+        // The title writes the run: given again, with its range.
+        for i in 0..64usize {
+            // SAFETY: the test's own memory.
+            unsafe { ((at + i) as *mut u8).write_volatile(0x5e) };
+        }
+        let reads = listing.due(3, 0, false).0;
+        assert_eq!(reads.len(), 1, "written: given again");
+        assert_eq!((reads[0].1, reads[0].2), (at as u64, at as u64 + 64));
+        assert_eq!(listing.touches(3).0, [(at, at + 64)]);
+        // Submission 4's first step: every run (the run is not held, the
+        // test did not refresh it).
+        assert_eq!(listing.due(4, 0, false).0.len(), 1);
+        // A step of the submission wrote over the run between steps: the
+        // step that follows is given it again.
+        assert_eq!(
+            listing
+                .due_within(4, 1, Some(&[(at, at + 16)]), false)
+                .0
+                .len(),
+            1
+        );
+        // A step wrote elsewhere: the run untouched, given nothing more.
+        assert!(
+            listing
+                .due_within(4, 2, Some(&[(at + 4096, at + 4112)]), false)
+                .0
+                .is_empty()
+        );
+        // And refreshed, the copy holds it again: nothing more.
+        assert_eq!(shadow.update(at, 64), 64);
+        assert!(listing.due(5, 0, false).0.is_empty(), "held again");
+        crate::shadow::unregister(0x5eed_2001, at as u64);
+        // SAFETY: a plain device query.
+        assert!(unsafe { _gpu.host().device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// The runs are asked of each copy once ([`Listing::held`]): the copy
+    /// the title wrote has its run given, the clean one's held, in one
+    /// listing.
+    #[test]
+    fn a_written_copy_s_run_is_given_and_a_clean_one_s_is_not() {
+        let Some(_gpu) = crate::testgpu::device(
+            "descriptor::host::tests::a_written_copy_s_run_is_given_and_a_clean_one_s_is_not",
+        ) else {
+            return;
+        };
+        let len = 2 * crate::watch::PAGE;
+        let (a, b) = (watched_title(len), watched_title(len));
+        crate::shadow::register(0x5eed_2002, a as u64, len as u64);
+        crate::shadow::register(0x5eed_2003, b as u64, len as u64);
+        let (shadow_a, shadow_b) = (
+            crate::shadow::find(a as u64, len as u64).expect("a copy"),
+            crate::shadow::find(b as u64, len as u64).expect("a copy"),
+        );
+        let mut listing = Listing::default();
+        for (shadow, at) in [(&shadow_a, a), (&shadow_b, b)] {
+            listing.add(
+                shadow,
+                &Read {
+                    copy: Arc::as_ptr(shadow) as usize,
+                    from: at as u64,
+                    to: at as u64 + 64,
+                    unordered: false,
+                },
+            );
+        }
+        assert_eq!(listing.due(1, 0, false).0.len(), 2, "never copied");
+        assert_eq!(shadow_a.update(a, 64), 64);
+        assert_eq!(shadow_b.update(b, 64), 64);
+        // The title writes `b`'s run, `a`'s left: only `b`'s is given.
+        for i in 0..64usize {
+            // SAFETY: the test's own memory.
+            unsafe { ((b + i) as *mut u8).write_volatile(0x5e) };
+        }
+        let reads = listing.due(2, 0, false).0;
+        assert_eq!(reads.len(), 1);
+        assert!(Arc::ptr_eq(&reads[0].0, &shadow_b));
+        assert_eq!((reads[0].1, reads[0].2), (b as u64, b as u64 + 64));
+        // `a` clean: still held; `b` given again until refreshed (the test
+        // does not).
+        let reads = listing.due(3, 0, false).0;
+        assert_eq!(reads.len(), 1);
+        assert!(Arc::ptr_eq(&reads[0].0, &shadow_b));
+        assert_eq!(shadow_b.update(b, 64), 64);
+        assert!(listing.due(4, 0, false).0.is_empty(), "both held");
+        // The title writes `a`'s run: `a`'s alone.
+        for i in 0..64usize {
+            // SAFETY: the test's own memory.
+            unsafe { ((a + i) as *mut u8).write_volatile(0x5e) };
+        }
+        let reads = listing.due(5, 0, false).0;
+        assert_eq!(reads.len(), 1);
+        assert!(Arc::ptr_eq(&reads[0].0, &shadow_a));
+        crate::shadow::unregister(0x5eed_2002, a as u64);
+        crate::shadow::unregister(0x5eed_2003, b as u64);
+        // SAFETY: a plain device query.
+        assert!(unsafe { _gpu.host().device.GetDeviceRemovedReason() }.is_ok());
     }
 
     #[test]

@@ -1833,6 +1833,35 @@ impl Shadow {
         })
     }
 
+    /// Whether the copy holds the bytes of every range in `runs` (title
+    /// addresses, ordered, the write journal already asked for their
+    /// pages) as title memory has them: one asking, the copy's staleness
+    /// taken once for all the ranges. A page the copy does not hold, or
+    /// that the title wrote after it did, fails it.
+    pub(crate) fn holds_runs(&self, runs: impl IntoIterator<Item = (u64, u64)>) -> bool {
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let base = start / PAGE;
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        runs.into_iter().all(|(from, to)| {
+            let (from, to) = (from.max(start as u64) as usize, to.min(end as u64) as usize);
+            if from >= to {
+                return true;
+            }
+            (from / PAGE..=(to - 1) / PAGE).all(|page| {
+                let at = page * PAGE;
+                copied.holds(
+                    page - base,
+                    from.max(at) - at,
+                    to.min(at + PAGE) - at,
+                    crate::watch::last_write(page),
+                )
+            })
+        })
+    }
+
     pub(crate) fn stale(&self, from: usize, to: usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
