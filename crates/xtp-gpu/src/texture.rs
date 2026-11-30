@@ -80,7 +80,8 @@
 //! keeps its texels. The memory is read for a detiling into one room
 //! shared by the checks, not into a copy of its own kept per texture. A
 //! kept room is pure scratch, refilled from title memory at the next
-//! check: while the system's commit is high a thread keeps less of it
+//! check: while the system's commit is high or its RAM short a thread
+//! keeps less of it
 //! (the budget `XTP_SNAPSHOT_KEPT_MIB` sets), a room no check reused for
 //! some passes goes (`XTP_SNAPSHOT_IDLE_PASSES`), and memory nothing can
 //! be read from keeps no room at all.
@@ -489,7 +490,9 @@ fn idle_after_of(value: Option<&str>) -> Option<u64> {
 }
 
 /// Whether the system's commit is high now ([`commit_is_high`] of
-/// `GlobalMemoryStatusEx`), read at most once a pass of [`SWEEPS`]: the
+/// `GlobalMemoryStatusEx`), or the host's RAM short
+/// ([`crate::host::pressure::ram_short`]: a 16 GiB host pages long before
+/// its commit runs out), read at most once a pass of [`SWEEPS`]: the
 /// pattern of the low-memory host defaults. Tests read nothing.
 fn commit_pressure() -> bool {
     static READ_AT: AtomicU64 = AtomicU64::new(0);
@@ -499,7 +502,8 @@ fn commit_pressure() -> bool {
     }
     let now = SWEEPS.load(Ordering::Relaxed);
     if READ_AT.load(Ordering::Relaxed) != now {
-        HIGH.store(commit_is_high(commit_room()), Ordering::Relaxed);
+        let high = commit_is_high(commit_room()) || crate::host::pressure::ram_short();
+        HIGH.store(high, Ordering::Relaxed);
         READ_AT.store(now, Ordering::Relaxed);
     }
     HIGH.load(Ordering::Relaxed)
