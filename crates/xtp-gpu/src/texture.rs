@@ -360,21 +360,16 @@ pub(crate) struct Pressure {
 
 /// The pass's [`Pressure`], if the process's local video memory `(budget,
 /// usage)` is past `pct` percent of its budget
-/// ([`crate::dxgi::under_pressure`]), or `pressed` says the host's commit
-/// or shared segment is ([`crate::host::pressure::pressured`]) — there,
-/// too, the idle staging buffers go and the idle textures' tiles with
-/// them, what with it being the commit that pages the run;
-/// `idle` is the eviction's configured one (`None`: off). Pure, so tests.
-fn pressure_with(
+/// ([`crate::dxgi::under_pressure`]); `idle` is the eviction's configured
+/// one (`None`: off), `looks` its looks. Pure, so tests.
+fn pressure_of(
     memory: Option<(u64, u64)>,
-    pressed: bool,
     pct: u64,
     looks: usize,
     idle: Option<u64>,
 ) -> Option<Pressure> {
-    let video =
-        memory.is_some_and(|(budget, usage)| crate::dxgi::under_pressure(budget, usage, pct));
-    if !pressed && !video {
+    let (budget, usage) = memory?;
+    if !crate::dxgi::under_pressure(budget, usage, pct) {
         return None;
     }
     Some(Pressure {
@@ -391,13 +386,10 @@ fn pressure_idle_of(idle: Option<u64>) -> Option<u64> {
 }
 
 /// The pass's [`Pressure`]: the host device's local video memory past
-/// [`crate::dxgi::pressure_pct`] percent of its budget, or the host's
-/// commit or shared segment pressed
-/// ([`crate::host::pressure::pressured`]).
+/// [`crate::dxgi::pressure_pct`] percent of its budget.
 pub(crate) fn pressure(looks: usize) -> Option<Pressure> {
-    pressure_with(
+    pressure_of(
         host().and_then(|h| crate::dxgi::video_memory(&h.device)),
-        crate::host::pressure::pressured(),
         crate::dxgi::pressure_pct(),
         looks,
         evict_after(),
@@ -6438,47 +6430,23 @@ pub(crate) mod tests {
     #[test]
     fn the_pressure_divides_the_idle_and_widens_the_looks() {
         let memory = Some((100 << 20, (80 << 20) + 1));
-        let p = pressure_with(memory, false, 80, 4096, Some(120)).expect("past the threshold");
+        let p = pressure_of(memory, 80, 4096, Some(120)).expect("past the threshold");
         assert_eq!(p.idle, EVICT_IDLE / EVICT_PRESSURE, "the idle, divided");
         assert_eq!(p.looks, 4096 * EVICT_PRESSURE as usize, "the looks, wider");
         // At the threshold, not past it: nothing.
         assert_eq!(
-            pressure_with(Some((100 << 20, 80 << 20)), false, 80, 4096, Some(120)),
+            pressure_of(Some((100 << 20, 80 << 20)), 80, 4096, Some(120)),
             None
         );
         // No memory to ask (DXGI cannot tell): nothing.
-        assert_eq!(pressure_with(None, false, 80, 4096, Some(120)), None);
+        assert_eq!(pressure_of(None, 80, 4096, Some(120)), None);
         // No budget at all: never under pressure.
-        assert_eq!(
-            pressure_with(Some((0, 1)), false, 80, 4096, Some(120)),
-            None
-        );
+        assert_eq!(pressure_of(Some((0, 1)), 80, 4096, Some(120)), None);
         // The eviction switched off stays off.
-        assert_eq!(pressure_with(memory, false, 80, 4096, None), None);
+        assert_eq!(pressure_of(memory, 80, 4096, None), None);
         // One pass at the fewest.
         assert_eq!(pressure_idle_of(Some(EVICT_PRESSURE)), Some(1));
         assert_eq!(pressure_idle_of(Some(0)), Some(1));
-    }
-
-    /// The host's commit or shared segment pressed wakes the eviction as
-    /// the video memory's does: there is no video reading to ask on a
-    /// 16 GiB host whose paging is of the commit.
-    #[test]
-    fn the_host_pressure_wakes_the_eviction_where_the_video_memory_cannot() {
-        // The host pressed, with no video memory to ask: on, as divided.
-        let p = pressure_with(None, true, 80, 4096, Some(120)).expect("the host pressed");
-        assert_eq!(p.idle, EVICT_IDLE / EVICT_PRESSURE, "the idle, divided");
-        assert_eq!(p.looks, 4096 * EVICT_PRESSURE as usize, "the looks, wider");
-        // The host pressed past an unpressured video memory: the same.
-        assert_eq!(
-            pressure_with(Some((100 << 20, 80 << 20)), true, 80, 4096, Some(120)),
-            Some(p),
-            "the video memory at its threshold, not past it"
-        );
-        // The eviction switched off stays off, whatever the host says.
-        assert_eq!(pressure_with(None, true, 80, 4096, None), None);
-        // Neither pressed: nothing.
-        assert_eq!(pressure_with(None, false, 80, 4096, Some(120)), None);
     }
 
     #[test]
