@@ -275,14 +275,24 @@ impl<W> Timeline<W> {
         remaining: &VecDeque<Entry<W>>,
         side: impl Fn(&Entry<W>) -> &Ranges,
     ) {
+        if remaining.is_empty() {
+            for &(from, to) in ranges {
+                let (first, last) = (page_of(from), page_of(to - 1));
+                bits.clear(first << SUMMARY_SHIFT, page_bytes(last).1);
+            }
+            return;
+        }
+        let mut touching: Vec<&Entry<W>> = Vec::with_capacity(remaining.len());
         for &(from, to) in ranges {
             let (first, last) = (page_of(from), page_of(to - 1));
             // The entries left in flight that touch the pages the range
             // folds onto: usually none, and the bits go in one go.
-            let touching: Vec<&Entry<W>> = remaining
-                .iter()
-                .filter(|e| side(e).overlaps(first << SUMMARY_SHIFT, page_bytes(last).1))
-                .collect();
+            touching.clear();
+            touching.extend(
+                remaining
+                    .iter()
+                    .filter(|e| side(e).overlaps(first << SUMMARY_SHIFT, page_bytes(last).1)),
+            );
             if touching.is_empty() {
                 bits.clear(first << SUMMARY_SHIFT, page_bytes(last).1);
                 continue;
@@ -569,8 +579,29 @@ impl<W> Timeline<W> {
     /// Finishes, oldest first, the submissions whose values are at most
     /// `reached`: `finish` takes each one's work, then its signals run.
     /// Returns once those are all finished, by this thread or another.
-    pub(crate) fn finish(&self, reached: u64, mut finish: impl FnMut(W)) {
-        let _finishing = self.finishing.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn finish(&self, reached: u64, finish: impl FnMut(W)) {
+        let finishing = self.finishing.lock().unwrap_or_else(|e| e.into_inner());
+        self.finish_locked(finishing, reached, finish);
+    }
+
+    /// Like [`Timeline::finish`], but returns `false` without blocking if
+    /// another thread is currently finishing submissions.
+    pub(crate) fn try_finish(&self, reached: u64, finish: impl FnMut(W)) -> bool {
+        let finishing = match self.finishing.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        self.finish_locked(finishing, reached, finish);
+        true
+    }
+
+    fn finish_locked(
+        &self,
+        _finishing: MutexGuard<'_, ()>,
+        reached: u64,
+        mut finish: impl FnMut(W),
+    ) {
         loop {
             let work = {
                 let mut entries = self.entries();
@@ -1016,6 +1047,37 @@ mod tests {
             .collect();
         threads.into_iter().for_each(|h| h.join().unwrap());
         assert_eq!(*done.lock().unwrap(), (1..=50).collect::<Vec<u32>>());
+        assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn try_finish_skips_when_another_thread_is_finishing() {
+        let t: Arc<Timeline<u32>> = Arc::new(Timeline::new());
+        t.push(1, Touches::default(), 1);
+        t.push(2, Touches::default(), 2);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let t2 = t.clone();
+        let handle = std::thread::spawn(move || {
+            t2.finish(1, |w| {
+                assert_eq!(w, 1);
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+
+        entered_rx.recv().unwrap();
+        let mut called = false;
+        assert!(!t.try_finish(2, |_| called = true));
+        assert!(!called);
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        let mut finished = Vec::new();
+        assert!(t.try_finish(2, |w| finished.push(w)));
+        assert_eq!(finished, vec![2]);
         assert_eq!(t.len(), 0);
     }
 }
