@@ -740,11 +740,121 @@ mod tests {
         // An empty range is never asked.
         assert_eq!(batch.hazard(base, 0, false), None);
         assert_eq!(batch.scratch.settles.len(), 2);
-        assert!(!batch.scratch.settles.contains_key(&(base, base, false)));
+        assert!(
+            batch
+                .scratch
+                .settles
+                .keys()
+                .all(|Question(from, to, ..)| from < to)
+        );
         // The scratch given back between submissions: cleared, asked again.
         batch.scratch.settles.clear();
         assert_eq!(batch.hazard(base, 64, false), None);
         assert_eq!(batch.scratch.settles.len(), 1);
+    }
+
+    /// Hazard questions are keyed by the `watch::PAGE`-rounded range, so
+    /// the unaligned ranges of one page ask the timeline once among them,
+    /// the page after asks again, and one straddling two pages asks once
+    /// for both.
+    #[test]
+    fn a_hazard_answer_covers_the_pages_of_its_range() {
+        let Some(gpu) = crate::testgpu::device("host::tests::a_hazard_answer_covers_the_pages")
+        else {
+            return;
+        };
+        let host = gpu.host();
+        let page = crate::watch::PAGE;
+        // The questions are about address ranges, not the buffer's bytes.
+        let at = 0x1_8000_0000 & !(page - 1);
+        let mut batch = Batch {
+            host: Some(host),
+            ..Batch::default()
+        };
+        // Two unaligned ranges within one page: one question, one answer.
+        let first = batch.hazard(at + 8, 8, false);
+        assert_eq!(batch.hazard(at + page - 16, 8, false), first);
+        assert_eq!(batch.scratch.settles.len(), 1);
+        // The page after asks for itself.
+        let second = batch.hazard(at + page + 8, 8, false);
+        assert_eq!(batch.hazard(at + page + 120, 8, false), second);
+        assert_eq!(batch.scratch.settles.len(), 2);
+        // One straddling the two covers both pages in its key.
+        let _ = batch.hazard(at + page - 4, 8, false);
+        assert_eq!(batch.scratch.settles.len(), 3);
+        assert!(
+            batch
+                .scratch
+                .settles
+                .contains_key(&Question::hazard(at, at + 2 * page, false))
+        );
+    }
+
+    /// The settle watermark: a value settled once answers for every value
+    /// below it, and `None` settles nothing.
+    #[test]
+    fn a_settled_value_answers_for_every_value_below_it() {
+        let mut batch = Batch::default();
+        batch.settle_up_to(None);
+        assert_eq!(batch.settled, 0);
+        batch.settle_up_to(Some(7));
+        assert_eq!(batch.settled, 7);
+        // Below the watermark: nothing asked for.
+        batch.settle_up_to(Some(5));
+        assert_eq!(batch.settled, 7);
+        batch.settle_up_to(Some(9));
+        assert_eq!(batch.settled, 9);
+    }
+
+    /// The hazard memo answers each kind under its own key: a question
+    /// asked once for its pages (or its 64 KiB piece), asked again
+    /// answered from the memo, the other kinds asked beside it.
+    #[test]
+    fn a_card_piece_and_shader_question_is_answered_once_per_piece() {
+        let Some(gpu) = crate::testgpu::device(
+            "host::tests::a_card_piece_and_shader_question_is_answered_once",
+        ) else {
+            return;
+        };
+        let host = gpu.host();
+        let buffer = crate::testgpu::TitleBuffer::new(256);
+        let shadow = buffer.shadow();
+        let base = buffer.address() as usize;
+        let page = crate::watch::PAGE;
+        let copy = std::sync::Arc::as_ptr(&shadow) as usize;
+        let mut batch = Batch {
+            host: Some(host),
+            ..Batch::default()
+        };
+        // The card-piece question is keyed by shadow and piece: an
+        // unaligned range within one piece asks once among them. (A
+        // 256-byte buffer is never carded, so `settle_card_piece` itself
+        // asks nothing; the question's shape is what is under test.)
+        let piece = |at: usize| Question::piece(at & !(page - 1), (at & !(page - 1)) + page, copy);
+        let asked = std::cell::Cell::new(0);
+        let ask = |_: &Host| {
+            asked.set(asked.get() + 1);
+            None
+        };
+        assert_eq!(batch.answer(piece(base + 8), ask), None);
+        assert_eq!(asked.get(), 1);
+        assert_eq!(batch.answer(piece(base + 120), ask), None);
+        assert_eq!(asked.get(), 1);
+        batch.settle_card_piece(&shadow, base + 8, 8);
+        assert_eq!(asked.get(), 1, "a non-carded shadow asks nothing");
+        // The next piece asks again.
+        assert_eq!(batch.answer(piece(base + page), ask), None);
+        assert_eq!(asked.get(), 2);
+        // The shader kind has its own keys beside the piece's.
+        let shader = Question::shader(base & !(page - 1), (base & !(page - 1)) + page, copy);
+        assert_eq!(batch.answer(shader, |_| Some(4)), Some(4));
+        assert_eq!(batch.answer(shader, |_| Some(6)), Some(4));
+        // And the hazard kind beside both.
+        let hazard = Question::hazard(base, base + 8, true);
+        assert_eq!(batch.answer(hazard, |_| Some(2)), Some(2));
+        assert_eq!(batch.answer(hazard, |_| Some(3)), Some(2));
+        // Nothing in flight: the card-piece questions settled nothing.
+        assert_eq!(batch.settled, 0);
     }
 
     #[test]
@@ -4444,10 +4554,7 @@ impl HostList {
                     if wide {
                         if let Some(value) = batch.read_conflict(src, len) {
                             batch.fill_with(true);
-                            batch
-                                .host
-                                .expect("conflict belongs to the host")
-                                .settle(value);
+                            batch.settle_up_to(Some(value));
                         }
                         batch.scratch.fills.push((dst, src, len));
                     } else {
@@ -4612,6 +4719,42 @@ impl HostList {
     }
 }
 
+/// A hazard question a submission asked, as the memo's key
+/// ([`BatchScratch::settles`]): the `watch::PAGE`-rounded range it is
+/// about, what must not race it, and the host copy for the questions that
+/// name one. Ranges are rounded to their pages so that the thousands of
+/// small steps a frame makes within the same pages ask the timeline once
+/// for all of them: an answer for the pages names a submission at least as
+/// new as the range's own would (it covers them), and settling that one
+/// settles the range's too — waiting more, never less.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Question(usize, usize, u8, usize);
+
+impl Question {
+    /// A step about to read (`writing` false) or write title memory.
+    fn hazard(from: usize, to: usize, writing: bool) -> Self {
+        Question(from, to, writing as u8, 0)
+    }
+
+    /// A GPU write or copy into a 64 KiB piece of a carded shadow, `copy`
+    /// naming the shadow (the range comes in piece-aligned).
+    fn piece(from: usize, to: usize, copy: usize) -> Self {
+        Question(from, to, 2, copy)
+    }
+
+    /// A GPU copy reading `[from, to)` of `copy`'s host copy, whose bytes
+    /// an earlier submission's shaders may still be writing back from.
+    fn shader(from: usize, to: usize, copy: usize) -> Self {
+        Question(from, to, 3, copy)
+    }
+}
+
+/// The `watch::PAGE`-rounded range of `[from, to)` (see [`Question`]).
+fn rounded(from: usize, to: usize) -> (usize, usize) {
+    let page = crate::watch::PAGE;
+    (from & !(page - 1), to.div_ceil(page).saturating_mul(page))
+}
+
 /// A submission's pending refreshes, sorted by copy and address. Overlapping
 /// and adjacent ranges merge. Done before a step that writes title memory or
 /// gives a range to shaders, and before the lists run.
@@ -4628,6 +4771,8 @@ struct Batch<'a> {
     host: Option<&'a Host>,
     /// The submission's number in the host copies (`shadow::submission`).
     submission: u64,
+    /// The newest submission this one has settled ([`Batch::settle_up_to`]).
+    settled: u64,
     /// Number of non-empty [`Batch::refresh_textures_with`] flushes (tests).
     #[cfg(test)]
     texture_batches: usize,
@@ -4649,13 +4794,14 @@ struct BatchScratch {
     drained: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     groups: Vec<std::ops::Range<usize>>,
     /// Answers to the hazard questions this submission asked
-    /// ([`Batch::hazard`]), by (from, to, writing). Nothing is pushed while
+    /// ([`Batch::hazard`], [`Batch::settle_card_piece`],
+    /// [`Batch::settle_shaders`]), by [`Question`]. Nothing is pushed while
     /// a submission prepares (the submission lock is held from preparation
     /// to submission) and submissions finish in order, so an answer can
     /// only grow stale by the submission it names finishing meanwhile: a
     /// settled wait for it returns at once. Cleared when the submission's
     /// scratch is given back ([`Host::run_part`]).
-    settles: std::collections::HashMap<(usize, usize, bool), Option<u64>>,
+    settles: std::collections::HashMap<Question, Option<u64>>,
 }
 
 impl Batch<'_> {
@@ -4664,26 +4810,47 @@ impl Batch<'_> {
     /// writes (or reads) it are finished first.
     #[track_caller]
     fn settle(&mut self, address: usize, len: usize, writing: bool) {
-        if let Some(value) = self.hazard(address, len, writing)
-            && let Some(host) = self.host
-        {
-            host.settle(value);
+        let value = self.hazard(address, len, writing);
+        self.settle_up_to(value);
+    }
+
+    /// Settles the submission `value` names, unless this submission has
+    /// already settled it or a later one: [`Host::settle`] finishes every
+    /// submission up to the value it is given, in order, so a settled
+    /// value answers for all below it. A submission's steps ask about the
+    /// same ranges hundreds of times; each asked for the span's lock and a
+    /// fence read again before the watermark answered for them.
+    fn settle_up_to(&mut self, value: Option<u64>) {
+        let Some(value) = value else {
+            return;
+        };
+        if value > self.settled {
+            self.settled = value;
+            if let Some(host) = self.host {
+                host.settle(value);
+            }
         }
     }
 
     /// The submissions in flight whose GPU work touches a range, answered
-    /// for this submission's steps off a memo of the ranges asked
-    /// ([`BatchScratch::settles`]).
+    /// for this submission's steps off a memo of the questions asked
+    /// ([`BatchScratch::settles`], keyed by the pages' rounded range).
     fn hazard(&mut self, address: usize, len: usize, writing: bool) -> Option<u64> {
         let to = address.saturating_add(len);
         if address >= to {
             return None;
         }
-        let key = (address, to, writing);
+        let (from, to) = rounded(address, to);
+        let key = Question::hazard(from, to, writing);
+        self.answer(key, |host| host.timeline.conflict(from, to, writing))
+    }
+
+    /// The memo's answer to `key`, asking the timeline once for it.
+    fn answer(&mut self, key: Question, ask: impl FnOnce(&Host) -> Option<u64>) -> Option<u64> {
         match self.scratch.settles.get(&key) {
             Some(found) => *found,
             None => {
-                let found = self.host?.timeline.conflict(address, to, writing);
+                let found = self.host.and_then(ask);
                 self.scratch.settles.insert(key, found);
                 found
             }
@@ -4693,15 +4860,16 @@ impl Batch<'_> {
     /// Before a GPU write or copy to `[address, address + len)` of a carded
     /// `shadow`: `cards_around` compares and fetches whole 64 KiB pieces into a
     /// single `Card::after` buffer, so any in-flight submission writing to the
-    /// same piece of `shadow` must finish first.
+    /// same piece of `shadow` must finish first. Answered off the memo by
+    /// piece: a shadow's writes come at the same pieces submission after
+    /// submission.
     #[track_caller]
     fn settle_card_piece(
-        &self,
+        &mut self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
     ) {
-        let Some(host) = self.host else { return };
         if !shadow.carded() || len == 0 {
             return;
         }
@@ -4711,27 +4879,29 @@ impl Batch<'_> {
             .saturating_add(len)
             .saturating_add(crate::watch::PAGE - 1)
             & !(crate::watch::PAGE - 1);
-        if let Some(value) = host.timeline.copy_piece_conflict(copy, from, to) {
-            host.settle(value);
-        }
+        let key = Question::piece(from, to, copy);
+        let value = self.answer(key, |host| {
+            host.timeline.copy_piece_conflict(copy, from, to)
+        });
+        self.settle_up_to(value);
     }
 
     /// Before a GPU write to `[address, address + len)` of `shadow`: an
     /// earlier submission whose shaders write the range through it is
-    /// finished first.
+    /// finished first. Answered off the memo, by the range's pages.
     #[track_caller]
     fn settle_shaders(
-        &self,
+        &mut self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
     ) {
-        let Some(host) = self.host else { return };
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         let to = address.saturating_add(len);
-        if let Some(value) = host.timeline.shader_conflict(copy, address, to) {
-            host.settle(value);
-        }
+        let (from, to) = rounded(address, to);
+        let key = Question::shader(from, to, copy);
+        let value = self.answer(key, |host| host.timeline.shader_conflict(copy, from, to));
+        self.settle_up_to(value);
     }
 
     /// Before new bytes are detiled into a texture's staging buffer: an
@@ -5054,8 +5224,9 @@ impl Batch<'_> {
         if ranges.is_empty() {
             return;
         }
+        let host = self.host;
         let poll_ranges = |ranges: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]| {
-            if ranges.len() > 1 || self.host.is_some() {
+            if ranges.len() > 1 || host.is_some() {
                 let page_ranges: Vec<(usize, usize)> = ranges
                     .iter()
                     .filter(|(s, from, to)| from < to && s.can_batch_poll())
@@ -5103,7 +5274,7 @@ impl Batch<'_> {
                 }
             }
             if let Some(value) = max_settle {
-                host.settle(value);
+                self.settle_up_to(Some(value));
                 (polled_now, unwatched) = poll_ranges(ranges);
             }
         }

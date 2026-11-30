@@ -110,6 +110,8 @@ fn stamp(page: usize, now: u64) {
 /// sub-table lookup per 256 pages, where a per-page [`stamp`] pays them
 /// again for every page of a dirty run.
 fn stamp_pages(pages: Range<usize>, now: u64) {
+    #[cfg(test)]
+    tests::STAMPED_RUNS.set(tests::STAMPED_RUNS.get() + 1);
     let mut at = pages.start;
     while at < pages.end {
         let Some(region) = STAMPS.get(at >> 16) else {
@@ -129,6 +131,21 @@ fn stamp_pages(pages: Range<usize>, now: u64) {
     }
 }
 
+/// Stamps the sorted, distinct `pages` with `now` in runs of consecutive
+/// pages: one [`stamp_pages`] per run, where a [`stamp`] per page pays the
+/// region and sub-table lookups again for every page of a run.
+fn stamp_runs(pages: &[usize], now: u64) {
+    let mut at = 0;
+    while at < pages.len() {
+        let mut end = at + 1;
+        while end < pages.len() && pages[end] == pages[end - 1] + 1 {
+            end += 1;
+        }
+        stamp_pages(pages[at]..pages[end - 1] + 1, now);
+        at = end;
+    }
+}
+
 /// A concurrent poll or kernel write may already have advanced the stamp.
 /// Copies record only their own poll number, so the later write stays due.
 pub(crate) fn last_write(page: usize) -> u64 {
@@ -143,8 +160,31 @@ pub(crate) fn last_write(page: usize) -> u64 {
         })
 }
 
+/// Whether any page of `[start, end)` was written after `since`. Walks the
+/// regions and sub-tables the way [`stamp_pages`] fills them: memory never
+/// written to skips whole 4 GiB regions and 64 KiB tables at once, where a
+/// [`last_write`] per page asked for them again for every page.
 pub(crate) fn changed_since(start: usize, end: usize, since: u64) -> bool {
-    (start / PAGE..end.div_ceil(PAGE)).any(|page| last_write(page) > since)
+    let mut page = start / PAGE;
+    let last = end.div_ceil(PAGE);
+    while page < last {
+        let Some(region) = STAMPS.get(page >> 16).and_then(OnceLock::get) else {
+            page = (page | 0xffff) + 1;
+            continue;
+        };
+        let table_end = ((page | 0xff) + 1).min(last);
+        let Some(stamps) = region[(page >> 8) & 255].get() else {
+            page = table_end;
+            continue;
+        };
+        for at in page..table_end {
+            if stamps[at & 255].load(std::sync::atomic::Ordering::Acquire) > since {
+                return true;
+            }
+        }
+        page = table_end;
+    }
+    false
 }
 
 struct Journal {
@@ -152,11 +192,15 @@ struct Journal {
     asked: u64,
     /// Room for the kernel's answer.
     found: Vec<usize>,
+    /// The 64 KiB pages of the last answer, sorted and distinct, reused
+    /// across askings ([`stamp_runs`]).
+    dirty: Vec<usize>,
 }
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     found: Vec::new(),
+    dirty: Vec::new(),
 });
 
 impl Journal {
@@ -182,6 +226,19 @@ impl Journal {
             )
         };
         (status == 0).then_some(count)
+    }
+
+    /// The distinct 64 KiB pages of the kernel's answer, sorted, in
+    /// `self.dirty`: the kernel answers in 4 KiB pages, whose sixteen to a
+    /// block were stamped one by one before, sixteen Release stores for
+    /// one page's stamp ([`stamp_runs`]).
+    fn dirty_pages(&mut self, count: usize) -> &[usize] {
+        self.dirty.clear();
+        self.dirty
+            .extend(self.found[..count].iter().map(|&at| at / PAGE));
+        self.dirty.sort_unstable();
+        self.dirty.dedup();
+        &self.dirty
     }
 }
 
@@ -222,6 +279,7 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
         let j = &mut *guard_lock;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        j.dirty.clear();
         let ask_guard = |first: usize, last: usize| -> Option<Vec<(usize, usize)>> {
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
@@ -234,7 +292,6 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
             written
         };
 
-        let mut pages: Vec<usize> = Vec::new();
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut unwatched: Vec<(usize, usize)> = Vec::new();
         let mut stack: Vec<(usize, usize)> = merged.into_iter().rev().collect();
@@ -252,7 +309,7 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                 continue;
             }
             if let Some(count) = j.poll(a..b) {
-                pages.extend(j.found[..count].iter().map(|&at| at / PAGE));
+                j.dirty.extend(j.found[..count].iter().map(|&at| at / PAGE));
                 continue;
             }
             let Some(info) = query_region(a) else {
@@ -305,7 +362,7 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                 if alloc_end < b {
                     stack.push((alloc_end, b));
                     if let Some(count) = j.poll(a..alloc_end) {
-                        pages.extend(j.found[..count].iter().map(|&at| at / PAGE));
+                        j.dirty.extend(j.found[..count].iter().map(|&at| at / PAGE));
                     } else {
                         unwatched.push((a, alloc_end));
                     }
@@ -330,9 +387,9 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
         }
         j.asked += 1;
         let now = j.asked;
-        for &page in &pages {
-            stamp(page, now);
-        }
+        j.dirty.sort_unstable();
+        j.dirty.dedup();
+        stamp_runs(&j.dirty, now);
         for (first, last) in &runs {
             stamp_pages(*first..*last, now);
         }
@@ -401,9 +458,7 @@ fn with_writes<T>(
     }
     j.asked += 1;
     let now = j.asked;
-    for &at in &j.found[..count] {
-        stamp(at / PAGE, now);
-    }
+    stamp_runs(j.dirty_pages(count), now);
     for (first, last) in dirty {
         stamp_pages(first..last, now);
     }
@@ -1833,6 +1888,10 @@ pub(crate) mod tests {
         pub(super) static QUERIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// The protection changes made on this thread.
         pub(super) static PROTECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// The runs [`stamp_pages`] stamped on this thread: a coalesced
+        /// poll stamps one run per block written, not one per 4 KiB page.
+        pub(super) static STAMPED_RUNS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
     }
 
     fn queried() -> usize {
@@ -1917,6 +1976,86 @@ pub(crate) mod tests {
         assert_ne!(last_write(first + 300), now, "past the run");
         stamp(first + 300, now);
         assert_eq!(last_write(first + 300), now);
+    }
+
+    /// The kernel answers in 4 KiB pages, whose sixteen to a block fold
+    /// onto one stamp: a block written in three pieces is stamped as one
+    /// run, not one store per piece ([`stamp_runs`]).
+    #[test]
+    fn a_poll_of_a_block_written_in_pieces_stamps_one_run() {
+        let _serial = serial();
+        // SAFETY: plain private write-watched reservation/commit.
+        let a = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(a != 0);
+        let base = a / PAGE;
+        let _ = poll_merged(&[(base, base + 1)]);
+        // SAFETY: committed pages of `a`.
+        unsafe {
+            *(a as *mut u8) = 1;
+            *((a + 4096) as *mut u8) = 2;
+            *((a + 8192) as *mut u8) = 3;
+        }
+        let runs_before = STAMPED_RUNS.get();
+        let (now, unwatched) = poll_merged(&[(base, base + 1)]);
+        assert!(unwatched.is_empty());
+        assert_eq!(last_write(base), now);
+        assert_eq!(
+            STAMPED_RUNS.get() - runs_before,
+            1,
+            "one run for the block, not one per 4 KiB page"
+        );
+        // SAFETY: the allocation from VirtualAlloc above.
+        unsafe {
+            assert_ne!(VirtualFree(a as *mut _, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// `changed_since` answers the way a [`last_write`] per page does:
+    /// pages stamped inside the range count (a table boundary crossed
+    /// included), the pages past them do not, and memory never stamped,
+    /// whole tables and regions included, is no at once.
+    #[test]
+    fn changed_since_walks_tables_and_regions_like_last_write() {
+        // Past every address the runtime could show (the stamps' span
+        // ends at 128 GiB), so no other test's stamps can meet these.
+        let base = 0x7f00_0000;
+        let now = {
+            let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+            j.asked += 1;
+            j.asked
+        };
+        // Two tables' worth: the run crosses the 256-page table at
+        // `base + 0x100`.
+        stamp_pages(base + 0xfe..base + 0x102, now);
+        for page in base + 0xfe..base + 0x102 {
+            assert!(changed_since(page * PAGE, (page + 1) * PAGE, now - 1));
+        }
+        assert!(changed_since(
+            (base + 0xfe) * PAGE,
+            (base + 0x102) * PAGE,
+            now - 1
+        ));
+        // Next to the run, same table: no.
+        assert!(!changed_since(
+            (base + 0x102) * PAGE,
+            (base + 0x140) * PAGE,
+            now - 1
+        ));
+        // Whole tables and regions never stamped: no at once.
+        assert!(!changed_since(
+            (base + 0x140) * PAGE,
+            (base + 0x1_0000) * PAGE,
+            0
+        ));
+        // Past the stamps' span, nothing is ever written since.
+        assert!(!changed_since(0x8000_0000 * PAGE, 0x8001_0000 * PAGE, 0));
     }
 
     #[test]

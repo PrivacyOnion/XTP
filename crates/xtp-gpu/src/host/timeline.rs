@@ -697,6 +697,36 @@ mod tests {
         assert_eq!(t.conflict(page + 0x180, page + 0x190, false), None);
     }
 
+    /// A `watch::PAGE`-rounded question is a conservative one: an entry
+    /// touching the page's start is found for a step later in the page,
+    /// which the step's exact range would have missed. Settling what the
+    /// rounded range names waits for at least what the exact range says.
+    #[test]
+    fn a_rounded_range_conflicts_with_an_entry_the_exact_one_misses() {
+        let t: Timeline<()> = Timeline::new();
+        let base = 0x40_0000;
+        let page = crate::watch::PAGE;
+        t.push(
+            1,
+            Touches {
+                labels: vec![(base, base + 8)],
+                ..Touches::default()
+            },
+            (),
+        );
+        // Exact: next to what it writes, no conflict.
+        assert_eq!(t.conflict(base + 0x100, base + 0x110, false), None);
+        // The range rounded to its pages covers the write: a yes.
+        assert_eq!(
+            t.conflict(
+                base & !(page - 1),
+                (base + 0x110).div_ceil(page) * page,
+                false
+            ),
+            Some(1)
+        );
+    }
+
     /// A page stays set while another entry in flight still covers it: a
     /// finished entry takes only the bits nothing left needs. The finished
     /// one is the older (finishing is oldest first).
