@@ -146,6 +146,9 @@ macro_rules! once {
 pub(crate) struct Staging {
     /// The staging buffer; `None` once released.
     upload: Mutex<Option<Upload>>,
+    /// Mirrors `upload.is_some()` so `release_staging_of` and `make_upload`
+    /// skip `upload`'s mutex when no buffer is held.
+    has_upload: AtomicBool,
     /// The buffer holds nothing detiled: made (again), nothing detiled
     /// into it since. No copy reads it then.
     blank: AtomicBool,
@@ -1677,12 +1680,14 @@ fn release_staging_of(now: u64, idle: u64, looks: usize, of: impl Fn(usize) -> b
             // Under the map's lock: a state held by the map alone gets no
             // other holder meanwhile (every one is taken from the map).
             if Arc::strong_count(s) != 1
+                || !s.has_upload.load(Ordering::Acquire)
                 || now.saturating_sub(s.recorded.load(Ordering::Relaxed)) < idle
                 || !of(resource)
             {
                 continue;
             }
             if let Some(upload) = s.upload.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                s.has_upload.store(false, Ordering::Release);
                 gone.push(upload);
             }
         }
@@ -2703,7 +2708,7 @@ impl Staging {
     /// bytes: the bytes made (0 if it had one or uses per-list movie-plane
     /// upload buffers). The new one is blank.
     fn make_upload(&self, room: u64) -> Result<u64, Staged> {
-        if self.movie_plane() {
+        if self.movie_plane() || self.has_upload.load(Ordering::Acquire) {
             return Ok(0);
         }
         let mut upload = self.upload.lock().unwrap_or_else(|e| e.into_inner());
@@ -2730,6 +2735,7 @@ impl Staging {
             data,
             size: self.size,
         });
+        self.has_upload.store(true, Ordering::Release);
         self.blank.store(true, Ordering::Release);
         Ok(self.size)
     }
@@ -3540,8 +3546,10 @@ fn staging_within(
             total,
         )
     };
+    let has_upload = upload.is_some();
     let s = Arc::new(Staging {
         upload: Mutex::new(upload),
+        has_upload: AtomicBool::new(has_upload),
         blank: AtomicBool::new(true),
         force: AtomicBool::new(false),
         recorded: AtomicU64::new(SWEEPS.load(Ordering::Relaxed)),
@@ -7036,6 +7044,7 @@ pub(crate) mod tests {
                 .layout;
             let state = Staging {
                 upload: Mutex::new(None),
+                has_upload: AtomicBool::new(false),
                 blank: AtomicBool::new(true),
                 force: AtomicBool::new(false),
                 recorded: AtomicU64::new(0),
