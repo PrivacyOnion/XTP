@@ -49,26 +49,54 @@ unsafe fn differ_avx2(a: &[u8], b: &[u8]) -> bool {
 
     let blocks = a.len() / 32;
     let mut at = 0;
-    // Eight vectors a step (256 bytes, two cache lines): half the steps
-    // and tests of the four-vector walk for the piece-sized compares of a
-    // copy-back scan, whose slices are clean almost always.
-    while at < blocks {
+    // Eight vectors a step (256 bytes, two cache lines) across four
+    // independent accumulators: breaks the loop-carried `vpor` dependency chain
+    // for clean-slice copy-back scans.
+    while at + 8 <= blocks {
+        let mut any0 = _mm256_setzero_si256();
+        let mut any1 = _mm256_setzero_si256();
+        let mut any2 = _mm256_setzero_si256();
+        let mut any3 = _mm256_setzero_si256();
+        // SAFETY: `at + 8 <= blocks` ensures `at * 32 + 256 <= a.len() == b.len()`.
+        unsafe {
+            let ap = a.as_ptr().add(at * 32);
+            let bp = b.as_ptr().add(at * 32);
+            for (k, acc) in [
+                (0, &mut any0),
+                (2, &mut any1),
+                (4, &mut any2),
+                (6, &mut any3),
+            ] {
+                let x0 = _mm256_loadu_si256(ap.add(k * 32).cast::<__m256i>());
+                let y0 = _mm256_loadu_si256(bp.add(k * 32).cast::<__m256i>());
+                let x1 = _mm256_loadu_si256(ap.add((k + 1) * 32).cast::<__m256i>());
+                let y1 = _mm256_loadu_si256(bp.add((k + 1) * 32).cast::<__m256i>());
+                *acc = _mm256_or_si256(*acc, _mm256_xor_si256(x0, y0));
+                *acc = _mm256_or_si256(*acc, _mm256_xor_si256(x1, y1));
+            }
+        }
+        let any = _mm256_or_si256(_mm256_or_si256(any0, any1), _mm256_or_si256(any2, any3));
+        if _mm256_testz_si256(any, any) == 0 {
+            return true;
+        }
+        at += 8;
+    }
+    if at < blocks {
         let mut any = _mm256_setzero_si256();
-        let end = (at + 8).min(blocks);
-        for k in at..end {
-            // SAFETY: `k * 32 + 32 <= blocks * 32 <= a.len() == b.len()`.
+        while at < blocks {
+            // SAFETY: `at * 32 + 32 <= blocks * 32 <= a.len() == b.len()`.
             let (x, y) = unsafe {
                 (
-                    _mm256_loadu_si256(a.as_ptr().add(k * 32).cast::<__m256i>()),
-                    _mm256_loadu_si256(b.as_ptr().add(k * 32).cast::<__m256i>()),
+                    _mm256_loadu_si256(a.as_ptr().add(at * 32).cast::<__m256i>()),
+                    _mm256_loadu_si256(b.as_ptr().add(at * 32).cast::<__m256i>()),
                 )
             };
             any = _mm256_or_si256(any, _mm256_xor_si256(x, y));
+            at += 1;
         }
         if _mm256_testz_si256(any, any) == 0 {
             return true;
         }
-        at = end;
     }
     differ_scalar(&a[blocks * 32..], &b[blocks * 32..])
 }
@@ -706,6 +734,38 @@ mod tests {
                     assert_eq!(unsafe { first_same_avx2(a, b, c_scalar) }, s_scalar);
                 }
                 cursor = s_scalar;
+            }
+        }
+    }
+
+    #[test]
+    fn differ_avx2_and_scalar_agree_across_256_byte_chunks() {
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+        for len in [255usize, 256, 257, 288, 511, 512, 545] {
+            let a: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(13) ^ 0x5a) as u8)
+                .collect();
+            let mut b = a.clone();
+            assert!(!differ(&a, &b));
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 {
+                // SAFETY: `has_avx2` checked above.
+                assert!(!unsafe { differ_avx2(&a, &b) });
+            }
+            for flip in [0, 31, 32, 64, 128, 255, len - 1] {
+                if flip >= len {
+                    continue;
+                }
+                b[flip] ^= 0x01;
+                assert!(differ(&a, &b));
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2 {
+                    // SAFETY: `has_avx2` checked above.
+                    assert!(unsafe { differ_avx2(&a, &b) });
+                }
+                b[flip] ^= 0x01;
             }
         }
     }
