@@ -1134,7 +1134,7 @@ impl State {
     }
 
     /// Work of XTP's own bound its heaps, root signature and pipeline on
-    /// the host list (`crate::list`'s upscale and UAV clears): the next draw
+    /// the host list (for example, `crate::list`'s upscale): the next draw
     /// or dispatch binds the title's again, its root arguments included
     /// ([`State::bind_root`]).
     pub(crate) fn forget_host(&mut self) {
@@ -1417,23 +1417,24 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
-    /// Brings the host list up to date for a draw; why the draw cannot run
-    /// on the host if it cannot.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> Result<(), Unready> {
-        self.prepare_for(list, indexed, false)
-    }
-
-    /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Result<(), Unready> {
+    /// Selects the host variant for the render targets currently bound.
+    fn graphics_pipeline(&self) -> Result<&'static HostPipeline, Unready> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return Err(Unready::NoPipeline);
         }
-        let Some(p) =
-            crate::pipeline::graphics_pipeline(self.pipeline as This, self.missing_targets)
-        else {
-            return Err(Unready::NoPipeline);
-        };
+        crate::pipeline::graphics_pipeline(self.pipeline as This, self.missing_targets)
+            .ok_or(Unready::NoPipeline)
+    }
+
+    /// Binds the selected graphics variant for a draw or mesh dispatch.
+    fn prepare_for(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        indexed: bool,
+        mesh: bool,
+    ) -> Result<(), Unready> {
         if p.compute || p.mesh != mesh {
             once!(
                 mesh,
@@ -1573,6 +1574,40 @@ impl State {
     fn set_host_heaps(&mut self, list: &HostList, wanted: [usize; 2]) {
         let heaps = wanted.map(|h| host_heap(h).map(|h| &h.heap));
         self.bind_host_heaps(list, wanted, heaps);
+    }
+
+    /// A clear needs an immutable shader-visible copy of its CPU view.
+    /// Put it in the view heap already bound when it has room. The clear
+    /// itself leaves the PSO, root arguments and input assembler alone.
+    pub(crate) fn bind_clear_heap(
+        &mut self,
+        list: &HostList,
+        view: &View,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        use crate::descriptor::{OWN_SAMPLER_HEAP, OWN_VIEW_HEAP};
+
+        let [active, sampler] = self.host_heaps;
+        let title_view = if active == self.heaps[0] { active } else { 0 };
+        let (key, heap, slot) = [title_view, OWN_VIEW_HEAP].into_iter().find_map(|key| {
+            let heap = host_heap(key)?;
+            Some((key, heap, heap.dynamic(1)?))
+        })?;
+        if !heap.make_at(slot, view) {
+            heap.release_all(&[(slot, 1)]);
+            return None;
+        }
+        self.recording.range(list, key, slot, 1);
+        let sampler = if sampler == OWN_SAMPLER_HEAP || sampler == self.heaps[1] {
+            sampler
+        } else {
+            0
+        };
+        self.bind_host_heaps(
+            list,
+            [key, sampler],
+            [Some(&heap.heap), host_heap(sampler).map(|h| &h.heap)],
+        );
+        Some(heap.gpu_handle(slot))
     }
 
     /// Sets `heaps`, the host heaps behind keys `wanted`, on the host list
@@ -3707,15 +3742,14 @@ impl State {
                     .saturating_mul(groups[2]),
             },
         );
-        let ran = self.prepare_for(list, false, true).and_then(|()| {
+        let ran = self.graphics_pipeline().and_then(|p| {
+            self.prepare_for(list, p, false, true)?;
             let l6 = list
                 .list
                 .cast::<ID3D12GraphicsCommandList6>()
                 .map_err(|_| "no mesh dispatch on the host list")?;
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {groups:?}"), false));
-            let p =
-                crate::pipeline::host_pipeline(self.pipeline as This).ok_or(Unready::NoPipeline)?;
             let _timed = crate::timestamps::command(list, crate::timestamps::What::Mesh, Some(p));
             // SAFETY: la liste est ouverte et le pipeline mesh est lié.
             let split =
@@ -4106,14 +4140,16 @@ impl State {
             crate::meshstat::Op::Draw { vertices, first },
         );
         let rects = self.topology == RECTANGLES;
-        let ran = self.prepare(list, false).and_then(|()| {
-            if rects {
-                self.rectangles(list, vertices, first)
+        let ran = self.graphics_pipeline().and_then(|p| {
+            self.prepare_for(list, p, false, false)?;
+            let expanded = if rects {
+                self.rectangles(list, p, vertices, first)?
             } else {
-                Ok(false)
-            }
+                false
+            };
+            Ok((p, expanded))
         });
-        if let Ok(expanded) = ran {
+        if let Ok((p, expanded)) = ran {
             let (count, from) = if rects {
                 rectangle_vertices(vertices, first, expanded)
             } else {
@@ -4121,7 +4157,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            let _timed = self.time_draw(list, crate::timestamps::What::Draw);
+            let _timed = crate::timestamps::command(list, crate::timestamps::What::Draw, Some(p));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -4141,10 +4177,13 @@ impl State {
     /// Binds vertex buffers holding the rectangles of `count` vertices from
     /// `first` as triangles, made when the list is submitted, for the
     /// pipeline's per-vertex slots: whether it has any.
-    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> Result<bool, Unready> {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return Err(Unready::NoPipeline);
-        };
+    fn rectangles(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        count: u32,
+        first: u32,
+    ) -> Result<bool, Unready> {
         let rects = u64::from(count / 3);
         let mut expanded = false;
         for slot in 0..32 {
@@ -4214,10 +4253,11 @@ impl State {
             self.pipeline,
             crate::meshstat::Op::Indexed { indices, first },
         );
+        let pipeline = self.graphics_pipeline();
         if self.topology == RECTANGLES {
             #[cfg(feature = "diagnostics")]
             crate::list::cuts::INDEXED_RECT.fetch_add(1, Ordering::Relaxed);
-            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            if let Ok(p) = pipeline
                 && p.inputs.iter().any(|e| !e.per_instance)
             {
                 let record =
@@ -4227,7 +4267,10 @@ impl State {
                     &p.inputs,
                     (20, 1),
                     (record, None, Some(self.index)),
-                    |s, l| s.prepare(l, false).map(|()| p.pso.clone()),
+                    |s, l| {
+                        s.prepare_for(l, p, false, false)?;
+                        Ok((p.pso.clone(), Some(p)))
+                    },
                 ) {
                     Ok(()) => {
                         list.mark_uav_dirty();
@@ -4245,12 +4288,16 @@ impl State {
             // Vertex-ID pipelines consume the original indexed triangles.
             // Their geometry stage emits the second half of each rectangle.
         }
-        let ran = self.prepare(list, true);
+        let ran = pipeline.and_then(|p| {
+            self.prepare_for(list, p, true, false)?;
+            Ok(p)
+        });
         match ran {
-            Ok(()) => {
+            Ok(p) => {
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
-                let _timed = self.time_draw(list, crate::timestamps::What::Indexed);
+                let _timed =
+                    crate::timestamps::command(list, crate::timestamps::What::Indexed, Some(p));
                 // SAFETY: an open list with everything set.
                 unsafe {
                     list.list
@@ -4335,19 +4382,24 @@ impl State {
             return fail("BVH builder held".into());
         }
         #[cfg(feature = "diagnostics")]
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if kind == DISPATCH && crate::pipeline::is_skipped(self.pipeline as This) {
             return fail(Unready::NoPipeline);
         }
+        if !matches!(kind, DRAW | INDEXED | DISPATCH | MESH) {
+            return fail("no host signature".into());
+        }
         let indexed_rect = kind == INDEXED && self.topology == RECTANGLES;
-        let indexed_expansion = if indexed_rect {
-            #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "diagnostics")]
+        if indexed_rect {
             crate::list::cuts::INDIRECT_RECT.fetch_add(1, Ordering::Relaxed);
-            let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-                return fail(Unready::NoPipeline);
-            };
-            p.inputs.iter().any(|e| !e.per_instance)
+        }
+        let graphics = if kind == DISPATCH {
+            None
         } else {
-            false
+            match self.graphics_pipeline() {
+                Ok(p) => Some(p),
+                Err(why) => return fail(why),
+            }
         };
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find(arguments, len) else {
@@ -4368,14 +4420,18 @@ impl State {
                 read(What::Count, s, *at, 4);
             }
         }
-        if self.topology == RECTANGLES && (kind == DRAW || indexed_expansion) {
+        if let Some(p) = graphics
+            && self.topology == RECTANGLES
+            && (kind == DRAW || indexed_rect && p.inputs.iter().any(|e| !e.per_instance))
+        {
             let rects = (&args, arguments);
             return match self.indirect_rectangles(
                 list,
+                p,
                 (stride, max),
                 rects,
                 &counter,
-                indexed_expansion,
+                indexed_rect,
             ) {
                 Ok(()) => {
                     list.mark_uav_dirty();
@@ -4391,10 +4447,7 @@ impl State {
                 Err(why) => fail(why),
             };
         }
-        if !matches!(kind, DRAW | INDEXED | DISPATCH | MESH) {
-            return fail("no host signature".into());
-        }
-        let Some(p) = crate::pipeline::host_pipeline(pipeline as This) else {
+        let Some(p) = graphics.or_else(|| crate::pipeline::host_pipeline(pipeline as This)) else {
             // XTP_FRAME_PROBE: what it would read, and its arguments.
             #[cfg(feature = "diagnostics")]
             if kind == DISPATCH {
@@ -4476,7 +4529,7 @@ impl State {
         let ready = if compute {
             self.bind(list, p, true, [0; 3]).map_err(Unready::from)
         } else {
-            self.prepare_for(list, kind == INDEXED, kind == MESH)
+            self.prepare_for(list, p, kind == INDEXED, kind == MESH)
         };
         let roots = self.pending_compute.take();
         if let Err(why) = ready {
@@ -4592,12 +4645,12 @@ impl State {
     fn indirect_rectangles(
         &mut self,
         list: &HostList,
+        p: &HostPipeline,
         (stride, max): (u32, u32),
         (args, arguments): (&Arc<crate::shadow::Shadow>, u64),
         counter: &Option<(Arc<crate::shadow::Shadow>, u64)>,
         indexed: bool,
     ) -> Result<(), Unready> {
-        let p = crate::pipeline::host_pipeline(self.pipeline as This).ok_or(Unready::NoPipeline)?;
         if p.compute || p.mesh {
             return Err(if p.compute {
                 "a compute pipeline bound"
@@ -4619,19 +4672,25 @@ impl State {
                 counter,
                 indexed.then_some(self.index),
             ),
-            |s, l| s.prepare(l, false).map(|()| p.pso.clone()),
+            |s, l| {
+                s.prepare_for(l, p, false, false)?;
+                Ok((p.pso.clone(), Some(p)))
+            },
         )
     }
 
     /// Valide les ressources du dessin avant le bridage, puis rétablit son PSO
     /// après les passes de calcul et exécute les rectangles développés.
-    fn rectangles_indirect(
+    fn rectangles_indirect<'p>(
         &mut self,
         list: &HostList,
         inputs: &[crate::pipeline::host::Input],
         (stride, max): (u32, u32),
         arguments: RectangleArguments,
-        bind: impl FnOnce(&mut State, &HostList) -> Result<ID3D12PipelineState, Unready>,
+        bind: impl FnOnce(
+            &mut State,
+            &HostList,
+        ) -> Result<(ID3D12PipelineState, Option<&'p HostPipeline>), Unready>,
     ) -> Result<(), Unready> {
         // The rewritten records: draw arguments, 16 bytes apart.
         let signature = host_signature(0, 16).ok_or("no host signature")?;
@@ -4641,7 +4700,7 @@ impl State {
             }
             Records::Direct(_) => Default::default(),
         };
-        let pso = bind(self, list)?;
+        let (pso, pipeline) = bind(self, list)?;
         let mut batches = crate::rectangles::Batches::new(writes);
         let mut first = 0;
         while first < max {
@@ -4678,7 +4737,8 @@ impl State {
                 };
                 self.op_text(text, false)
             });
-            let _timed = self.time_draw(list, crate::timestamps::What::Rectangles);
+            let _timed =
+                crate::timestamps::command(list, crate::timestamps::What::Rectangles, pipeline);
             // SAFETY: an open list with everything set; the arguments and their
             // count are the list's own, in the indirect argument state (records
             // past the title's count do not run); the signature is cached.
@@ -4695,20 +4755,6 @@ impl State {
             first += prepared.max;
         }
         Ok(())
-    }
-
-    fn time_draw<'a>(
-        &self,
-        list: &'a HostList,
-        what: crate::timestamps::What,
-    ) -> Option<crate::timestamps::Command<'a>> {
-        crate::timestamps::on().then(|| {
-            crate::timestamps::command(
-                list,
-                what,
-                crate::pipeline::host_pipeline(self.pipeline as This),
-            )
-        })
     }
 
     /// Records the passes that expand an indirect rectangle draw into the
@@ -7020,6 +7066,44 @@ void main(uint3 id : SV_DispatchThreadID) {{
         assert_eq!(state.wanted_heaps(), [heap.0 as usize, OWN_SAMPLER_HEAP]);
     }
 
+    #[test]
+    fn clears_use_the_bound_view_heap_and_preserve_draw_bindings() {
+        let Some(_gpu) = crate::testgpu::device(
+            "draw::tests::clears_use_the_bound_view_heap_and_preserve_draw_bindings",
+        ) else {
+            return;
+        };
+        let views = TestHeap::views(16);
+        let samplers = TestHeap::samplers(16);
+        let buffer = TitleBuffer::new(256);
+        let view = View::Unordered(
+            buffer.resource() as usize,
+            0,
+            Some([42, 1, 0, 0, 64, 0, 0, 0, 0, 0]),
+        );
+        let list = TitleList::new();
+        let mut state = State::default();
+        state.set_heaps(&[views.0, samplers.0]);
+        heaps(&mut state, list.host());
+        let bound = state.host_heaps;
+        let heap = host_heap(bound[0]).unwrap();
+        let used = heap.dynamic_use().0;
+        state.host_roots = [1, 2];
+        state.host_pipeline = 3;
+        state.host_vertex_count = 1;
+        let first = state.bind_clear_heap(list.host(), &view).unwrap();
+        let next = state.bind_clear_heap(list.host(), &view).unwrap();
+        assert_ne!(first.ptr, next.ptr, "each clear snapshots its own view");
+        assert_eq!(heap.dynamic_use().0, used + 2);
+        assert_eq!(state.host_heaps, bound);
+        assert_eq!(state.host_roots, [1, 2]);
+        assert_eq!(state.host_pipeline, 3);
+        assert_eq!(state.host_vertex_count, 1);
+        drop(state);
+        drop(list);
+        assert_eq!(heap.dynamic_use().0, used, "recording leases are released");
+    }
+
     /// A title sampler heap takes the sampler slot and XTP's own view heap
     /// the view one; with a view heap too, both are the title's. Setting the
     /// same heaps again does nothing (the root signatures stay set), other
@@ -8420,7 +8504,7 @@ float4 ps(V v) : SV_Target { return v.color; }
             &[0, 1],
         );
         let painter = Painter::new(host, false);
-        for typed in [false, true] {
+        for (typed, indirect) in [(false, false), (true, false), (false, true), (true, true)] {
             let title = committed(&target(u64::from(SIDE), SIDE, 28));
             let tex = crate::resource::host_resource(title).unwrap();
             let list = TitleList::new();
@@ -8446,11 +8530,16 @@ float4 ps(V v) : SV_Target { return v.color; }
             }
             state.set_targets(list.host(), &handles, 0);
             state.set_pipeline(pipeline);
-            state
-                .prepare(list.host(), false)
-                .expect("le dessin est prêt");
-            // SAFETY: le pipeline et les vues sont ceux sélectionnés par la préparation réelle.
-            unsafe { list.host().list.DrawInstanced(3, 1, 0, 0) };
+            let args = TitleBuffer::new(16);
+            if indirect {
+                args.set_words(|i| [3, 1, 0, 0][i]);
+                assert!(state.execute_indirect(list.host(), (0, 16, 1), args.address(), None));
+            } else {
+                let p = state.graphics_pipeline().unwrap();
+                state.prepare_for(list.host(), p, false, false).unwrap();
+                // SAFETY: an open list with the graphics variant and views bound.
+                unsafe { list.host().list.DrawInstanced(3, 1, 0, 0) };
+            }
             list.run();
             let image = read_back(host, tex, 4);
             crate::object::slot::<extern "system" fn(This) -> u32>(title, 0x10)(title);
@@ -8460,7 +8549,7 @@ float4 ps(V v) : SV_Target { return v.color; }
                     .0
                     .iter()
                     .all(|row| row[..SIDE as usize * 4].iter().all(|&v| v == 0)),
-                "slot 1 overwritten (typed null: {typed})"
+                "slot 1 overwritten (typed null: {typed}, indirect: {indirect})"
             );
         }
         crate::object::slot::<extern "system" fn(This) -> u32>(pipeline, 0x10)(pipeline);
@@ -8662,7 +8751,7 @@ float4 ps(V v) : SV_Target { return v.color; }
                 ),
                 |_, l| {
                     painter.bind(l);
-                    Ok(painter.pso.clone())
+                    Ok((painter.pso.clone(), None))
                 },
             )
             .expect("drawn");
@@ -8727,7 +8816,7 @@ float4 ps(V v) : SV_Target { return v.color; }
                 (Records::Title(&args.shadow(), args.address()), None, None),
                 |_, l| {
                     painter.bind(l);
-                    Ok(painter.pso.clone())
+                    Ok((painter.pso.clone(), None))
                 },
             )
             .unwrap();
@@ -8773,7 +8862,7 @@ float4 ps(V v) : SV_Target { return v.color; }
                 (Records::Title(&args_copy, args.address()), None, None),
                 |_, l| {
                     painter.bind(l);
-                    Ok(painter.pso.clone())
+                    Ok((painter.pso.clone(), None))
                 },
             )
             .expect("drawn");

@@ -54,6 +54,8 @@ pub(crate) struct Pending {
     /// it. Changed under the queues' lock.
     pool: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// Only recorders waiting for this pipeline need to wake when it finishes.
+    done: (Mutex<()>, Condvar),
     /// Microseconds title threads have waited for this pipeline across all frames.
     waited_us: AtomicU64,
     /// Set by the call that made it, once what that call counts is in
@@ -208,6 +210,7 @@ impl Pending {
             queued: AtomicU8::new(IDLE),
             pool: AtomicU8::new(CHEAP as u8),
             made: OnceLock::new(),
+            done: (Mutex::new(()), Condvar::new()),
             waited_us: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             used: AtomicBool::new(false),
@@ -280,7 +283,7 @@ impl Pending {
         if first {
             counted();
             self.finished.store(true, Ordering::Release);
-            let (lock, done) = &DONE;
+            let (lock, done) = &self.done;
             let held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
             drop(held);
@@ -363,9 +366,6 @@ pub(crate) fn missing(p: &Pending) -> Option<(String, Option<String>)> {
         }
     }
 }
-
-/// Signalled whenever a pipeline has been made.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// A pipeline that takes a worker this long or more is logged.
 const SLOW_MS: u64 = 100;
@@ -569,7 +569,7 @@ fn wait_with_cap(p: &Pending, frames: &Frame, frame: u64, budget: Budget, cap_us
         return;
     }
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, done) = &p.done;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -1195,6 +1195,22 @@ mod tests {
         ));
         assert_eq!(bad_counted.load(Ordering::Relaxed), 1);
         assert!(matches!(bad.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn completion_does_not_contend_with_another_pipelines_waiters() {
+        let first = Pending::new(Vec::new(), None, None);
+        let waiting = first.done.0.lock().unwrap();
+        let (completed, observed) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let second = Pending::new(Vec::new(), None, None);
+            assert!(second.make_with(|| (), || None));
+            completed.send(()).unwrap();
+        });
+        let completed = observed.recv_timeout(Duration::from_secs(5));
+        drop(waiting);
+        worker.join().unwrap();
+        assert!(completed.is_ok());
     }
 
     /// A pipeline that is not made in time costs a frame its budget once:
