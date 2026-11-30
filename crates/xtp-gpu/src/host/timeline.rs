@@ -511,11 +511,24 @@ impl<W> Timeline<W> {
     /// already holds what the refresh would bring, and the GPU's writes
     /// reach it in queue order. A dirty refresh also waits for queued CBV
     /// copies still reading the affected bytes of this shadow.
+    #[cfg(test)]
     pub(crate) fn refresh_conflict(
         &self,
         copy: usize,
         from: usize,
         to: usize,
+        stale: impl Fn(usize, usize) -> bool,
+    ) -> Option<u64> {
+        self.refresh_conflict_above(copy, from, to, None, stale)
+    }
+
+    /// Like [`Timeline::refresh_conflict`], ignoring entries at or below `above`.
+    pub(crate) fn refresh_conflict_above(
+        &self,
+        copy: usize,
+        from: usize,
+        to: usize,
+        above: Option<u64>,
         stale: impl Fn(usize, usize) -> bool,
     ) -> Option<u64> {
         if from >= to {
@@ -528,9 +541,13 @@ impl<W> Timeline<W> {
             return None;
         }
         let (mut must, mut parts) = (None, Vec::new());
-        // Most refreshes touch nothing in flight: the merged ranges say so
-        // in a binary search.
-        for e in self.entries().iter() {
+        // Entries are ordered oldest-first (`value` strictly increasing), so
+        // walking newest-first lets us stop as soon as we reach `above` or an
+        // unconditional `must`, and keeps `parts` ordered newest-first.
+        for e in self.entries().iter().rev() {
+            if above.is_some_and(|a| e.value <= a) {
+                break;
+            }
             if let Some(reads) = e.cbv_reads.get(&copy) {
                 let first = reads.0.partition_point(|&(_, end)| end <= from);
                 parts.extend(
@@ -545,21 +562,25 @@ impl<W> Timeline<W> {
             }
             if e.labels.overlaps(from, to) {
                 must = Some(e.value);
+                break;
             }
             let writes = e.shaders.iter().chain(&e.copies);
+            let mut hit_other = false;
             for &(c, a, b) in writes.filter(|&&(_, a, b)| a < to && b > from) {
                 if c == copy {
                     parts.push((e.value, a.max(from), b.min(to)));
                 } else {
-                    must = Some(e.value);
+                    hit_other = true;
                 }
+            }
+            if hit_other {
+                must = Some(e.value);
+                break;
             }
         }
         // Asked outside the lock, newest first.
-        parts.sort_unstable_by_key(|p| std::cmp::Reverse(p.0));
         parts
             .into_iter()
-            .take_while(|&(v, ..)| must.is_none_or(|m| v > m))
             .find(|&(_, a, b)| stale(a, b))
             .map(|(v, ..)| v)
             .or(must)
@@ -1079,5 +1100,59 @@ mod tests {
         assert!(t.try_finish(2, |w| finished.push(w)));
         assert_eq!(finished, vec![2]);
         assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn refresh_conflict_above_skips_settled_and_stops_at_must() {
+        let t: Timeline<()> = Timeline::new();
+        let copy = 0x100usize;
+        let other = 0x200usize;
+        let from = 0x10_0000usize;
+        let to = from + 0x1000;
+        t.push(
+            1,
+            Touches {
+                shaders: vec![(other, from, to)],
+                ..Touches::default()
+            },
+            (),
+        );
+        t.push(
+            2,
+            Touches {
+                shaders: vec![(copy, from, to)],
+                ..Touches::default()
+            },
+            (),
+        );
+        t.push(
+            3,
+            Touches {
+                shaders: vec![(copy, from, to)],
+                ..Touches::default()
+            },
+            (),
+        );
+
+        assert_eq!(
+            t.refresh_conflict_above(copy, from, to, None, |_, _| false),
+            Some(1)
+        );
+        assert_eq!(
+            t.refresh_conflict_above(copy, from, to, Some(1), |_, _| false),
+            None
+        );
+        assert_eq!(
+            t.refresh_conflict_above(copy, from, to, Some(1), |_, _| true),
+            Some(3)
+        );
+        assert_eq!(
+            t.refresh_conflict_above(copy, from, to, Some(2), |_, _| true),
+            Some(3)
+        );
+        assert_eq!(
+            t.refresh_conflict_above(copy, from, to, Some(3), |_, _| true),
+            None
+        );
     }
 }

@@ -4551,7 +4551,10 @@ impl HostList {
                 // keeping texture refreshes batched across read-only steps.
                 // A refresh only queues a shadow range. It cannot observe
                 // the list's upload bytes or change the source of a fill.
-                if !matches!(step, Step::Fill(..) | Step::Refresh(..)) {
+                if !matches!(
+                    step,
+                    Step::Fill(..) | Step::Refresh(..) | Step::GpuWrite(..) | Step::Picked(..)
+                ) {
                     batch.fill_with(true);
                 }
                 if !matches!(
@@ -4561,7 +4564,10 @@ impl HostList {
                     batch.refresh_textures_with(&mut texture_decisions);
                 }
             }
-            if !matches!(step, Step::GpuWrite(..)) {
+            if !matches!(
+                step,
+                Step::GpuWrite(..) | Step::Fill(..) | Step::Refresh(..)
+            ) {
                 batch.flush_gpu_writes();
             }
             let kind = match step {
@@ -4587,7 +4593,9 @@ impl HostList {
                         add(C::CopyBytes, len as u64);
                     }
                     if wide {
-                        if let Some(value) = batch.read_conflict(src, len) {
+                        if let Some(value) = batch.read_conflict(src, len)
+                            && value > batch.settled
+                        {
                             batch.fill_with(true);
                             batch.settle_up_to(Some(value));
                         }
@@ -4671,7 +4679,9 @@ impl HostList {
                     if batch.texture_due(staging) {
                         let (from, to) = staging.range();
                         if wide
-                            && batch.read_conflict(from, to - from).is_none()
+                            && batch
+                                .read_conflict(from, to - from)
+                                .is_none_or(|v| v <= batch.settled)
                             && !batch.has_staging_conflict(staging)
                         {
                             batch.scratch.texture_runs.push(staging.clone());
@@ -4825,6 +4835,8 @@ struct BatchScratch {
     /// Consecutive `Step::GpuWrite` ranges `(shadow, from, to, writer)`.
     gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)>,
     gpu_write_flushes: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Reused page-range buffer for [`Batch::flush_ranges`].
+    poll_pages: Vec<(usize, usize)>,
     /// Answers to the hazard questions this submission asked
     /// ([`Batch::hazard`], [`Batch::settle_card_piece`],
     /// [`Batch::settle_shaders`]), by [`Question`]. Nothing is pushed while
@@ -4868,13 +4880,17 @@ impl Batch<'_> {
     /// for this submission's steps off a memo of the questions asked
     /// ([`BatchScratch::settles`], keyed by the pages' rounded range).
     fn hazard(&mut self, address: usize, len: usize, writing: bool) -> Option<u64> {
-        let to = address.saturating_add(len);
-        if address >= to {
+        let orig_to = address.saturating_add(len);
+        if address >= orig_to {
             return None;
         }
-        let (from, to) = rounded(address, to);
+        let (from, to) = rounded(address, orig_to);
         let key = Question::hazard(from, to, writing);
-        self.answer(key, |host| host.timeline.conflict(from, to, writing))
+        let value = self.answer(key, |host| host.timeline.conflict(from, to, writing))?;
+        if value > self.settled && (from != address || to != orig_to) {
+            return self.host?.timeline.conflict(address, orig_to, writing);
+        }
+        Some(value)
     }
 
     /// The memo's answer to `key`, asking the timeline once for it.
@@ -4929,10 +4945,16 @@ impl Batch<'_> {
         len: usize,
     ) {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let to = address.saturating_add(len);
-        let (from, to) = rounded(address, to);
+        let orig_to = address.saturating_add(len);
+        let (from, to) = rounded(address, orig_to);
         let key = Question::shader(from, to, copy);
         let value = self.answer(key, |host| host.timeline.shader_conflict(copy, from, to));
+        let value = match value {
+            Some(v) if v > self.settled && (from != address || to != orig_to) => self
+                .host
+                .and_then(|host| host.timeline.shader_conflict(copy, address, orig_to)),
+            other => other,
+        };
         self.settle_up_to(value);
     }
 
@@ -5351,24 +5373,28 @@ impl Batch<'_> {
             return;
         }
         let host = self.host;
-        let poll_ranges = |ranges: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]| {
-            if ranges.len() > 1 || host.is_some() {
-                let page_ranges: Vec<(usize, usize)> = ranges
-                    .iter()
-                    .filter(|(s, from, to)| from < to && s.can_batch_poll())
-                    .map(|(_, from, to)| {
-                        (from / crate::watch::PAGE, to.div_ceil(crate::watch::PAGE))
-                    })
-                    .collect();
-                if page_ranges.is_empty() {
-                    (0, Vec::new())
+        let mut poll_pages = std::mem::take(&mut self.scratch.poll_pages);
+        let mut poll_ranges =
+            |ranges: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]| {
+                if ranges.len() > 1 || host.is_some() {
+                    poll_pages.clear();
+                    poll_pages.extend(
+                        ranges
+                            .iter()
+                            .filter(|(s, from, to)| from < to && s.can_batch_poll())
+                            .map(|(_, from, to)| {
+                                (from / crate::watch::PAGE, to.div_ceil(crate::watch::PAGE))
+                            }),
+                    );
+                    if poll_pages.is_empty() {
+                        (0, Vec::new())
+                    } else {
+                        crate::watch::poll_merged(&poll_pages)
+                    }
                 } else {
-                    crate::watch::poll_merged(&page_ranges)
+                    (0, Vec::new())
                 }
-            } else {
-                (0, Vec::new())
-            }
-        };
+            };
         let is_polled = |shadow: &crate::shadow::Shadow,
                          from: usize,
                          to: usize,
@@ -5386,6 +5412,7 @@ impl Batch<'_> {
         if let Some(host) = self.host {
             let completed = host.completed();
             let mut max_settle: Option<u64> = None;
+            let settled_floor = (self.settled > 0).then_some(self.settled);
             for (shadow, from, to) in ranges {
                 let copy = std::sync::Arc::as_ptr(shadow) as usize;
                 let can_stale_polled = is_polled(shadow, *from, *to, polled_now, &unwatched);
@@ -5396,7 +5423,11 @@ impl Batch<'_> {
                         shadow.stale(a, b)
                     }
                 };
-                if let Some(value) = host.timeline.refresh_conflict(copy, *from, *to, is_stale) {
+                let above = max_settle.or(settled_floor);
+                if let Some(value) = host
+                    .timeline
+                    .refresh_conflict_above(copy, *from, *to, above, is_stale)
+                {
                     max_settle = Some(max_settle.map_or(value, |cur| cur.max(value)));
                 }
                 if let Some(value) = shadow.card_upload_conflict(*from, *to, completed, is_stale) {
@@ -5410,6 +5441,8 @@ impl Batch<'_> {
                 (polled_now, unwatched) = poll_ranges(ranges);
             }
         }
+        poll_pages.clear();
+        self.scratch.poll_pages = poll_pages;
         let refresh = |shadow: &crate::shadow::Shadow, from: usize, to: usize| {
             if is_polled(shadow, from, to, polled_now, &unwatched) {
                 Self::refresh_inner_polled(shadow, from, to, polled_now)
@@ -7321,6 +7354,76 @@ mod batch {
             ..Batch::default()
         };
         list.run_deferred_with(&mut batch, true);
+        assert!(batch.scratch.refreshes.is_empty());
+        assert!(batch.scratch.gpu_writes.is_empty());
+    }
+
+    #[test]
+    fn batch_hazard_refines_page_conflict_to_exact_range() {
+        let Some(gpu) = crate::testgpu::device("host::batch::hazard_exact_range") else {
+            return;
+        };
+        let page = crate::watch::PAGE;
+        let addr = 0x2000_0000usize;
+        let write_at = addr + 0x1000;
+        let mut touches = super::Touches::default();
+        touches.shaders.push((1, write_at, write_at + 0x400));
+        gpu.host().timeline.push(
+            1,
+            touches,
+            super::Pending {
+                lists: Vec::new(),
+                recorded: Vec::new(),
+                submission: 1,
+                copied: Vec::new(),
+                back: Vec::new(),
+                texture_backs: Vec::new(),
+                writes: Vec::new(),
+                submitted: std::time::Instant::now(),
+                preparing: std::time::Duration::ZERO,
+                title: None,
+            },
+        );
+        let mut batch = Batch {
+            host: Some(gpu.host()),
+            submission: crate::shadow::submission(),
+            ..Batch::default()
+        };
+        // Same 64 KiB page as `write_at`, but disjoint byte range: no wait.
+        assert_eq!(batch.hazard(addr, 0x100, false), None);
+        assert_eq!(batch.hazard(addr + page - 0x100, 0x100, false), None);
+        // Overlapping byte range still reports the in-flight submission.
+        assert_eq!(batch.hazard(write_at + 0x200, 0x100, false), Some(1));
+        gpu.host().timeline.finish(1, |_| {});
+    }
+
+    #[test]
+    fn batch_keeps_fills_and_gpu_writes_batched_across_refreshes() {
+        let Some(gpu) = crate::testgpu::device("host::batch::fills_and_writes_batched") else {
+            return;
+        };
+        let buf = crate::testgpu::TitleBuffer::new(256);
+        let shadow = buf.shadow();
+        let list = gpu.host().new_list().unwrap();
+        let src = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut dst = [0u8; 8];
+        let d = dst.as_mut_ptr() as usize;
+        let s = src.as_ptr() as usize;
+
+        list.defer_fill_at(d, 0, s, 4);
+        shadow.gpu_writes(&list, buf.address(), 64);
+        list.defer_refresh(&shadow, buf.address() as usize, 128);
+        list.defer_fill_at(d, 4, s + 4, 4);
+        shadow.gpu_writes(&list, buf.address() + 64, 64);
+
+        let mut batch = Batch {
+            submission: crate::shadow::submission(),
+            ..Batch::default()
+        };
+        list.run_deferred_with(&mut batch, true);
+        assert_eq!(dst, src);
+        assert_eq!(batch.work.fill_bytes, 8);
+        assert!(batch.scratch.fills.is_empty());
         assert!(batch.scratch.refreshes.is_empty());
         assert!(batch.scratch.gpu_writes.is_empty());
     }
