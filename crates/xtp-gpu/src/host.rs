@@ -2664,11 +2664,10 @@ impl Host {
         let recording = preparation::Recording::start(started, waited_before);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
-        // What has run is finished first. A list whose last submission is
-        // still in flight with the memory it records into now (submitted
-        // again without a reset) is waited for: its upload memory, budget
-        // word and prelude are rewritten below.
-        self.waiting(|| self.finish_reached());
+        // What has run is finished first, unless the completion thread is
+        // already finishing submissions (then preparation proceeds in
+        // parallel unless a list, cap, or hazard needs it settled).
+        self.waiting(|| self.try_finish_reached());
         for list in runs {
             if list.running() {
                 self.settle(list.last.load(Ordering::Acquire));
@@ -2751,6 +2750,8 @@ impl Host {
         batch.scratch.title_write_ranges.clear();
         batch.scratch.groups.clear();
         batch.scratch.fill_destinations.clear();
+        batch.scratch.gpu_writes.clear();
+        batch.scratch.gpu_write_flushes.clear();
         batch.scratch.settles.clear();
         *scratch = batch.scratch;
         let waited_now = waited_here();
@@ -2889,6 +2890,20 @@ impl Host {
         // Raw views of the stride tables that the fence has reached go
         // back to their pools now, however long their heap stays unused.
         crate::descriptor::host::fence_reached();
+    }
+
+    /// Finishes reached submissions if no other thread is currently
+    /// finishing, so preparation does not stall behind copy-back.
+    fn try_finish_reached(&self) {
+        // SAFETY: a plain query (all ones once the device is removed).
+        let reached = unsafe { self.fence.GetCompletedValue() };
+        let seen = std::time::Instant::now();
+        if self
+            .timeline
+            .try_finish(reached, |p| self.complete(p, seen))
+        {
+            crate::descriptor::host::fence_reached();
+        }
     }
 
     /// Finishes every submission up to the one that signals `value`,
@@ -3160,9 +3175,19 @@ impl Host {
         }
         let written = crate::shadow::copy_back_all(p.submission, &p.back);
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-        for back in &p.texture_backs {
-            let written = crate::texback::land(back);
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        if crate::workers::wide()
+            && p.texture_backs.len() > 1
+            && Self::disjoint_texture_backs(&p.texture_backs)
+        {
+            crate::workers::each_wide(p.texture_backs.len(), &|i| {
+                let written = crate::texback::land(&p.texture_backs[i]);
+                COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            });
+        } else {
+            for back in &p.texture_backs {
+                let written = crate::texback::land(back);
+                COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            }
         }
         let back = copying.elapsed();
         COPY_BACK[0].fetch_add(back.as_micros() as u64, Ordering::Relaxed);
@@ -3180,6 +3205,13 @@ impl Host {
                 .unwrap_or_else(|e| e.into_inner())
                 .add(lists, ran);
         }
+    }
+
+    /// Whether `backs` cover pairwise disjoint title memory ranges.
+    fn disjoint_texture_backs(backs: &[std::sync::Arc<crate::texback::Back>]) -> bool {
+        let mut ranges: Vec<(usize, usize)> = backs.iter().map(|b| b.range()).collect();
+        ranges.sort_unstable();
+        ranges.windows(2).all(|w| w[0].1 <= w[1].0)
     }
 
     /// With `XTP_D3D12_DRED`: the faulting address and the allocations
@@ -4529,6 +4561,9 @@ impl HostList {
                     batch.refresh_textures_with(&mut texture_decisions);
                 }
             }
+            if !matches!(step, Step::GpuWrite(..)) {
+                batch.flush_gpu_writes();
+            }
             let kind = match step {
                 &Step::Copy(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -4603,14 +4638,7 @@ impl HostList {
                     kind
                 }
                 Step::GpuWrite(shadow, address, len, writer) => {
-                    // The range's snapshot is taken from the host copy, which
-                    // an earlier submission's GPU work may still be writing;
-                    // the shaders start from the title's data.
-                    batch.settle(*address, *len, false);
-                    batch.settle_card_piece(shadow, *address, *len);
-                    batch.flush_before_copy(shadow, *address, *len);
-                    let _snapshot = (!shadow.carded()).then(|| Phase::Snapshots.enter());
-                    shadow.writing_by(batch.submission, *address, *len, *writer);
+                    batch.add_gpu_write(shadow, *address, *len, *writer);
                     Kind::GpuWrite
                 }
                 // The copy reads host copies on the GPU, written back after.
@@ -4712,6 +4740,7 @@ impl HostList {
             };
             batch.work.steps[kind as usize] += 1;
         }
+        batch.flush_gpu_writes();
         if wide {
             batch.fill_with(true);
             batch.refresh_textures_with(&mut texture_decisions);
@@ -4793,6 +4822,9 @@ struct BatchScratch {
     title_write_ranges: Vec<(usize, usize)>,
     drained: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     groups: Vec<std::ops::Range<usize>>,
+    /// Consecutive `Step::GpuWrite` ranges `(shadow, from, to, writer)`.
+    gpu_writes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)>,
+    gpu_write_flushes: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     /// Answers to the hazard questions this submission asked
     /// ([`Batch::hazard`], [`Batch::settle_card_piece`],
     /// [`Batch::settle_shaders`]), by [`Question`]. Nothing is pushed while
@@ -4974,7 +5006,101 @@ impl Batch<'_> {
     }
 
     fn read_conflict(&mut self, address: usize, len: usize) -> Option<u64> {
-        self.hazard(address, address.saturating_add(len), false)
+        self.hazard(address, len, false)
+    }
+
+    fn add_gpu_write(
+        &mut self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+        writer: u64,
+    ) {
+        if len == 0 {
+            return;
+        }
+        let end = address.saturating_add(len);
+        if let Some((prev_shadow, prev_from, prev_to, prev_writer)) =
+            self.scratch.gpu_writes.last_mut()
+            && *prev_writer == writer
+            && std::sync::Arc::ptr_eq(prev_shadow, shadow)
+            && address <= *prev_to
+            && *prev_from <= end
+        {
+            *prev_from = (*prev_from).min(address);
+            *prev_to = (*prev_to).max(end);
+            return;
+        }
+        self.scratch
+            .gpu_writes
+            .push((shadow.clone(), address, end, writer));
+    }
+
+    fn flush_gpu_writes(&mut self) {
+        if self.scratch.gpu_writes.is_empty() {
+            return;
+        }
+        if self.scratch.gpu_writes.len() == 1 {
+            let (shadow, from, to, writer) = self.scratch.gpu_writes.pop().expect("nonempty");
+            let len = to - from;
+            self.settle(from, len, false);
+            self.settle_card_piece(&shadow, from, len);
+            self.flush_before_copy(&shadow, from, len);
+            let _snapshot = (!shadow.carded()).then(|| Phase::Snapshots.enter());
+            shadow.writing_by(self.submission, from, len, writer);
+            return;
+        }
+        let mut writes = std::mem::take(&mut self.scratch.gpu_writes);
+        writes.sort_unstable_by_key(|(s, from, _, writer)| {
+            (std::sync::Arc::as_ptr(s) as usize, *writer, *from)
+        });
+        let mut merged_len = 0usize;
+        for i in 0..writes.len() {
+            if merged_len > 0 {
+                let (ref prev_s, _, prev_to, prev_w) = writes[merged_len - 1];
+                let (ref cur_s, cur_from, cur_to, cur_w) = writes[i];
+                if prev_w == cur_w && std::sync::Arc::ptr_eq(prev_s, cur_s) && cur_from <= prev_to {
+                    writes[merged_len - 1].2 = prev_to.max(cur_to);
+                    continue;
+                }
+            }
+            if i != merged_len {
+                writes.swap(i, merged_len);
+            }
+            merged_len += 1;
+        }
+        writes.truncate(merged_len);
+
+        let mut flushes = std::mem::take(&mut self.scratch.gpu_write_flushes);
+        flushes.clear();
+        let mut any_non_carded = false;
+        for (shadow, from, to, _) in &writes {
+            let len = *to - *from;
+            self.settle(*from, len, false);
+            self.settle_card_piece(shadow, *from, len);
+            if !shadow.carded() {
+                any_non_carded = true;
+            }
+            flushes.push((shadow.clone(), *from as u64, *to as u64));
+        }
+        flushes.sort_unstable_by_key(|(s, from, _)| (std::sync::Arc::as_ptr(s) as usize, *from));
+        flushes.dedup_by(|next, prev| {
+            if std::sync::Arc::ptr_eq(&prev.0, &next.0) && next.1 <= prev.2 {
+                prev.2 = prev.2.max(next.2);
+                true
+            } else {
+                false
+            }
+        });
+        self.flush_before_writes(&flushes);
+        flushes.clear();
+        self.scratch.gpu_write_flushes = flushes;
+
+        let _snapshot = any_non_carded.then(|| Phase::Snapshots.enter());
+        for (shadow, from, to, writer) in writes.drain(..) {
+            shadow.writing_by(self.submission, from, to - from, writer);
+        }
+        self.scratch.gpu_writes = writes;
     }
 
     fn refresh_textures_with(&mut self, decisions: &mut Vec<&dyn Fn()>) {
@@ -5290,8 +5416,8 @@ impl Batch<'_> {
             &ranges.last().expect("nonempty").0,
         );
         if !wide || one_shadow {
+            let _copy = Phase::Copies.enter();
             for (shadow, from, to) in ranges {
-                let _copy = Phase::Copies.enter();
                 self.work.copy_bytes += refresh(shadow, *from, *to) as u64;
             }
             return;
@@ -7132,5 +7258,64 @@ mod batch {
             crate::texture::tests::test_release(r0);
             crate::texture::tests::test_release(r1);
         }
+    }
+
+    #[test]
+    fn batch_read_conflict_checks_exact_range_not_double_address() {
+        let Some(gpu) = crate::testgpu::device("host::batch::read_conflict_range") else {
+            return;
+        };
+        let addr = 0x1000_0000usize;
+        let len = 0x1000usize;
+        let write_at = addr + crate::watch::PAGE * 4;
+        let mut touches = super::Touches::default();
+        touches.shaders.push((1, write_at, write_at + len));
+        gpu.host().timeline.push(
+            0,
+            touches,
+            super::Pending {
+                lists: Vec::new(),
+                recorded: Vec::new(),
+                submission: 0,
+                copied: Vec::new(),
+                back: Vec::new(),
+                texture_backs: Vec::new(),
+                writes: Vec::new(),
+                submitted: std::time::Instant::now(),
+                preparing: std::time::Duration::ZERO,
+                title: None,
+            },
+        );
+        let mut batch = Batch {
+            host: Some(gpu.host()),
+            submission: crate::shadow::submission(),
+            ..Batch::default()
+        };
+        assert_eq!(batch.read_conflict(addr, len), None);
+        assert_eq!(batch.read_conflict(write_at, len), Some(0));
+        gpu.host().timeline.finish(0, |_| {});
+    }
+
+    #[test]
+    fn batch_coalesces_consecutive_gpu_writes_and_flushes_overlapping_refreshes() {
+        let Some(gpu) = crate::testgpu::device("host::batch::coalesce_gpu_writes") else {
+            return;
+        };
+        let buf = crate::testgpu::TitleBuffer::new(256);
+        let shadow = buf.shadow();
+        let list = gpu.host().new_list().unwrap();
+        // Queue a refresh, then interleaved/overlapping GpuWrites on the same shadow.
+        list.defer_refresh(&shadow, buf.address() as usize, 128);
+        shadow.gpu_writes(&list, buf.address(), 64);
+        shadow.gpu_writes(&list, buf.address() + 64, 64);
+        shadow.gpu_writes(&list, buf.address() + 32, 64);
+
+        let mut batch = Batch {
+            submission: crate::shadow::submission(),
+            ..Batch::default()
+        };
+        list.run_deferred_with(&mut batch, true);
+        assert!(batch.scratch.refreshes.is_empty());
+        assert!(batch.scratch.gpu_writes.is_empty());
     }
 }
