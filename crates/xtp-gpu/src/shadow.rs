@@ -633,11 +633,13 @@ fn cold_secs() -> u64 {
     })
 }
 
-/// The most bytes the loose windows may hold at once, once per process:
-/// `XTP_LOOSE_BUDGET_MB` or 512; `0` turns the budget off. Past it, the
-/// sweeps drop the least recently touched windows however warm they are:
-/// a world's lookups wander, and windows left behind push a 16 GiB host
-/// into paging that costs more than the copies they save.
+/// The most bytes the lone loose windows may hold at once, once per
+/// process: `XTP_LOOSE_BUDGET_MB` or 512; `0` turns the budget off. Past
+/// it, the sweeps and every window made drop the least recently touched
+/// lone windows however warm they are: a world's lookups wander, and
+/// windows left behind push a 16 GiB host into paging that costs more than
+/// the copies they save. Windows a list or a pending submission still
+/// holds are not the budget's to free ([`trim_loose_locked`]).
 fn loose_budget() -> u64 {
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -652,10 +654,70 @@ fn loose_budget() -> u64 {
 /// Whether `shadow` has gone unused for [`cold_frames()`] submissions or
 /// [`cold_secs()`] seconds (`now`: the submission's number, `secs`: the
 /// time of the sweep). A window never looked up is as cold as it gets.
+/// A setting of `0` turns its test off, so that a budget alone (or the
+/// time test alone) still sweeps.
 fn is_cold(shadow: &Shadow, now: u64, secs: u64) -> bool {
+    let frames = cold_frames();
     let last = shadow.looked[0].load(Ordering::Relaxed);
-    (last == 0 || now.saturating_sub(last) >= cold_frames())
+    (frames != 0 && (last == 0 || now.saturating_sub(last) >= frames))
         || (cold_secs() != 0 && secs >= shadow.cold_at.load(Ordering::Relaxed))
+}
+
+/// Whether any of the sweeps' tests is on (the time test, the submission
+/// count, the loose budget): none, and there is nothing to sweep.
+fn any_sweep_on() -> bool {
+    cold_frames() != 0 || cold_secs() != 0 || loose_budget() != 0
+}
+
+/// Drops the lone loose windows ([`loose`]) the cold tests and
+/// [`loose_budget`] ask for, under `LOOSE`'s lock, which the caller holds:
+/// the cold ones ([`is_cold`]) first, then the least recently touched warm
+/// ones while the bytes of the lone windows alone are past the budget.
+/// Windows a list or a pending submission still holds
+/// ([`Arc::strong_count`] above 1) are left for when they come back lone:
+/// the budget counts what a sweep could free, not what pinned windows hold
+/// besides — counting them made every sweep drop every lone window,
+/// whatever it was looked up at, while pinned ones held the budget over,
+/// and the world's next lookup copied each again (1,316 windows and
+/// 1,400 MiB a run at a 512 MiB budget, the paging of which slowed every
+/// read of title memory). Returns the dropped windows, for the caller to
+/// release with the lock let go (a `Shadow` frees a GPU resource).
+fn trim_loose_locked(
+    map: &mut BTreeMap<(u64, u64), Arc<Shadow>>,
+    now: u64,
+    secs: u64,
+) -> Vec<Arc<Shadow>> {
+    if !any_sweep_on() {
+        return Vec::new();
+    }
+    let budget = loose_budget();
+    let mut lone: Vec<(bool, u64, (u64, u64), u64)> = map
+        .iter()
+        .filter(|(_, shadow)| Arc::strong_count(shadow) == 1)
+        .map(|(key, shadow)| {
+            (
+                is_cold(shadow, now, secs),
+                shadow.cold_at.load(Ordering::Relaxed),
+                *key,
+                shadow.len,
+            )
+        })
+        .collect();
+    // Cold ones first, then by the time of the last use, so a budget past
+    // trims the least recently touched.
+    lone.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut held: u64 = lone.iter().map(|&(.., len)| len).sum();
+    let mut out = Vec::new();
+    for (is_cold, _, key, len) in lone {
+        if !is_cold && (budget == 0 || held <= budget) {
+            break;
+        }
+        if let Some(shadow) = map.remove(&key) {
+            held -= len;
+            out.push(shadow);
+        }
+    }
+    out
 }
 
 /// Drops the loose windows ([`loose`]) nothing has looked up for
@@ -667,45 +729,15 @@ fn is_cold(shadow: &Shadow, now: u64, secs: u64) -> bool {
 /// memory; its write-watch restarts empty, as if it had just been made.
 ///
 /// Past [`loose_budget`]'s memory, the least recently touched lone windows
-/// go too, however warm: the budget bounds what the windows hold whatever
-/// the frame rate's stretch of the submissions does.
+/// go too, however warm ([`trim_loose_locked`]).
 fn evict_cold(now: u64) {
-    let cold = cold_frames();
-    if cold == 0 {
+    if !any_sweep_on() {
         return;
     }
     let secs = now_secs();
-    let budget = loose_budget();
-    let dropped: Vec<Arc<Shadow>> = {
+    let dropped = {
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        // Under the lock, so that no thread finds a window to clone between
-        // the strong count and the removal. Cold ones first, then by the
-        // time of the last use, so a budget past trims the least recently
-        // touched.
-        let mut lone: Vec<(bool, u64, (u64, u64))> = map
-            .iter()
-            .filter(|(_, shadow)| Arc::strong_count(shadow) == 1)
-            .map(|(key, shadow)| {
-                (
-                    is_cold(shadow, now, secs),
-                    shadow.cold_at.load(Ordering::Relaxed),
-                    *key,
-                )
-            })
-            .collect();
-        lone.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let mut held: u64 = map.values().map(|shadow| shadow.len).sum();
-        let mut out = Vec::new();
-        for (is_cold, _, key) in lone {
-            if !is_cold && (budget == 0 || held <= budget) {
-                break;
-            }
-            if let Some(shadow) = map.remove(&key) {
-                held -= shadow.len;
-                out.push(shadow);
-            }
-        }
-        out
+        trim_loose_locked(&mut map, now, secs)
     };
     if !dropped.is_empty() {
         tracing::debug!(
@@ -718,34 +750,83 @@ fn evict_cold(now: u64) {
     drop(dropped);
 }
 
+/// The most bytes the copies of registered buffers ([`find`]) may hold at
+/// once, once per process: `XTP_BUFFER_BUDGET_MB` or 0, which leaves their
+/// eviction to the cold tests alone. Past it, the sweeps and every copy
+/// made drop the least recently touched lone copies however warm they are,
+/// as [`trim_loose_locked`] drops windows: a title that streams its buffers
+/// holds the copies of every one it ever saw otherwise.
+fn buffer_budget() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("XTP_BUFFER_BUDGET_MB")
+            .ok()
+            .and_then(|asked| asked.parse::<u64>().ok())
+            .unwrap_or(0)
+            << 20
+    })
+}
+
+/// [`trim_loose_locked`] for the copies of registered buffers
+/// ([`buffers`]): the cold lone ones ([`is_cold`]) first, then the least
+/// recently touched warm ones while the bytes of the lone copies alone are
+/// past [`buffer_budget`]; the cold tests alone when no budget is set.
+/// Returns the dropped copies, for the caller to release with the table's
+/// lock let go (a `Shadow` frees a GPU resource).
+fn trim_buffers_locked(
+    entries: &mut BTreeMap<(u64, usize), Entry>,
+    now: u64,
+    secs: u64,
+) -> Vec<Arc<Shadow>> {
+    let budget = buffer_budget();
+    if cold_frames() == 0 && cold_secs() == 0 && budget == 0 {
+        return Vec::new();
+    }
+    let mut lone: Vec<(bool, u64, (u64, usize), u64)> = entries
+        .iter()
+        .filter_map(|(key, entry)| {
+            let shadow = entry.shadow.as_ref()?;
+            (Arc::strong_count(shadow) == 1).then(|| {
+                (
+                    is_cold(shadow, now, secs),
+                    shadow.cold_at.load(Ordering::Relaxed),
+                    *key,
+                    shadow.len,
+                )
+            })
+        })
+        .collect();
+    lone.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut held: u64 = lone.iter().map(|&(.., len)| len).sum();
+    let mut out = Vec::new();
+    for (is_cold, _, key, len) in lone {
+        if !is_cold && (budget == 0 || held <= budget) {
+            break;
+        }
+        if let Some(entry) = entries.get_mut(&key)
+            && let Some(shadow) = entry.shadow.take()
+        {
+            held -= len;
+            out.push(shadow);
+        }
+    }
+    out
+}
+
 /// Drops the copies of registered buffers ([`buffers`]) gone unused for
 /// [`cold_frames()`] submissions or [`cold_secs()`] seconds and that
 /// nothing else holds, as [`evict_cold`] does for the loose windows: a
 /// title's buffers are copied on first use and stay in the table until it
 /// releases them, so the copies of buffers it streams past hold their
 /// memory (and a carded copy's budget, [`CARD_BYTES`]) for nothing. A copy
-/// asked for again is made again, as on first use.
+/// asked for again is made again, as on first use. Past
+/// [`buffer_budget`]'s memory, the least recently touched lone copies go
+/// too, however warm they are.
 fn evict_cold_buffers(now: u64) {
-    let cold = cold_frames();
-    if cold == 0 {
-        return;
-    }
     let secs = now_secs();
     let dropped: Vec<Arc<Shadow>> = {
         let mut map = buffers();
-        let mut out = Vec::new();
-        for entry in map.entries.values_mut() {
-            let Some(shadow) = &entry.shadow else {
-                continue;
-            };
-            // Under the lock, so that no thread finds a copy to clone
-            // between the strong count and the taking.
-            if Arc::strong_count(shadow) != 1 || !is_cold(shadow, now, secs) {
-                continue;
-            }
-            out.push(entry.shadow.take().expect("the copy just checked"));
-        }
-        out
+        trim_buffers_locked(&mut map.entries, now, secs)
     };
     if !dropped.is_empty() {
         tracing::debug!(
@@ -6251,7 +6332,16 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
             return Some(made);
         }
     }
+    // A copy made past the budget trims the lone ones at once, as a
+    // window made does ([`loose`]); the clone held here keeps this one.
+    let trimmed = trim_buffers_locked(
+        &mut map.entries,
+        SUBMISSIONS.load(Ordering::Relaxed),
+        now_secs(),
+    );
     drop(map);
+    // Dropped with the lock released: a `Shadow` frees a GPU resource.
+    drop(trimmed);
     made.note_lookup(address, end);
     carded(&made);
     if len >= 16 << 20 {
@@ -6556,9 +6646,17 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let made = Arc::new(Shadow::new(buffer, data, gpu, start, len, None));
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    // The first one made stays.
+    // The first one made stays (the clone held here keeps it lone no
+    // longer, so the trim below leaves it be).
     let shadow = map.entry((start, len)).or_insert(made).clone();
+    // A window made past the budget trims the lone ones at once: between
+    // two sweeps (64 submissions) a world that streams its lookups makes
+    // windows faster than the sweeps come, and the overshoot is the
+    // commit that pages a 16 GiB host ([`evict_cold`]).
+    let trimmed = trim_loose_locked(&mut map, SUBMISSIONS.load(Ordering::Relaxed), now_secs());
     drop(map);
+    // Dropped with the lock released: a `Shadow` frees a GPU resource.
+    drop(trimmed);
     shadow.note_lookup(address, end);
     tracing::debug!(
         start = format_args!("{start:#x}"),
@@ -7285,6 +7383,251 @@ mod tests {
                 "trimmed once time-cold"
             );
         });
+    }
+
+    /// A window made past the budget trims the lone ones at once, without
+    /// waiting for a sweep ([`loose`]): between two sweeps a world that
+    /// streams its lookups makes windows faster than the sweeps come. In a
+    /// process of its own: the budget, the window size and the cold tests
+    /// are read once, and [`LOOSE`] is shared.
+    #[test]
+    fn a_window_made_past_the_budget_trims_the_lone_ones() {
+        let test = "shadow::tests::a_window_made_past_the_budget_trims_the_lone_ones";
+        alone_with(
+            test,
+            &[
+                ("XTP_LOOSE_BUDGET_MB", "4"),
+                ("XTP_SHADOW_WINDOW_KIB", "256"),
+                ("XTP_SHADOW_COLD_FRAMES", "0"),
+                ("XTP_SHADOW_COLD_SECS", "0"),
+            ],
+            || {
+                let Some(_gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                assert_eq!(loose_budget(), 4 << 20, "the budget of the test");
+                assert_eq!(window(), 256 << 10, "the window size of the test");
+                let sweeps = SUBMISSIONS.load(Ordering::Relaxed) / SWEEP_EVERY;
+                for _ in 0..20 {
+                    let base = watched(PAGE) as u64;
+                    // Made and let go: lone as soon as the trim looks.
+                    drop(find(base + 0x40, 0x40).expect("a window copy"));
+                    let held = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+                    let bytes: u64 = held.values().map(|s| s.len).sum();
+                    // The window made last was not lone while the trim ran
+                    // (the clone of `find` held it): one window over the
+                    // budget besides the lone ones, no more.
+                    assert!(
+                        bytes <= loose_budget() + window(),
+                        "{bytes} bytes of lone windows past the budget"
+                    );
+                }
+                assert_eq!(
+                    SUBMISSIONS.load(Ordering::Relaxed) / SWEEP_EVERY,
+                    sweeps,
+                    "the trim came with the windows made, not a sweep"
+                );
+                // The sweep settles what the windows made left: the lone
+                // ones alone within the budget.
+                evict_cold(SUBMISSIONS.load(Ordering::Relaxed));
+                let bytes: u64 = LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .map(|s| s.len)
+                    .sum();
+                assert!(bytes <= loose_budget(), "{bytes} bytes past the budget");
+            },
+        );
+    }
+
+    /// A window a flight holds does not spend the budget of the lone ones:
+    /// the budget counts what a sweep could free, so a pinned window over
+    /// it does not churn every lone window the world looked up at (they
+    /// were copied again, and read title memory again, for nothing). In a
+    /// process of its own, for the settings read once.
+    #[test]
+    fn a_pinned_window_does_not_spend_the_budget_of_the_lone_ones() {
+        let test = "shadow::tests::a_pinned_window_does_not_spend_the_budget_of_the_lone_ones";
+        alone_with(
+            test,
+            &[
+                ("XTP_LOOSE_BUDGET_MB", "1"),
+                ("XTP_SHADOW_WINDOW_KIB", "256"),
+                ("XTP_SHADOW_COLD_FRAMES", "0"),
+                ("XTP_SHADOW_COLD_SECS", "0"),
+            ],
+            || {
+                let Some(_gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                let mut keys = Vec::new();
+                let mut held = Vec::new();
+                for _ in 0..5 {
+                    let base = watched(PAGE) as u64;
+                    let shadow = find(base + 0x40, 0x40).expect("a window copy");
+                    keys.push((shadow.start, shadow.len));
+                    held.push(shadow);
+                }
+                // The last made is the lone one (warm: looked up at its
+                // making, and the coldest of them, so the trims below are
+                // not a tie); the other four are pinned.
+                let lone = keys.pop().expect("a window");
+                let lone_shadow = held.pop().expect("the lone window's copy");
+                let secs = now_secs();
+                lone_shadow.cold_at.store(secs, Ordering::Relaxed);
+                drop(lone_shadow);
+                for (i, shadow) in held.iter().enumerate() {
+                    shadow.cold_at.store(secs + 1 + i as u64, Ordering::Relaxed);
+                }
+                // Five windows of 256 KiB are past the 1 MiB budget; the
+                // pinned ones cannot go, and the lone one is warm.
+                evict_cold(SUBMISSIONS.load(Ordering::Relaxed).max(1));
+                {
+                    let held = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+                    assert!(
+                        held.contains_key(&lone),
+                        "the lone window stayed: the pinned ones do not spend its budget"
+                    );
+                    assert_eq!(held.len(), 5, "nothing went");
+                }
+                // Lone themselves, the five are past the budget: the least
+                // recently touched go until within it.
+                drop(held);
+                evict_cold(SUBMISSIONS.load(Ordering::Relaxed).max(1));
+                let held = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+                let bytes: u64 = held.values().map(|s| s.len).sum();
+                assert!(bytes <= loose_budget(), "{bytes} bytes past the budget");
+                assert!(
+                    !held.contains_key(&lone),
+                    "the least recently touched went first"
+                );
+            },
+        );
+    }
+
+    /// The time test alone sweeps: `XTP_SHADOW_COLD_FRAMES=0` with
+    /// `XTP_SHADOW_COLD_SECS` set evicts the windows the seconds ask for
+    /// (before, the submission count's `0` turned the sweeps off
+    /// altogether). In a process of its own, for the settings read once.
+    #[test]
+    fn the_time_test_alone_sweeps() {
+        let test = "shadow::tests::the_time_test_alone_sweeps";
+        alone_with(
+            test,
+            &[
+                ("XTP_SHADOW_COLD_FRAMES", "0"),
+                ("XTP_SHADOW_COLD_SECS", "5"),
+            ],
+            || {
+                let Some(_gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                assert_eq!(cold_frames(), 0, "the submission count's test is off");
+                let base = watched(PAGE) as u64;
+                let shadow = find(base + 0x40, 0x40).expect("a window copy");
+                let key = (shadow.start, shadow.len);
+                drop(shadow);
+                std::thread::sleep(std::time::Duration::from_secs(MIN_COLD_SECS + 1));
+                evict_cold(SUBMISSIONS.load(Ordering::Relaxed));
+                assert!(
+                    !LOOSE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&key),
+                    "dropped once past its coldness by time"
+                );
+            },
+        );
+    }
+
+    /// Past the buffer copies' budget ([`buffer_budget`]), the least
+    /// recently touched lone copies go however warm they are, at the sweep
+    /// and at every copy made; a copy a flight holds does not spend the
+    /// budget of the lone ones. In a process of its own, for the settings
+    /// read once.
+    #[test]
+    fn the_buffer_budget_trims_the_least_recently_touched_copies() {
+        let test = "shadow::tests::the_buffer_budget_trims_the_least_recently_touched_copies";
+        alone_with(
+            test,
+            &[
+                ("XTP_BUFFER_BUDGET_MB", "1"),
+                ("XTP_SHADOW_COLD_FRAMES", "0"),
+                ("XTP_SHADOW_COLD_SECS", "0"),
+            ],
+            || {
+                let Some(_gpu) = crate::testgpu::device(test) else {
+                    return;
+                };
+                assert_eq!(buffer_budget(), 1 << 20, "the budget of the test");
+                let mib = 1 << 20;
+                let bases: Vec<u64> = (0..3).map(|_| watched(4 * PAGE) as u64).collect();
+                for &base in &bases {
+                    register(base as usize, base, mib as u64);
+                }
+                let copy_of = |which: usize| find(bases[which], mib as u64).expect("a buffer copy");
+                // A lone copy of 1 MiB, under the budget.
+                drop(copy_of(0));
+                // A pinned one: the lone copy stays, though the two are
+                // past the budget together (the pinned one is not the
+                // sweep's to free).
+                let pinned = copy_of(1);
+                evict_cold_buffers(SUBMISSIONS.load(Ordering::Relaxed).max(1));
+                assert!(
+                    buffers()
+                        .entries
+                        .values()
+                        .filter_map(|e| e.shadow.as_ref())
+                        .count()
+                        == 2,
+                    "both stayed: a pinned copy does not spend the budget of a lone one"
+                );
+                // Lone themselves, the two are past the budget: the least
+                // recently touched goes.
+                let secs = now_secs();
+                buffers()
+                    .entries
+                    .values()
+                    .filter_map(|e| e.shadow.as_ref())
+                    .for_each(|s| s.cold_at.store(secs, Ordering::Relaxed));
+                pinned.cold_at.store(secs + 1, Ordering::Relaxed);
+                drop(pinned);
+                evict_cold_buffers(SUBMISSIONS.load(Ordering::Relaxed).max(1));
+                assert!(
+                    buffers()
+                        .entries
+                        .values()
+                        .filter_map(|e| e.shadow.as_ref())
+                        .count()
+                        == 1,
+                    "one copy within the budget"
+                );
+                // A copy made past the budget trims the lone ones at once:
+                // the third's making leaves one lone copy over it.
+                let third = copy_of(2);
+                assert!(
+                    buffers()
+                        .entries
+                        .values()
+                        .filter_map(|e| e.shadow.as_ref())
+                        .count()
+                        == 2,
+                    "the copy made and one lone one"
+                );
+                drop(third);
+                evict_cold_buffers(SUBMISSIONS.load(Ordering::Relaxed).max(1));
+                assert!(
+                    buffers()
+                        .entries
+                        .values()
+                        .filter_map(|e| e.shadow.as_ref())
+                        .count()
+                        == 1,
+                    "back within the budget once the sweep sees them lone"
+                );
+            },
+        );
     }
 
     /// A fresh copy of a registered buffer is not trimmed while warm: the
