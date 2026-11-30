@@ -2047,10 +2047,12 @@ fn release_waiting(now: std::time::Instant, grace: std::time::Duration) {
     }
 }
 
-/// Give back expired placed views even if streaming stops remapping memory.
+/// Give back expired placed views even if streaming stops remapping memory,
+/// and, under host memory pressure, placed views past their address's copy.
 #[cfg(windows)]
 pub(crate) fn reap_placed_views() {
     release_waiting(std::time::Instant::now(), GRACE);
+    trim_placed_views();
 }
 
 #[cfg(windows)]
@@ -2064,10 +2066,105 @@ pub(crate) fn log_placed_views() {
         retiring,
         unmapped = UNMAPPED_VIEWS.load(Relaxed),
         invalidated = INVALIDATED_VIEWS.load(Relaxed),
+        trimmed = TRIMMED_VIEWS.load(Relaxed),
         same_address,
         shared,
         "placed texture views"
     );
+}
+
+/// Placed views dropped under host memory pressure since the start.
+#[cfg(windows)]
+static TRIMMED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// At most one trim of the placed views every [`RECLAIM_MS`], the pace the
+/// parked memory is reclaimed at (`crate::host`).
+#[cfg(windows)]
+const TRIM_MS: u64 = crate::host::pressure::RECLAIM_MS;
+
+/// Whether a trim may run at `now` when the next one is due at `next`: one
+/// every [`TRIM_MS`] at most, so a stream of submissions does not scan the
+/// views' map again and again.
+#[cfg(windows)]
+fn trim_due(now: u64, next: u64) -> bool {
+    now >= next
+}
+
+/// Under host memory pressure ([`crate::host::pressure::pressured`]), drops
+/// placed views whose host copy no longer shows the GPU-written texture
+/// their address holds now: the next lookup there replaces them anyway
+/// ([`texture_lookup_with`]), so dropping them early only moves the release
+/// of their memory from the title's next draw to now (a caller's handle
+/// stays alive [`GRACE`], as for a replaced view). A view of memory the
+/// title rewrote in place keeps showing what the GPU drew (the console's
+/// semantics), and one whose copy is still current at its address stays. At
+/// most one trim every [`TRIM_MS`]. Returns how many were dropped.
+#[cfg(windows)]
+pub(crate) fn trim_placed_views() -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::host::pressure::pressured() {
+        return 0;
+    }
+    static NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT_MS.load(Relaxed);
+    if !trim_due(now, next)
+        || NEXT_MS
+            .compare_exchange(next, now.saturating_add(TRIM_MS), Relaxed, Relaxed)
+            .is_err()
+    {
+        return 0;
+    }
+    trim_stale_placed_views(alias::changes())
+}
+
+/// The trim [`trim_placed_views`] throttles: the placed views the live
+/// GPU-written texture at their address no longer matches, the same
+/// staleness [`texture_lookup_with`] judges, and none of them still being
+/// made. Returns how many were dropped.
+#[cfg(windows)]
+fn trim_stale_placed_views(changes: u64) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (gone, bytes) = {
+        let mut map = placed_textures();
+        let stale: Vec<_> = map
+            .iter()
+            .filter(|(_, view)| {
+                view.building == 0
+                    && view.changes != changes
+                    && view.resource.is_some_and(|made| {
+                        // SAFETY: the map keeps the resource alive.
+                        let r = resource(made as This);
+                        !alias::current(r.data() as u64, &r.desc).is_some_and(|now| {
+                            r.host.as_ref().is_some_and(|c| Arc::ptr_eq(c, &now))
+                        })
+                    })
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        let mut gone = Vec::new();
+        let mut bytes = 0u64;
+        for key in stale {
+            if let Some(view) = map.remove(&key)
+                && let Some(made) = view.resource
+            {
+                bytes += view.len;
+                gone.push(made);
+            }
+        }
+        (gone, bytes)
+    };
+    let n = gone.len();
+    if n > 0 {
+        TRIMMED_VIEWS.fetch_add(n as u64, Relaxed);
+        tracing::info!(
+            textures = n,
+            mib = bytes >> 20,
+            "placed views past their address's copy dropped under host memory pressure"
+        );
+        release_later(gone);
+    }
+    n
 }
 
 #[cfg(windows)]
@@ -5347,5 +5444,101 @@ mod tests {
             );
         }
         assert_eq!(slot::<Release>(r, 0x10)(r), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_trim_runs_at_most_one_every_reclaim_ms() {
+        assert!(trim_due(0, 0));
+        assert!(!trim_due(0, 1));
+        assert!(!trim_due(TRIM_MS - 1, TRIM_MS));
+        assert!(trim_due(TRIM_MS, TRIM_MS));
+        assert!(trim_due(TRIM_MS + 1, TRIM_MS));
+    }
+
+    /// Under pressure a placed view whose copy the GPU-written texture at
+    /// its address no longer holds is dropped, and the next use makes a new
+    /// one over the copy the address holds now.
+    #[cfg(windows)]
+    #[test]
+    fn a_trim_drops_views_past_their_addresss_copy() {
+        let test = "resource::tests::a_trim_drops_views_past_their_addresss_copy";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let mut held = Vec::new();
+        let memory = fresh_memory(&mut held);
+        let address = memory.address();
+        let plain = texture(16, 16, 28, 1);
+        let target_desc = ResourceDesc { flags: 1, ..plain };
+        let target = at(address, &target_desc);
+        let view = words(&plain, [0, 0]);
+        let shown = resident_view(address, &view);
+        assert!(same_copy(shown, target));
+        // A GPU-written texture of the same shape takes the address over:
+        // the view's copy is no longer the one the address holds, and its
+        // next use would replace it.
+        assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+        let next = at(address, &target_desc);
+        assert!(placed_textures().contains_key(&(address, view)));
+        assert!(
+            trim_stale_placed_views(alias::changes()) > 0,
+            "the stale view went"
+        );
+        assert!(!placed_textures().contains_key(&(address, view)));
+        release_views_at(address);
+        // The next lookup makes a new view over the copy the address holds.
+        let now = resident_view(address, &view);
+        assert!(same_copy(now, next));
+        memory_remapped(address as usize, KIB_64 as usize);
+        release_views_at(address);
+        assert_eq!(slot::<Release>(next, 0x10)(next), 0);
+    }
+
+    /// A view whose copy is still the one its address's GPU-written texture
+    /// holds (and one of memory the title rewrote in place) stays, whatever
+    /// the registry did elsewhere.
+    #[cfg(windows)]
+    #[test]
+    fn a_trim_keeps_a_view_whose_copy_is_still_current() {
+        let test = "resource::tests::a_trim_keeps_a_view_whose_copy_is_still_current";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let mut held = Vec::new();
+        let memory = fresh_memory(&mut held);
+        let address = memory.address();
+        let plain = texture(16, 16, 28, 1);
+        let target = at(address, &ResourceDesc { flags: 1, ..plain });
+        let view = words(&plain, [0, 0]);
+        let shown = resident_view(address, &view);
+        assert!(same_copy(shown, target));
+        // The registry changes elsewhere: a GPU-written texture comes and
+        // goes at another address. The view's copy is still current at its
+        // own address, so the trim keeps it.
+        let mut also = Vec::new();
+        let other_memory = fresh_memory(&mut also);
+        held.append(&mut also);
+        let other = at(other_memory.address(), &ResourceDesc { flags: 1, ..plain });
+        let view_changes = placed_textures()
+            .get(&(address, view))
+            .map(|v| v.changes)
+            .expect("the view is in the map");
+        assert_ne!(
+            alias::changes(),
+            view_changes,
+            "the registry changed elsewhere"
+        );
+        let _ = trim_stale_placed_views(alias::changes());
+        assert!(placed_textures().contains_key(&(address, view)));
+        assert_eq!(
+            texture_at(address, &view),
+            Some(shown),
+            "kept: its copy is still the address's"
+        );
+        memory_remapped(address as usize, KIB_64 as usize);
+        release_views_at(address);
+        assert_eq!(slot::<Release>(other, 0x10)(other), 0);
+        assert_eq!(slot::<Release>(target, 0x10)(target), 0);
     }
 }
