@@ -93,10 +93,10 @@
 //!   `XTP_LIBRARY_TRIM=0` skips working-set trimming.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -786,22 +786,57 @@ pub(crate) fn without_loading<R>(make: impl FnOnce() -> R) -> R {
 
 // SAFETY: D3D12 objects are free-threaded. The library synchronises its
 // calls itself but for loads of one pipeline, which the name locks
-// ([`NAMES`]) keep apart, and serialising is made with the library's write
+// ([`NameLock`]) keep apart, and serialising is made with the library's write
 // lock held, alone.
 unsafe impl Send for Library {}
 // SAFETY: as above.
 unsafe impl Sync for Library {}
 
-/// Locks by a pipeline's name: one thread at a time loads or stores a
-/// pipeline of a name (one of these locks: a few names share one).
-static NAMES: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+/// Locks by exact name, including all of its alternate slots. A worker can
+/// keep its lock across compilation without holding up other names or saves.
+static NAMES: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
 
-/// The name lock of `name`.
-fn name_lock(name: &str) -> &'static Mutex<()> {
-    let h = name.bytes().fold(0usize, |h, b| {
-        h.wrapping_mul(31).wrapping_add(usize::from(b))
-    });
-    &NAMES[h % NAMES.len()]
+struct NameLock<'a> {
+    name: &'a str,
+    lock: Option<Arc<Mutex<()>>>,
+}
+
+impl<'a> NameLock<'a> {
+    fn new(name: &'a str) -> Self {
+        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = match names.get(name) {
+            Some(lock) => lock.clone(),
+            None => {
+                let lock = Arc::default();
+                names.insert(name.to_owned(), Arc::clone(&lock));
+                lock
+            }
+        };
+        Self {
+            name,
+            lock: Some(lock),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for NameLock<'_> {
+    fn drop(&mut self) {
+        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        // One reference in the map and one here. Acquiring a new reference
+        // and dropping this one both take the map lock.
+        let lock = self.lock.take().unwrap();
+        if Arc::strong_count(&lock) == 2 {
+            names.remove(self.name);
+        }
+    }
 }
 
 /// The one library file of before generations per translator, and its
@@ -1394,6 +1429,11 @@ fn found_in(
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<(ID3D12PipelineState, Source)> {
+    let since = |t: std::time::Instant| t.elapsed().as_micros() as u64;
+    let asked = std::time::Instant::now();
+    let gate = NameLock::new(name);
+    let _name = gate.lock();
+    LOCK_US.fetch_add(since(asked), Ordering::Relaxed);
     if SKIP.get()
         && let Some(stand_in) = STAND_IN.get()
         && library
@@ -1405,21 +1445,17 @@ fn found_in(
         KNOWN.fetch_add(1, Ordering::Relaxed);
         return Ok((stand_in.0.clone(), Source::Known));
     }
-    let slots: Vec<(String, HSTRING)> = (0..SLOTS)
-        .map(|k| {
-            let name = slot(name, k);
-            let wide = HSTRING::from(&name);
-            (name, wide)
-        })
-        .collect();
-    let since = |t: std::time::Instant| t.elapsed().as_micros() as u64;
-    // The name's lock, then the library's (a save takes it alone).
+    let slots: [(String, HSTRING); SLOTS] = std::array::from_fn(|k| {
+        let name = slot(name, k);
+        let wide = HSTRING::from(&name);
+        (name, wide)
+    });
+    // The name's lock is held before the library's (a save takes it alone).
     let take = || {
         let asked = std::time::Instant::now();
-        let held = name_lock(name).lock().unwrap_or_else(|e| e.into_inner());
         let l = library.read().unwrap_or_else(|e| e.into_inner());
         LOCK_US.fetch_add(since(asked), Ordering::Relaxed);
-        (held, l)
+        l
     };
     // The slots worth a load in a library of `names`: those it holds, or
     // all of them when `names` may miss some (a library read without its
@@ -1433,7 +1469,7 @@ fn found_in(
     // descriptions', and a store goes past them ([`Library::store`]).
     let mut failed = [false; SLOTS];
     let loaded = {
-        let (_name, l) = take();
+        let l = take();
         let started = std::time::Instant::now();
         let mut loaded = None;
         let ours = tried(Some(&l.names()));
@@ -1478,10 +1514,11 @@ fn found_in(
         keep_stand_in(&found.0);
         return Ok(found);
     }
-    // Compiled outside the locks: compiles take up to seconds.
+    // Compiles take up to seconds. Hold only this name so a second request
+    // can load the result once it has been stored.
     let pso = create()?;
     MADE.fetch_add(1, Ordering::Relaxed);
-    let (_name, l) = take();
+    let l = take();
     l.store(&slots, &failed, &pso);
     keep_stand_in(&pso);
     Ok((pso, Source::Made))
@@ -2019,6 +2056,16 @@ mod tests {
 
     /// `k`'s pipeline named `name` in `library`, and where it came from.
     fn ask(library: &RwLock<Library>, device: &ID3D12Device, k: &Kernel, name: &str) -> Source {
+        ask_with(library, device, k, name, || {})
+    }
+
+    fn ask_with(
+        library: &RwLock<Library>,
+        device: &ID3D12Device,
+        k: &Kernel,
+        name: &str,
+        before_create: impl FnOnce(),
+    ) -> Source {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: a copy of a live root signature, not released by the
             // description.
@@ -2034,11 +2081,65 @@ mod tests {
             name,
             // SAFETY: the description points at live data.
             |l, name| unsafe { l.LoadComputePipeline(name, &desc) },
-            // SAFETY: as above.
-            || unsafe { device.CreateComputePipelineState(&desc) },
+            || {
+                before_create();
+                // SAFETY: the description points at live data.
+                unsafe { device.CreateComputePipelineState(&desc) }
+            },
         )
         .unwrap()
         .1
+    }
+
+    #[test]
+    fn concurrent_misses_compile_once_per_name() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let test = "pipeline::library::tests::concurrent_misses_compile_once_per_name";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let device = host.device.cast::<ID3D12Device1>().unwrap();
+        let library = RwLock::new(open(&device, Blob::None, None).unwrap());
+        let k = kernel(&host.device, 3);
+        let name = "17c3e5a9f801daed4f47494670a54d27";
+        let independent = "94291ce380898c6c7fd82c9525901dbe";
+        let timeout = Duration::from_secs(10);
+        let (entered, receive) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        std::thread::scope(|s| {
+            let ask = |name| ask(&library, &host.device, &k, name);
+            let (library, k) = (&library, &k);
+            let first = s.spawn(move || {
+                ask_with(library, &host.device, k, name, || {
+                    entered.send(()).unwrap();
+                    held.recv_timeout(timeout).unwrap();
+                })
+            });
+            receive.recv_timeout(timeout).unwrap();
+            let second = s.spawn(move || ask(name));
+            let until = Instant::now() + timeout;
+            loop {
+                let attached = NAMES
+                    .lock()
+                    .unwrap()
+                    .get(name)
+                    .is_some_and(|lock| Arc::strong_count(lock) == 3);
+                if attached {
+                    break;
+                }
+                assert!(Instant::now() < until, "second request never joined");
+                std::thread::yield_now();
+            }
+            assert_eq!(ask(independent), Source::Made);
+            release.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Source::Made);
+            assert_eq!(second.join().unwrap(), Source::Library);
+        });
+        assert_eq!(library.read().unwrap().added.load(Ordering::Relaxed), 2);
+        assert!(!NAMES.lock().unwrap().contains_key(name));
     }
 
     /// A save that fails leaves the library's pipelines to save: the next

@@ -23,8 +23,9 @@
 //! the Series S world dropped 566 to 1,122 draws a frame "being made" while
 //! slow programs held most of the workers (docs/analysis/drops.md, §5.3).
 //! The idea is OpenScarlett's (a lane for heavy pipelines), written again
-//! here. Each pool makes its pipelines first use first, then those started
-//! early, and no title thread waits for a heavy one.
+//! here. Each pool serves configured priorities first, then recurring
+//! misses, first uses and early guesses. Title threads skip waits for
+//! heavy pipelines.
 //!
 //! shortcut: a pass the title runs only once and whose pipeline takes
 //! longer than the budget is lost; `XTP_PIPELINE_WAIT_MS` raises it.
@@ -47,9 +48,10 @@ pub(crate) struct Pending {
     priority: bool,
     /// Compute shader that traces or resolves BVH hits without an admitted builder.
     rt_without_bvh: Option<&'static str>,
-    /// [`IDLE`], [`EARLY`], [`URGENT`], [`PRIORITY`] or [`MAKING`]: the queue
+    /// [`IDLE`], [`EARLY`], [`URGENT`], [`HOT`], [`PRIORITY`] or [`MAKING`]: the queue
     /// it was handed to last, or taken out of it. Changed under the queues' lock.
     queued: AtomicU8,
+    misses: AtomicU8,
     /// [`CHEAP`] or [`HEAVY`]: the pool it was handed to last, which makes
     /// it. Changed under the queues' lock.
     pool: AtomicU8,
@@ -79,15 +81,15 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
-/// Not queued yet; queued as started early; queued for a first use; queued
-/// as a configured priority pipeline; taken by the worker that makes it
-/// (VIctory #546: a pipeline is never handed to a second worker, which would
-/// wait on the first's compile).
+/// Queue states rise in priority until a worker takes the entry. The
+/// final state prevents a second worker from waiting on the same compile.
 const IDLE: u8 = 0;
 const EARLY: u8 = 1;
 const URGENT: u8 = 2;
-const PRIORITY: u8 = 3;
-const MAKING: u8 = 4;
+const HOT: u8 = 3;
+const PRIORITY: u8 = 4;
+const MAKING: u8 = 5;
+const HOT_MISSES: u8 = 4;
 
 /// Sorted 64-bit shader hashes configured via [`configure_priority_pipelines`].
 static PRIORITY_SHADERS: OnceLock<Vec<u64>> = OnceLock::new();
@@ -208,6 +210,7 @@ impl Pending {
             priority,
             rt_without_bvh,
             queued: AtomicU8::new(IDLE),
+            misses: AtomicU8::new(0),
             pool: AtomicU8::new(CHEAP as u8),
             made: OnceLock::new(),
             done: (Mutex::new(()), Condvar::new()),
@@ -308,6 +311,19 @@ impl Pending {
 
     fn pool_name(&self) -> &'static str {
         POOL_NAMES[self.pool()]
+    }
+
+    /// Promote an outstanding first use once it has cost several draws or
+    /// dispatches. Cap the counter even if recorders observe the threshold
+    /// concurrently, before one of them acquires the queue lock.
+    fn missed(&self) -> bool {
+        self.queued.load(Ordering::Relaxed) == URGENT
+            && self
+                .misses
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |misses| {
+                    (misses < HOT_MISSES).then(|| misses + 1)
+                })
+                == Ok(HOT_MISSES - 1)
     }
 }
 
@@ -590,11 +606,12 @@ fn wait_with_cap(p: &Pending, frames: &Frame, frame: u64, budget: Budget, cap_us
     frames.add(kind, waited);
 }
 
-/// One pool's pipelines: configured priority pipelines first, then first uses,
+/// One pool's pipelines: configured priorities, recurring misses, first uses,
 /// then those started early. A pipeline promoted to a higher lane stays in
 /// earlier queues as a stale entry and is passed over once its state advances.
 struct Queues {
     priority: VecDeque<Arc<Pending>>,
+    hot: VecDeque<Arc<Pending>>,
     urgent: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Being made by the pool's workers.
@@ -608,6 +625,7 @@ impl Queues {
     const fn new() -> Queues {
         Queues {
             priority: VecDeque::new(),
+            hot: VecDeque::new(),
             urgent: VecDeque::new(),
             early: VecDeque::new(),
             making: Vec::new(),
@@ -615,9 +633,8 @@ impl Queues {
         }
     }
 
-    /// Queues `p` as `how` ([`EARLY`], [`URGENT`] or [`PRIORITY`]) unless it
-    /// is queued that way already, or taken: whether it was not queued before,
-    /// or `None` if nothing changed.
+    /// Queues `p` as `how` if it advances the state. Returns whether this
+    /// was the first enqueue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, how: u8) -> Option<bool> {
         let was = p.queued.load(Ordering::Relaxed);
         if was >= how {
@@ -626,6 +643,7 @@ impl Queues {
         p.queued.store(how, Ordering::Relaxed);
         match how {
             PRIORITY => self.priority.push_back(p.clone()),
+            HOT => self.hot.push_back(p.clone()),
             URGENT => self.urgent.push_back(p.clone()),
             _ => self.early.push_back(p.clone()),
         }
@@ -633,20 +651,21 @@ impl Queues {
     }
 
     /// The next pipeline to make, taken ([`MAKING`]) and listed as being
-    /// made: configured priority pipelines first, then first uses, then early
-    /// ones, skipping any that would wait for another worker of the pool. Two
-    /// pipelines of one program would: the second worker would wait for the
+    /// made in lane order, skipping any that would wait for another worker
+    /// of the pool. With two pipelines of one program, a worker would wait for the
     /// first one's translation, which takes up to 38 s for a heavy program
     /// ([`waits_for`]). Those passed over keep their place.
     fn pop(&mut self) -> Option<Arc<Pending>> {
         let Queues {
             priority,
+            hot,
             urgent,
             early,
             making,
             passed,
         } = self;
         let p = take(priority, making, Some(PRIORITY), passed)
+            .or_else(|| take(hot, making, Some(HOT), passed))
             .or_else(|| take(urgent, making, Some(URGENT), passed))
             .or_else(|| take(early, making, Some(EARLY), passed))?;
         p.queued.store(MAKING, Ordering::Relaxed);
@@ -837,6 +856,9 @@ impl Pools {
                 self.counts[p.pool()]
                     .unready
                     .fetch_add(1, Ordering::Relaxed);
+                if p.missed() {
+                    self.start(p, HOT);
+                }
             }
         }
         let made = p.made.get()?.as_ref();
@@ -1332,6 +1354,31 @@ mod tests {
         assert_eq!(queues.making.len(), 3, "all three being made");
         assert!(!queues.made(&used), "nothing passed over");
         assert_eq!(queues.making.len(), 2);
+    }
+
+    #[test]
+    fn repeated_misses_pass_first_uses_and_keep_configured_priority() {
+        let pending = || Arc::new(Pending::new(Vec::new(), None, None));
+        let (early, first, repeated, priority) = (pending(), pending(), pending(), pending());
+        let mut queues = Queues::new();
+        queues.push(&early, EARLY);
+        queues.push(&first, URGENT);
+        queues.push(&repeated, URGENT);
+        queues.push(&priority, PRIORITY);
+
+        for _ in 1..HOT_MISSES {
+            assert!(!repeated.missed());
+        }
+        assert!(repeated.missed());
+        assert!(!repeated.missed(), "the threshold is claimed once");
+        assert_eq!(queues.push(&repeated, HOT), Some(false), "already counted");
+        assert!(!priority.missed());
+
+        for expected in [&priority, &repeated, &first, &early] {
+            assert!(Arc::ptr_eq(&queues.pop().unwrap(), expected));
+        }
+        assert!(queues.pop().is_none(), "the old urgent entry is skipped");
+        assert!(!first.missed(), "a worker already has it");
     }
 
     /// A pipeline is heavy when one of its console programs is 48 KiB or
