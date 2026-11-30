@@ -1,10 +1,12 @@
 //! CPU-only source descriptors for repeated views of a host buffer.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::WordHasher;
 use crate::shadow::Shadow;
 
 const KIND: D3D12_DESCRIPTOR_HEAP_TYPE = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -46,7 +48,7 @@ struct Set(Vec<Entry>);
 
 impl Set {
     /// Most recently used last. The caller initializes a miss before it
-    /// releases the shard lock.
+    /// releases the set's lock.
     fn slot(&mut self, owner: &Arc<Shadow>, shape: Shape) -> (usize, bool) {
         let entries = &mut self.0;
         if let Some(i) = entries
@@ -106,19 +108,25 @@ impl CpuHeap {
 
 struct Shard {
     heap: CpuHeap,
-    sets: [Set; SETS],
-    hits: u64,
-    misses: u64,
+    /// One lock per set, not one for the whole shard: a write takes its
+    /// set's alone, so the sets of a shard do not wait for each other (the
+    /// mirror's workers and the recording's draws take tens of thousands
+    /// of views a frame, spread over the sets of all shards). A miss's
+    /// source is created and the copy out of it made under the set's lock
+    /// as before, so a hit finds its source made.
+    sets: Box<[Mutex<Set>; SETS]>,
+    /// Hit and miss counts, lock-free ([`take_counts`] resets them).
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
-static CACHE: [OnceLock<Option<Mutex<Shard>>>; SHARDS] = [const { OnceLock::new() }; SHARDS];
+static CACHE: [OnceLock<Option<Shard>>; SHARDS] = [const { OnceLock::new() }; SHARDS];
 
 pub(super) fn take_counts() -> (u64, u64) {
     let mut counts = (0, 0);
     for shard in CACHE.iter().filter_map(|cell| cell.get()?.as_ref()) {
-        let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
-        counts.0 += std::mem::take(&mut shard.hits);
-        counts.1 += std::mem::take(&mut shard.misses);
+        counts.0 += shard.hits.swap(0, Ordering::Relaxed);
+        counts.1 += shard.misses.swap(0, Ordering::Relaxed);
     }
     counts
 }
@@ -132,27 +140,31 @@ pub(super) fn write(
 ) {
     // The host has one device. Hash the window as well as its owner so the
     // many views of a large buffer can be mirrored by different workers.
-    let mut hash = DefaultHasher::new();
-    (Arc::as_ptr(owner), shape).hash(&mut hash);
-    let hash = hash.finish() as usize;
-    let set = hash / SHARDS % SETS;
+    // WordHasher, not the default SipHash: this runs for every mirrored
+    // buffer view, tens of thousands a frame.
+    let mut hasher = WordHasher::default();
+    (Arc::as_ptr(owner), shape).hash(&mut hasher);
+    let hash = hasher.finish() as usize;
+    let set_index = hash / SHARDS % SETS;
     let Some(shard) = CACHE[hash % SHARDS].get_or_init(|| {
-        Some(Mutex::new(Shard {
+        Some(Shard {
             heap: CpuHeap::new(device, SETS * WAYS)?,
-            sets: std::array::from_fn(|_| Set::default()),
-            hits: 0,
-            misses: 0,
-        }))
+            sets: Box::new(std::array::from_fn(|_| Mutex::new(Set::default()))),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        })
     }) else {
         return create(dst);
     };
-    let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
-    let (slot, hit) = shard.sets[set].slot(owner, shape);
-    let src = shard.heap.at(set * WAYS + slot);
+    let mut set = shard.sets[set_index]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (slot, hit) = set.slot(owner, shape);
+    let src = shard.heap.at(set_index * WAYS + slot);
     if hit {
-        shard.hits += 1;
+        shard.hits.fetch_add(1, Ordering::Relaxed);
     } else {
-        shard.misses += 1;
+        shard.misses.fetch_add(1, Ordering::Relaxed);
         create(src);
     }
     // SAFETY: src is initialized, CPU-only and protected from replacement
@@ -190,6 +202,8 @@ impl Null {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
     #[test]
     fn eviction_and_replacement_preserve_resource_identity() {
         let Some(_gpu) = crate::testgpu::device("buffer_cache::eviction_and_replacement") else {
@@ -211,5 +225,41 @@ mod tests {
         assert!(weak.upgrade().is_none());
         let replacement = crate::testgpu::TitleBuffer::new(4096);
         assert!(!set.slot(&replacement.shadow(), shape(0)).1);
+    }
+
+    /// A write is a miss that creates its source once, the same view again
+    /// a hit that creates nothing, and the counts (lock-free, reset by
+    /// [`take_counts`]) follow.
+    #[test]
+    fn counts_follow_writes_and_a_hit_creates_nothing() {
+        let Some(gpu) = crate::testgpu::device("buffer_cache::counts_follow_writes") else {
+            return;
+        };
+        let buffer = crate::testgpu::TitleBuffer::new(4096);
+        let owner = buffer.shadow();
+        let shape = Shape::Constant(0, 256);
+        // SAFETY: a CPU-only descriptor heap for the test's destination,
+        // living to the end of the test.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            gpu.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: KIND,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+        }
+        .expect("a descriptor heap");
+        // SAFETY: the heap's first descriptor handle, read as CpuHeap does.
+        let dst = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let (hits, misses) = take_counts();
+        let created = AtomicUsize::new(0);
+        write(&gpu.device, &owner, shape, dst, |_| {
+            created.fetch_add(1, Ordering::Relaxed);
+        });
+        write(&gpu.device, &owner, shape, dst, |_| {
+            panic!("a hit must not create its source again");
+        });
+        assert_eq!(created.load(Ordering::Relaxed), 1, "the miss created once");
+        assert_eq!(take_counts(), (hits + 1, misses + 1), "{hits} {misses}");
     }
 }
