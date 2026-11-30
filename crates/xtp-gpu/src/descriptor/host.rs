@@ -74,6 +74,13 @@ pub(crate) struct HostHeap {
     /// The sweeps of [`HostHeap::picked_spans`], and the listing they
     /// return (its [`Made::listing`]).
     picked: Mutex<Sweeps>,
+    /// The frame of the last sweep ([`HostHeap::picked_spans`]), 0 never:
+    /// whether the sweeps ran lately ([`HostHeap::swept_lately`]) is read
+    /// by the sync mirror's rounds without this heap's sweeps lock, which
+    /// [`HostHeap::picked_spans`] holds across the host copies it makes
+    /// (a resource each, which can wait on video memory): a round blocked
+    /// there waited for the whole of one.
+    swept_frame: AtomicU64,
     listed: Arc<Picked>,
     /// View heaps: the title slots holding a view of a texture the title
     /// may fill, for shaders that pick textures by index
@@ -901,12 +908,15 @@ struct QueueOp {
 }
 
 /// What one sync mirror job defers: the texture queue's part of each of its
-/// slots, applied in slot order under one lock at the job's end
+/// slots, and the slots' unreads — the [`Read`] each held at its mirror, to
+/// take out of the listing ([`Listing::remove`]) if it holds it still —
+/// applied in slot order under one lock at the job's end
 /// ([`HostHeap::flush_mirror`]). A draw's mirror ([`HostHeap::mirror`])
 /// applies it at once, as before.
 #[derive(Default)]
 pub(crate) struct MirrorOps {
     queue: Vec<QueueOp>,
+    unread: Vec<(u32, Read)>,
 }
 
 impl Made {
@@ -1047,6 +1057,18 @@ impl Made {
                 .sum()
         }
     }
+
+    /// The metadata of slot `index`, without its [`SlotTextures`] lock
+    /// ([`Made::lock`], whose guard holds that too): a reader of the slot's
+    /// buffers only.
+    fn with_slot_meta<T>(&self, index: u32, f: impl FnOnce(&mut dyn SlotMeta) -> T) -> T {
+        if self.shards.is_empty() {
+            f(&mut *self.meta())
+        } else {
+            let mut shard = self.shard(index);
+            f(&mut *shard)
+        }
+    }
 }
 
 /// Title slot `index` holds no buffer view whose bytes a shader reads:
@@ -1091,6 +1113,15 @@ fn read_slot(
 trait SlotMeta {
     /// Title slot `index` holds no buffer view whose bytes a shader reads.
     fn unread(&mut self, index: u32, listing: &Mutex<Listing>);
+    /// The [`Read`] title slot `index` holds, if any (a deferred
+    /// [`SlotMeta::unread`]'s capture).
+    fn held(&self, index: u32) -> Option<Read>;
+    /// Takes the read of title slot `index` out, if it holds `was` still:
+    /// a draw may have replaced or taken it since a deferred
+    /// [`SlotMeta::unread`] captured it, and the new state is then the
+    /// slot's own ([`SlotMeta::read`]'s or [`SlotMeta::unread`]'s doing).
+    /// The read taken, for the listing.
+    fn give_up(&mut self, index: u32, was: &Read) -> Option<Read>;
     /// Title slot `index` now holds a buffer view whose bytes `viewed` are,
     /// in place of what it held.
     fn read(&mut self, index: u32, viewed: &Viewed, listing: &Mutex<Listing>);
@@ -1102,6 +1133,18 @@ trait SlotMeta {
 impl SlotMeta for MadeMeta {
     fn unread(&mut self, index: u32, listing: &Mutex<Listing>) {
         unread_slot(&mut self.buffers, index, listing);
+    }
+
+    fn held(&self, index: u32) -> Option<Read> {
+        self.buffers.get(&index).cloned()
+    }
+
+    fn give_up(&mut self, index: u32, was: &Read) -> Option<Read> {
+        if self.buffers.get(&index) == Some(was) {
+            self.buffers.remove(&index)
+        } else {
+            None
+        }
     }
 
     fn read(&mut self, index: u32, viewed: &Viewed, listing: &Mutex<Listing>) {
@@ -1121,6 +1164,18 @@ impl SlotMeta for MadeMeta {
 impl SlotMeta for MetaShard {
     fn unread(&mut self, index: u32, listing: &Mutex<Listing>) {
         unread_slot(&mut self.buffers, index, listing);
+    }
+
+    fn held(&self, index: u32) -> Option<Read> {
+        self.buffers.get(&index).cloned()
+    }
+
+    fn give_up(&mut self, index: u32, was: &Read) -> Option<Read> {
+        if self.buffers.get(&index) == Some(was) {
+            self.buffers.remove(&index)
+        } else {
+            None
+        }
     }
 
     fn read(&mut self, index: u32, viewed: &Viewed, listing: &Mutex<Listing>) {
@@ -1201,14 +1256,6 @@ struct Listing {
     changed_at: HashMap<usize, u64>,
     /// Host copies looked at catching up (tests, the sweep's log).
     visits: u64,
-    /// The pages of the runs of the last [`Listing::due_within`] as the
-    /// write watch answered for them ([`Listing::poll_runs`]), and those it
-    /// cannot serve: runs there never skip ([`Listing::held`]).
-    unwatched: Vec<(usize, usize)>,
-    /// Scratch for [`Listing::poll_runs`] and [`Listing::held`], kept
-    /// between calls so a submission's steps allocate nothing for them.
-    pages: Vec<(usize, usize)>,
-    group: Vec<(u64, u64)>,
     /// What submissions were given of it.
     due: Due,
 }
@@ -1322,6 +1369,134 @@ impl Due {
             }
         }
     }
+}
+
+/// A run's order: by host copy, then start, as the submission consumes them.
+fn run_order((copy, from, _): &Span) -> (usize, u64) {
+    (Arc::as_ptr(copy) as usize, *from)
+}
+
+/// The pages of `runs` (each a run of a copy, by title address), whole
+/// pages only — a run ending on a page's end names none past it. A page
+/// too many had the watch answer for memory no run reads, and an
+/// unwatched one there made a copy that holds its runs seem not to, so
+/// that every step of every submission refreshed them for nothing.
+fn run_pages(runs: impl Iterator<Item = (u64, u64)>) -> Vec<(usize, usize)> {
+    runs.filter(|&(from, to)| from < to)
+        .map(|(from, to)| {
+            (
+                from as usize / crate::watch::PAGE,
+                (to as usize).div_ceil(crate::watch::PAGE),
+            )
+        })
+        .collect()
+}
+
+/// Whether the copy holds the bytes of `runs` (one copy's runs, by title
+/// address, ordered) as title memory has them now, one asking of its
+/// staleness ([`Shadow::holds_runs`]) after the write watch was asked for
+/// their pages ([`run_pages`]): refreshing them would copy nothing, and
+/// nothing of theirs is registered as read of the submission
+/// ([`Listing::touches`]), which reads the copy as it is. A copy the
+/// watch cannot serve, or one of whose pages it does not hold, keeps its
+/// runs. `unwatched`: the page ranges the watch cannot serve (of this
+/// same asking): runs there never skip.
+fn held_runs(copy: &Arc<Shadow>, runs: &[(u64, u64)], unwatched: &[(usize, usize)]) -> bool {
+    if !copy.can_batch_poll() {
+        return false;
+    }
+    for &(from, to) in runs {
+        if from >= to {
+            continue;
+        }
+        let (first, last) = (
+            from as usize / crate::watch::PAGE,
+            (to as usize).div_ceil(crate::watch::PAGE),
+        );
+        let i = unwatched.partition_point(|&(_, e)| e <= first);
+        if unwatched.get(i).is_some_and(|&(a, _)| a < last) {
+            return false;
+        }
+    }
+    copy.holds_runs(runs.iter().copied())
+}
+
+/// The runs of `checks` (per host copy, by title address, ordered) the
+/// copies do not already hold as title memory has them now, ordered by
+/// copy, then address: the write watch asked once for the pages of every
+/// run ([`run_pages`], [`crate::watch::poll_merged`]), then each copy
+/// checked once ([`held_runs`]). Runs the copy holds are left out; runs
+/// outside the watch's answer the checks keep.
+type PollChecks = Vec<(Arc<Shadow>, Vec<(u64, u64)>)>;
+
+fn polled_runs(checks: PollChecks) -> Vec<Span> {
+    let pages = run_pages(checks.iter().flat_map(|(_, runs)| runs.iter().copied()));
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    let (_, unwatched) = crate::watch::poll_merged(&pages);
+    checks
+        .into_iter()
+        .filter(|(copy, runs)| !held_runs(copy, runs, &unwatched))
+        .flat_map(|(copy, runs)| {
+            runs.into_iter()
+                .map(move |(from, to)| (copy.clone(), from, to))
+        })
+        .collect()
+}
+
+/// What a step's first phase ([`Listing::due_begin`]) hands its middle
+/// one ([`due_poll_runs`]): the listing's changes at its snapshot, and
+/// the runs to ask the write watch for and check the copies on.
+struct DueAsk {
+    /// The listing's changes at the snapshot; the last phase catches up
+    /// ([`Listing::due_finish`]) what a view added or removed since would
+    /// otherwise lose.
+    changes: u64,
+    runs: DueRuns,
+}
+
+/// The runs of a [`DueAsk`]: every copy's, as they are now (a step's
+/// first of a submission, or after one of its steps wrote title memory),
+/// or only those changed in the listing or touched by a write of the
+/// submission's preparation, by copy, then address, unsorted and
+/// overlapping still (sorted and merged in [`due_poll_runs`]).
+enum DueRuns {
+    All(PollChecks),
+    Touched(Vec<Span>),
+}
+
+/// A step's middle phase ([`Listing::due`], [`PickedStep::due_ranges`]),
+/// with the listing's lock let go: the write watch asked for the pages of
+/// the [`DueAsk`]'s runs ([`polled_runs`]), each copy checked once. The
+/// listing's changes at the snapshot go back with the runs, for the last
+/// phase's catching up.
+fn due_poll_runs(ask: DueAsk) -> (u64, Vec<Span>) {
+    let DueAsk { changes, runs } = ask;
+    let checks = match runs {
+        DueRuns::All(checks) => checks,
+        DueRuns::Touched(mut reads) => {
+            reads.sort_unstable_by_key(run_order);
+            // A run can both change in the listing and overlap a title write.
+            reads.dedup_by(|next, prev| {
+                if Arc::ptr_eq(&next.0, &prev.0) && next.1 <= prev.2 {
+                    prev.2 = prev.2.max(next.2);
+                    true
+                } else {
+                    false
+                }
+            });
+            let mut checks: PollChecks = Vec::new();
+            for (copy, from, to) in reads {
+                match checks.last_mut() {
+                    Some((last, runs)) if Arc::ptr_eq(last, &copy) => runs.push((from, to)),
+                    _ => checks.push((copy, vec![(from, to)])),
+                }
+            }
+            checks
+        }
+    };
+    (changes, polled_runs(checks))
 }
 
 /// The views of one host copy in a [`Listing`], which keeps the copy alive
@@ -1484,57 +1659,6 @@ impl Listing {
         }
     }
 
-    /// Asks the write watch once for the pages of `runs` (each a run of a
-    /// copy, by title address), so that asking a copy whether it holds
-    /// them ([`Listing::held`]) reads the journal instead of asking the
-    /// kernel per run or per copy: `poll_merged` sorts and coalesces the
-    /// pages, stamps those it finds written, and keeps the answers for the
-    /// refresh that follows. The pages it cannot serve are kept
-    /// ([`Listing::unwatched`]): runs there never skip.
-    fn poll_runs(&mut self, runs: impl Iterator<Item = (u64, u64)>) {
-        let pages = &mut self.pages;
-        pages.clear();
-        pages.extend(runs.filter(|&(from, to)| from < to).map(|(from, to)| {
-            (
-                from as usize / crate::watch::PAGE,
-                to as usize / crate::watch::PAGE + 1,
-            )
-        }));
-        if pages.is_empty() {
-            self.unwatched.clear();
-            return;
-        }
-        let (_, unwatched) = crate::watch::poll_merged(pages);
-        self.unwatched = unwatched;
-    }
-
-    /// Whether the copy holds the bytes of `runs` (one copy's runs, by
-    /// title address, ordered) as title memory has them now, one asking of
-    /// its staleness ([`Shadow::holds_runs`]) after the write watch was
-    /// asked for their pages ([`Listing::poll_runs`]): refreshing them
-    /// would copy nothing, and the submission reads the copy as it is. A
-    /// copy the watch cannot serve, or one of whose pages it does not
-    /// hold, keeps its runs.
-    fn held(&self, copy: &Arc<Shadow>, runs: &[(u64, u64)]) -> bool {
-        if !copy.can_batch_poll() {
-            return false;
-        }
-        for &(from, to) in runs {
-            if from >= to {
-                continue;
-            }
-            let (first, last) = (
-                from as usize / crate::watch::PAGE,
-                to as usize / crate::watch::PAGE + 1,
-            );
-            let i = self.unwatched.partition_point(|&(_, e)| e <= first);
-            if self.unwatched.get(i).is_some_and(|&(a, _)| a < last) {
-                return false;
-            }
-        }
-        copy.holds_runs(runs.iter().copied())
-    }
-
     /// At a list's step in `submission` ([`PickedStep::due`]), after
     /// `written` steps of its preparation that wrote title memory: the runs
     /// to refresh, and (`writing`: the list's shaders write through slots
@@ -1546,17 +1670,30 @@ impl Listing {
     /// per submission, and those that changed since.
     ///
     /// Runs their copy already holds as title memory has them
-    /// ([`Listing::held`], the write watch asked once for every run's
-    /// pages, then each copy once) are given by neither: refreshing them
-    /// would copy nothing, and nothing of theirs is registered as read of
-    /// the submission ([`Listing::touches`]), which reads the copy as it
-    /// is. A copy the title or a copy-back writes is asked again after, and
-    /// its pages found written ([`Listing::poll_runs`]).
+    /// ([`held_runs`], the write watch asked once for every run's pages,
+    /// then each copy once) are given by neither: refreshing them would
+    /// copy nothing, and nothing of theirs is registered as read of the
+    /// submission ([`Listing::touches`]), which reads the copy as it is. A
+    /// copy the title or a copy-back writes is asked again after, and its
+    /// pages found written ([`run_pages`]).
+    ///
+    /// The asking and the checks run with the listing's lock let go
+    /// ([`Listing::due_begin`], [`due_poll_runs`], [`Listing::due_finish`]):
+    /// over a large listing they take tens of ms, and the sync mirror's
+    /// workers need the lock for every slot whose buffer view changed
+    /// ([`SlotMeta::read`]) — a whole mirror round, and with it the
+    /// submission that waits for it, stalled behind one step. A step's
+    /// phases are still exclusive ([`Picked`]'s `steps`), and what a view
+    /// added or removed between them would have lost is caught up at the
+    /// finish ([`Listing::due_finish`]).
     #[cfg(test)]
     fn due(&mut self, submission: u64, written: u64, writing: bool) -> (Vec<Span>, Vec<Span>) {
         self.due_within(submission, written, None, writing)
     }
 
+    /// The step's three phases at once (tests, which call the phases of
+    /// [`PickedStep::due_ranges`] one listing at a time).
+    #[cfg(test)]
     fn due_within(
         &mut self,
         submission: u64,
@@ -1564,6 +1701,20 @@ impl Listing {
         write_ranges: Option<&[(usize, usize)]>,
         writing: bool,
     ) -> (Vec<Span>, Vec<Span>) {
+        let ask = self.due_begin(submission, written, write_ranges);
+        let (changes, reads) = due_poll_runs(ask);
+        self.due_finish(submission, changes, reads, writing)
+    }
+
+    /// A step's first phase ([`Listing::due`], [`PickedStep::due_ranges`]),
+    /// under the listing's lock: what the write watch is asked for and each
+    /// copy checked on outside it ([`DueAsk`]).
+    fn due_begin(
+        &mut self,
+        submission: u64,
+        written: u64,
+        write_ranges: Option<&[(usize, usize)]>,
+    ) -> DueAsk {
         let mut due = std::mem::take(&mut self.due);
         if due.submission != submission {
             due.submission = submission;
@@ -1574,40 +1725,87 @@ impl Listing {
         }
         let written_changed = due.written != written;
         let all = !due.current || (written_changed && write_ranges.is_none());
-        let mut reads = Vec::new();
-        Due::catch_up(self, &mut due.reads, due.seen, false, all, &mut reads);
-        due.seen = self.changes;
-        if all {
+        let ask = if all {
+            let mut out = Vec::new();
+            Due::catch_up(self, &mut due.reads, due.seen, false, true, &mut out);
+            due.seen = self.changes;
             (due.current, due.written) = (true, written);
-            // The write watch asked once for every run's pages, then each
-            // copy once: a copy already holding its runs as title memory
-            // has them is given nothing (refreshing them would copy
-            // nothing; the submission reads the copy as it is).
-            self.poll_runs(
-                due.reads
-                    .values()
-                    .flat_map(|(_, runs)| runs.iter().map(|(&from, &to)| (from, to))),
-            );
-            for (copy, runs) in due.reads.values() {
-                self.group.clear();
-                self.group
-                    .extend(runs.iter().map(|(&from, &to)| (from, to)));
-                if self.held(copy, &self.group) {
-                    continue;
-                }
-                reads.extend(runs.iter().map(|(&from, &to)| (copy.clone(), from, to)));
+            // Every copy's runs, as they are now: what the write watch is
+            // asked for, and each copy checked on, outside this lock. A copy
+            // already holding its runs as title memory has them is given
+            // nothing (refreshing them would copy nothing; the submission
+            // reads the copy as it is).
+            DueAsk {
+                changes: self.changes,
+                runs: DueRuns::All(
+                    due.reads
+                        .values()
+                        .map(|(copy, runs)| {
+                            (
+                                copy.clone(),
+                                runs.iter().map(|(&from, &to)| (from, to)).collect(),
+                            )
+                        })
+                        .collect(),
+                ),
             }
-        } else if written_changed && let Some(ranges) = write_ranges {
-            let from_idx = usize::try_from(due.written)
-                .unwrap_or(ranges.len())
-                .min(ranges.len());
-            due.touched(&ranges[from_idx..], &mut reads);
-            due.written = written;
-        }
-        let order = |(copy, from, _): &Span| (Arc::as_ptr(copy) as usize, *from);
-        if !all {
-            reads.sort_unstable_by_key(order);
-            // A run can both change in the listing and overlap a title write.
+        } else {
+            let mut reads = Vec::new();
+            Due::catch_up(self, &mut due.reads, due.seen, false, false, &mut reads);
+            due.seen = self.changes;
+            if written_changed && let Some(ranges) = write_ranges {
+                let from_idx = usize::try_from(due.written)
+                    .unwrap_or(ranges.len())
+                    .min(ranges.len());
+                due.touched(&ranges[from_idx..], &mut reads);
+                due.written = written;
+            }
+            DueAsk {
+                changes: self.changes,
+                runs: DueRuns::Touched(reads),
+            }
+        };
+        self.due = due;
+        ask
+    }
+
+    /// A step's last phase ([`Listing::due`], [`PickedStep::due_ranges`]),
+    /// under the listing's lock again: the runs declared written, what the
+    /// submission was given ([`Listing::touches`]), and the due state. The
+    /// write watch was asked for `reads` outside ([`due_poll_runs`]) at the
+    /// listing's change `changes`; a view added or removed since would have
+    /// been given neither by them nor by the next step's catching up (the
+    /// snapshot said it was caught up to), so its runs are caught up here,
+    /// the watch asked under this lock (rare).
+    fn due_finish(
+        &mut self,
+        submission: u64,
+        changes: u64,
+        mut reads: Vec<Span>,
+        writing: bool,
+    ) -> (Vec<Span>, Vec<Span>) {
+        let mut due = std::mem::take(&mut self.due);
+        debug_assert_eq!(due.submission, submission, "a step's phases in turn");
+        if self.changes != changes {
+            let keys: Vec<usize> = self.changed.range(changes + 1..).map(|(_, &c)| c).collect();
+            let mut out = Vec::new();
+            Due::catch_up(self, &mut due.reads, changes, false, true, &mut out);
+            due.seen = self.changes;
+            let extra: PollChecks = keys
+                .into_iter()
+                .filter_map(|key| {
+                    due.reads.get(&key).map(|(copy, runs)| {
+                        (
+                            copy.clone(),
+                            runs.iter().map(|(&from, &to)| (from, to)).collect(),
+                        )
+                    })
+                })
+                .collect();
+            let given = polled_runs(extra);
+            reads.extend(given);
+            reads.sort_unstable_by_key(run_order);
+            // A run both of the snapshot and of the copy added meanwhile.
             reads.dedup_by(|next, prev| {
                 if Arc::ptr_eq(&next.0, &prev.0) && next.1 <= prev.2 {
                     prev.2 = prev.2.max(next.2);
@@ -1616,30 +1814,8 @@ impl Listing {
                     false
                 }
             });
-            // The write watch asked once for the changed runs' pages, then
-            // each copy once, its runs in one asking
-            // ([`Listing::held`]): what the copy holds as title memory has
-            // it now is given for nothing.
-            if !reads.is_empty() {
-                self.poll_runs(reads.iter().map(|&(_, from, to)| (from, to)));
-                let mut kept = Vec::with_capacity(reads.len());
-                let mut at = 0;
-                while at < reads.len() {
-                    let mut end = at + 1;
-                    while end < reads.len() && Arc::ptr_eq(&reads[end].0, &reads[at].0) {
-                        end += 1;
-                    }
-                    self.group.clear();
-                    self.group
-                        .extend(reads[at..end].iter().map(|&(_, from, to)| (from, to)));
-                    if !self.held(&reads[at].0, &self.group) {
-                        kept.extend_from_slice(&reads[at..end]);
-                    }
-                    at = end;
-                }
-                reads = kept;
-            }
         }
+        let order = run_order;
         let mut writes = Vec::new();
         if writing {
             let all = !due.declared;
@@ -1711,6 +1887,10 @@ pub(crate) type Span = (Arc<Shadow>, u64, u64);
 /// [`Listing`], which recordings catch up on ([`PickedUse`]).
 pub(crate) struct Picked {
     listing: Arc<Mutex<Listing>>,
+    /// Keeps a step's phases ([`PickedStep::due_ranges`]) exclusive and in
+    /// order while the listing's lock is let go between them: the asking
+    /// and the checks out of the lock, the finish under it again.
+    steps: Mutex<()>,
 }
 
 impl Picked {
@@ -1760,6 +1940,14 @@ pub(crate) struct PickedStep {
     writer: AtomicU64,
 }
 
+// Tests: what a step runs between its phases ([`PickedStep::due_ranges`],
+// with the listing's lock let go).
+#[cfg(test)]
+thread_local! {
+    static DUE_BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl PickedStep {
     /// At the step's run in `submission`, after `written` steps of its
     /// preparation that wrote title memory: the runs to refresh and those
@@ -1777,6 +1965,14 @@ impl PickedStep {
     /// earlier preparation steps in that submission: refreshes only runs
     /// that overlap one of those writes once the submission's full set was
     /// already given.
+    ///
+    /// A step's phases ([`Listing::due_begin`], [`due_poll_runs`],
+    /// [`Listing::due_finish`]) are exclusive ([`Picked`]'s `steps`) and in
+    /// order, the listing's lock let go over the asking and the checks:
+    /// over a large listing they take tens of ms, and the sync mirror's
+    /// workers need the lock for every slot whose buffer view changed
+    /// ([`SlotMeta::read`]) — a whole mirror round, and with it the
+    /// submission that waits for it, stalled behind one step.
     pub(crate) fn due_ranges(
         &self,
         submission: u64,
@@ -1784,12 +1980,23 @@ impl PickedStep {
     ) -> (Vec<Span>, Vec<Span>) {
         let writing = self.writes.load(Ordering::Relaxed);
         let written = title_write_ranges.len() as u64;
-        self.record_due(self.picked.listing().due_within(
-            submission,
-            written,
-            Some(title_write_ranges),
-            writing,
-        ))
+        let _steps = self.picked.steps.lock().unwrap_or_else(|e| e.into_inner());
+        let ask = {
+            let mut listing = self.picked.listing();
+            listing.due_begin(submission, written, Some(title_write_ranges))
+        };
+        #[cfg(test)]
+        DUE_BETWEEN.with(|d| {
+            if let Some(between) = d.borrow_mut().take() {
+                between();
+            }
+        });
+        let (changes, reads) = due_poll_runs(ask);
+        let out = {
+            let mut listing = self.picked.listing();
+            listing.due_finish(submission, changes, reads, writing)
+        };
+        self.record_due(out)
     }
 
     fn record_due(&self, (reads, writes): (Vec<Span>, Vec<Span>)) -> (Vec<Span>, Vec<Span>) {
@@ -2384,7 +2591,11 @@ impl HostHeap {
             null_raw: Mutex::new(None),
             strides,
             picked: Mutex::default(),
-            listed: Arc::new(Picked { listing }),
+            swept_frame: AtomicU64::new(0),
+            listed: Arc::new(Picked {
+                listing,
+                steps: Mutex::new(()),
+            }),
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -2953,7 +3164,7 @@ impl HostHeap {
             copies,
             run_time_views(),
             || header_at(handle) == header,
-            None,
+            &mut None,
         )
     }
 
@@ -2961,8 +3172,9 @@ impl HostHeap {
     /// note is validated under the slot lock before touching the host slot.
     /// A newer API write either invalidates it or mirrors after this update.
     /// `pinned` resolves the record's view once per key for the whole mirror
-    /// job, and `ops` takes the slot's texture queue changes to apply under one
-    /// lock at the job's end ([`HostHeap::flush_mirror`]). `swept_lately`:
+    /// job, and `ops` takes the slot's texture queue changes, and the
+    /// listing's part of its unreads, to apply under one lock at the job's
+    /// end ([`HostHeap::flush_mirror`]). `swept_lately`:
     /// whether the sweeps ran lately, and `picking`: whether shaders that
     /// pick slots at run time read this heap — the same for every slot of
     /// the round.
@@ -2981,6 +3193,7 @@ impl HostHeap {
             let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
             (self.sampler == sampler).then(|| view.clone())
         });
+        let mut ops = Some(ops);
         let view = self
             .mirror_view(
                 index,
@@ -2993,7 +3206,7 @@ impl HostHeap {
                     let _records = super::records_read();
                     note.load(Ordering::Relaxed) == key
                 },
-                Some(ops),
+                &mut ops,
             )
             .ok()?;
         Some(self.copied_kind(index, view.as_ref(), swept_lately))
@@ -3009,7 +3222,7 @@ impl HostHeap {
         copies: bool,
         picking: bool,
         current: impl FnOnce() -> bool,
-        ops: Option<&mut MirrorOps>,
+        ops: &mut Option<&mut MirrorOps>,
     ) -> Result<Option<View>, Unmade> {
         if !for_draw && ops.is_none() && self.made.locks.is_empty() {
             // The title wrote the slot: what shaders that pick textures by
@@ -3078,7 +3291,7 @@ impl HostHeap {
             // index may find there. The sync mirror defers it to the job's
             // end; a draw on a heap with slot locks queues it at once (one
             // on a heap without them queued it above).
-            if let Some(ops) = ops {
+            if let Some(ops) = ops.as_deref_mut() {
                 self.queue_mirrored(Some(ops), index, key, view.as_ref());
             } else if !self.made.locks.is_empty() {
                 self.queue_texture(index, view.as_ref().map(|v| (key, v)));
@@ -3092,8 +3305,17 @@ impl HostHeap {
             if shown != 0 || (!for_draw && !self.made.locks.is_empty()) {
                 self.quick_is(index, 0);
                 slot_lock.textures().remove(&index);
-                slot_lock.with_meta(|meta| {
-                    meta.unread(index, &self.made.listing);
+                slot_lock.with_meta(|meta| match ops.as_deref_mut() {
+                    // The sync mirror defers the listing's part to the
+                    // job's end, one lock for all its slots
+                    // ([`HostHeap::flush_mirror`]): the read the slot held
+                    // at its mirror, if any.
+                    Some(ops) => {
+                        if let Some(old) = meta.held(index) {
+                            ops.unread.push((index, old));
+                        }
+                    }
+                    None => meta.unread(index, &self.made.listing),
                 });
                 if self.sampler {
                     self.null_sampler(index);
@@ -3177,7 +3399,18 @@ impl HostHeap {
                     }
                     match read {
                         Some(v) => meta.read(index, v, &self.made.listing),
-                        None => meta.unread(index, &self.made.listing),
+                        None => match ops.as_deref_mut() {
+                            // The sync mirror defers the listing's part to
+                            // the job's end, one lock for all its slots
+                            // ([`HostHeap::flush_mirror`]): the read the
+                            // slot held at its mirror, if any.
+                            Some(ops) => {
+                                if let Some(old) = meta.held(index) {
+                                    ops.unread.push((index, old));
+                                }
+                            }
+                            None => meta.unread(index, &self.made.listing),
+                        },
                     }
                 });
             }
@@ -3477,6 +3710,8 @@ impl HostHeap {
         }
         let frame = crate::frame::current();
         let started = std::time::Instant::now();
+        // Read by [`HostHeap::swept_lately`] without this lock.
+        self.swept_frame.store(frame, Ordering::Relaxed);
         let mut sweeps = self.picked.lock().unwrap_or_else(|e| e.into_inner());
         // A frame's time, or [`PASS_AGAIN`]'s where frames do not advance.
         let again = sweeps
@@ -3666,15 +3901,16 @@ pub(crate) fn changed_records(
         let notes = &noted[base..base + AT_A_TIME];
         let chunk = &records[slot * step..(slot + AT_A_TIME) * step];
         let mut diff = 0u64;
+        let mut keys = [0u64; AT_A_TIME];
         for k in 0..AT_A_TIME {
-            diff |= key_at(&chunk[k * step..]) ^ notes[k].load(Ordering::Relaxed);
+            keys[k] = key_at(&chunk[k * step..]);
+            diff |= keys[k] ^ notes[k].load(Ordering::Relaxed);
         }
         if diff != 0 {
             for k in 0..AT_A_TIME {
-                let key = key_at(&chunk[k * step..]);
-                if notes[k].load(Ordering::Relaxed) != key {
-                    notes[k].store(key, Ordering::Relaxed);
-                    out.push((first + (slot + k) as u32, key));
+                if notes[k].load(Ordering::Relaxed) != keys[k] {
+                    notes[k].store(keys[k], Ordering::Relaxed);
+                    out.push((first + (slot + k) as u32, keys[k]));
                 }
             }
         }
@@ -4443,7 +4679,27 @@ impl HostHeap {
     /// running meanwhile sees the slots as before its job, and serves them
     /// next pass (the queue's entries are the pass's to check,
     /// [`TextureQueue::same`]).
+    ///
+    /// First the unreads: each slot's read taken if it holds still what it
+    /// held at its mirror ([`SlotMeta::give_up`]), one lock of the metadata
+    /// per slot, and one of the listing for them all — the listing's lock a
+    /// round's workers took once per slot ([`SlotMeta::unread`]) before,
+    /// and the submission waited for it ([`super::SyncedHeaps`]).
     pub(crate) fn flush_mirror(&self, ops: &mut MirrorOps) {
+        let gone: Vec<Read> = ops
+            .unread
+            .drain(..)
+            .filter_map(|(index, was)| {
+                self.made
+                    .with_slot_meta(index, |meta| meta.give_up(index, &was))
+            })
+            .collect();
+        if !gone.is_empty() {
+            let mut list = self.made.listing.lock().unwrap_or_else(|e| e.into_inner());
+            for read in gone {
+                list.remove(&read);
+            }
+        }
         if ops.queue.is_empty() {
             return;
         }
@@ -4601,10 +4857,12 @@ impl HostHeap {
     /// Whether shaders that pick buffers at run time read this heap in this
     /// frame or the one before (its sweeps ran: [`HostHeap::picked_spans`]).
     /// The same for every slot of a mirror round: asked once, not once a
-    /// slot (the sweeps' lock was the sync mirror's to hold a slot's turn).
+    /// slot — and without the sweeps' lock, which [`HostHeap::picked_spans`]
+    /// holds across the host copies it makes (which can wait on video
+    /// memory): a sync mirror round asking here blocked behind one.
     pub(crate) fn swept_lately(&self) -> bool {
-        let sweeps = self.picked.lock().unwrap_or_else(|e| e.into_inner());
-        sweeps.began.is_some() && crate::frame::current().saturating_sub(sweeps.frame) <= 1
+        let swept = self.swept_frame.load(Ordering::Relaxed);
+        swept != 0 && crate::frame::current().saturating_sub(swept) <= 1
     }
 
     /// The work of a pass over the textures shaders pick from this heap by
