@@ -55,16 +55,16 @@
 //! unmapping (a heap is never released under an in-flight read), and a
 //! reserved texture that goes waits as long, with its ranges, for a mapping
 //! of it still queued (a heap is never released under one either). Only
-//! resident heaps get tiles. Off until a world session measures it:
-//! `XTP_TEXTURE_TILES=1` turns it on (unset or `0`, these textures are
-//! placed as before). The idea of reserved textures mapped by level from their
+//! resident heaps get tiles. On by default since world sessions measured
+//! it (see [`enabled`]); `XTP_TEXTURE_TILES=0` places these textures as
+//! before. The idea of reserved textures mapped by level from their
 //! title memory comes from xcl #258 (branch
 //! `d3d12x/streamed-texture-level-tiles`, GPL-2.0-only: its behaviour
 //! only, this is written without its code).
 //!
-//! The pool is off by default: `XTP_TEXTURE_POOL=1` turns it on (unset or
-//! `0`: every host texture a committed resource, as before; measured in
-//! game in docs/analysis/vram.md §3.2). `XTP_TEXTURE_HEAP_MIB` sets the heap size (the small class gets
+//! The pool is on by default (see [`enabled`]): `XTP_TEXTURE_POOL=0` makes
+//! every host texture a committed resource, as before (measured in game in
+//! docs/analysis/vram.md §3.2). `XTP_TEXTURE_HEAP_MIB` sets the heap size (the small class gets
 //! an eighth), `XTP_TEXTURE_RESERVE_MIB` the reserve (one heap).
 
 use std::collections::HashMap;
@@ -105,23 +105,41 @@ const PIECES: usize = 16;
 const HEAP_WAIT: Duration = Duration::from_millis(100);
 const PLACE_WAIT: Duration = Duration::from_millis(10);
 
-/// Whether host textures go to the pool: only with `XTP_TEXTURE_POOL` set
-/// (and not `0`). Off by default: in game (Series X, docs/analysis/vram.md
-/// §3.2) it reached the world without loading faster than committed
-/// textures, with more video memory resident (its reserve).
+/// Whether host textures go to the pool: unless `XTP_TEXTURE_POOL=0` (off
+/// in tests unless asked, as they were written for committed textures).
+///
+/// On by default since four world sessions on a 16 GiB host (12 GB card),
+/// with its reserved textures (`XTP_TEXTURE_TILES`): private commit went
+/// from 21.9 GiB to 14.6–16.1 GiB, as a committed texture charges the
+/// commit for all of it and a reserved one only for its mapped tiles; no
+/// hang, loading in 207–229 s. In an earlier run of both (#229) a reserved
+/// texture could be released with a tile mapping of it still queued, and
+/// the device hung: fixed since (its ranges and resource wait for the
+/// fence). On Series X (docs/analysis/vram.md §3.2) the pool alone did not
+/// load faster than committed textures, with more video memory resident.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asks_pool(std::env::var("XTP_TEXTURE_POOL").ok().as_deref());
+        let on = asks_pool(
+            std::env::var("XTP_TEXTURE_POOL").ok().as_deref(),
+            !cfg!(test),
+        );
         if on {
-            tracing::info!("XTP_TEXTURE_POOL: host textures the title fills go to pooled heaps");
+            tracing::info!(
+                "host textures the title fills go to pooled heaps (XTP_TEXTURE_POOL=0: committed)"
+            );
         }
         on
     })
 }
 
-fn asks_pool(value: Option<&str>) -> bool {
-    value.is_some_and(|v| !v.is_empty() && v != "0")
+/// Whether `XTP_TEXTURE_POOL`'s value asks for the pool: `0` off, unset or
+/// empty `default`, anything else on.
+fn asks_pool(value: Option<&str>, default: bool) -> bool {
+    match value.map(str::trim) {
+        None | Some("") => default,
+        Some(v) => v != "0",
+    }
 }
 
 static POOL: OnceLock<Option<Pool>> = OnceLock::new();
@@ -213,8 +231,8 @@ pub(crate) struct Config {
 impl Config {
     /// From `XTP_TEXTURE_HEAP_MIB` (256), `XTP_TEXTURE_RESERVE_MIB` (one
     /// heap: making a heap not resident takes about a millisecond) and
-    /// `XTP_TEXTURE_TILES` (off unless set to something else than `0`,
-    /// `off` or `false`).
+    /// `XTP_TEXTURE_TILES` (on unless `0`, `off` or `false`; off in tests
+    /// unless asked).
     pub(crate) fn from_env() -> Config {
         let mib = |name: &str| {
             std::env::var(name)
@@ -225,7 +243,10 @@ impl Config {
         let heap = mib("XTP_TEXTURE_HEAP_MIB").unwrap_or(256).clamp(8, 4096) * MIB;
         let reserve = mib("XTP_TEXTURE_RESERVE_MIB").map_or(heap, |v| v * MIB);
         Config {
-            tiles: asks_tiles(std::env::var("XTP_TEXTURE_TILES").ok().as_deref()),
+            tiles: asks_tiles(
+                std::env::var("XTP_TEXTURE_TILES").ok().as_deref(),
+                !cfg!(test),
+            ),
             ..Config::sized(heap, reserve)
         }
     }
@@ -244,15 +265,13 @@ impl Config {
     }
 }
 
-/// Whether `XTP_TEXTURE_TILES`'s value asks for reserved textures: set,
-/// and not empty, `0`, `off` or `false`.
-fn asks_tiles(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| {
-        !(v.is_empty()
-            || v == "0"
-            || v.eq_ignore_ascii_case("off")
-            || v.eq_ignore_ascii_case("false"))
-    })
+/// Whether `XTP_TEXTURE_TILES`'s value asks for reserved textures: `0`,
+/// `off` or `false` no, unset or empty `default`, anything else yes.
+fn asks_tiles(value: Option<&str>, default: bool) -> bool {
+    match value.map(str::trim) {
+        None | Some("") => default,
+        Some(v) => !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")),
+    }
 }
 
 /// Whether D3D12's small resource rule may give the host texture `d` a
@@ -2009,11 +2028,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_pool_is_asked_for_by_its_variable() {
-        assert!(asks_pool(Some("1")));
-        assert!(!asks_pool(Some("0")));
-        assert!(!asks_pool(Some("")));
-        assert!(!asks_pool(None), "off by default");
+    fn the_pool_follows_its_variable_and_default() {
+        assert!(asks_pool(Some("1"), false));
+        assert!(!asks_pool(Some("0"), true));
+        assert!(!asks_pool(Some(" 0 "), true));
+        assert!(asks_pool(None, true), "the default");
+        assert!(!asks_pool(None, false));
+        assert!(asks_pool(Some(""), true), "empty: the default");
     }
 
     #[test]
@@ -2698,11 +2719,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tiles_are_off_unless_asked() {
-        assert!(!asks_tiles(None), "off by default");
-        assert!(asks_tiles(Some("1")));
-        for off in ["0", "off", "FALSE", " 0 ", ""] {
-            assert!(!asks_tiles(Some(off)), "{off}");
+    fn tiles_follow_their_variable_and_default() {
+        assert!(asks_tiles(None, true), "the default");
+        assert!(!asks_tiles(None, false));
+        assert!(asks_tiles(Some(""), true), "empty: the default");
+        assert!(asks_tiles(Some("1"), false));
+        for off in ["0", "off", "FALSE", " 0 "] {
+            assert!(!asks_tiles(Some(off), true), "{off}");
         }
     }
 
