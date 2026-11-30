@@ -4455,12 +4455,23 @@ impl HostList {
         }
     }
 
+    /// A GPU copy of this list reads `[address, address + len)` of
+    /// `shadow`'s buffer: until it has run, a refresh that changes those
+    /// bytes waits for it (`Timeline::refresh_conflict_above`), and every
+    /// refresh asks the entries in flight. Not for a copy in the card's
+    /// memory: a refresh writes its CPU side only, and the card side takes
+    /// the bytes in a later submission's lists, after this one's in queue
+    /// order. Copies of GPU-written buffers are mostly on the card, and
+    /// their CBVs are copied on the GPU (`draw::learned_cbvs`).
     pub(crate) fn cbv_read(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: u64,
         len: u64,
     ) {
+        if shadow.carded() {
+            return;
+        }
         self.deferred().cbv_reads.insert((
             std::sync::Arc::as_ptr(shadow) as usize,
             address as usize,

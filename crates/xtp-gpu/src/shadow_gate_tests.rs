@@ -67,3 +67,64 @@ fn a_write_in_a_piece_in_flight_waits_on_the_gpu_and_keeps_title_writes() {
         assert_eq!(&words[..64], &want[..], "the title's word stays");
     });
 }
+
+/// A refresh of bytes the title wrote, which a GPU copy of a submission in
+/// flight reads (a CBV's), waits for it when the copy is in system memory,
+/// whose bytes the refresh writes, but not when it is on the card: the
+/// refresh writes its CPU side, and the card side takes the bytes after the
+/// submission in flight.
+#[test]
+fn a_refresh_under_a_cbv_copy_in_flight_waits_only_off_the_card() {
+    let test = "shadow::tests::gate::a_refresh_under_a_cbv_copy_in_flight_waits_only_off_the_card";
+    let vars = [
+        ("XTP_CARD_BUFFERS", "1"),
+        ("XTP_CARD_BUFFERS_MIN_KB", "128"),
+        ("XTP_CARD_BUFFERS_MB", "4"),
+    ];
+    alone_with(test, &vars, || {
+        let _serial = crate::host::submissions::serial();
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        for (resource, len, carded) in [(0x6a7f, 256u64 << 10, true), (0x6a80, 64 << 10, false)] {
+            let at = crate::host::submissions::watched(len as usize) as u64;
+            register(resource, at, len);
+            let shadow = find(at, len).unwrap();
+            assert_eq!(shadow.carded(), carded);
+            let s0 = host.new_list().unwrap();
+            shadow.refresh(&s0, at, len);
+            s0.close();
+            host.execute(&[&s0]);
+            host.drain();
+            let (s1, s2) = (host.new_list().unwrap(), host.new_list().unwrap());
+            shadow.refresh(&s1, at, 256);
+            s1.cbv_read(&shadow, at, 256);
+            s1.close();
+            let mut gate = crate::host::submissions::Gate::close(host);
+            host.execute(&[&s1]);
+            // SAFETY: the test's own memory.
+            unsafe { (at as *mut u32).write_volatile(0x5a5a_5a5a) };
+            shadow.refresh(&s2, at, 256);
+            s2.close();
+            struct SendList(HostList);
+            // SAFETY: D3D12 command lists are free-threaded; one thread
+            // submits it.
+            unsafe impl Send for SendList {}
+            let s2 = SendList(s2);
+            let (done, rx) = std::sync::mpsc::channel();
+            let waited = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let s2 = s2;
+                    host.execute(&[&s2.0]);
+                    let _ = done.send(());
+                });
+                let waited = rx.recv_timeout(std::time::Duration::from_secs(2)).is_err();
+                gate.open();
+                waited
+            });
+            host.drain();
+            assert_eq!(waited, !carded, "carded: {carded}");
+        }
+    });
+}
