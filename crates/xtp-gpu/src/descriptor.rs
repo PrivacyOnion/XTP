@@ -685,6 +685,26 @@ static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64, bool)>, std::sync::Condvar) = (
     std::sync::Condvar::new(),
 );
 
+/// Whether a mirroring round ([`sync_heaps`] with `scan_only` false) has
+/// been asked for and not finished: an early scan stands down for it, so
+/// the submission's round does not wait behind the rest of the scan.
+#[cfg(windows)]
+fn round_pending() -> bool {
+    #[cfg(test)]
+    if TEST_ROUNDS_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    rounds.0 != rounds.1
+}
+
+/// Stands an early scan down for a round whatever [`SYNC_ROUNDS`] says
+/// (tests: the worker thread is not running, and another test's state is
+/// not this test's to move).
+#[cfg(all(test, windows))]
+static TEST_ROUNDS_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// A [`sync_heaps`] round in flight on `xtp-heap-sync`; joined when dropped
 /// (before `ExecuteCommandLists`). Holds `None` when sync is off or ran
 /// inline.
@@ -700,7 +720,10 @@ pub(crate) struct SyncedHeaps(Option<u64>);
 /// in-flight GPU work and starts no mirroring round.
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps(before_mirroring: impl FnOnce()) -> SyncedHeaps {
-    if !heap_sync().get() || !sync_heaps(true) {
+    // Not may_abort: this look on the submitting thread is what decides
+    // whether the submission's own round runs at all, and the writes it
+    // reads are covered by no other look.
+    if !heap_sync().get() || !sync_heaps(true, false) {
         return SyncedHeaps(None);
     }
     before_mirroring();
@@ -710,7 +733,7 @@ pub(crate) fn begin_sync_heaps(before_mirroring: impl FnOnce()) -> SyncedHeaps {
 #[cfg(windows)]
 fn begin_sync_heaps_inner() -> SyncedHeaps {
     if !sync_aside() {
-        sync_heaps(false);
+        sync_heaps(false, false);
         return SyncedHeaps(None);
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -751,14 +774,14 @@ fn begin_sync_heaps_inner() -> SyncedHeaps {
                     if asked {
                         last = std::time::Instant::now();
                         let failed = already_failed
-                            || std::panic::catch_unwind(|| sync_heaps(false)).is_err();
+                            || std::panic::catch_unwind(|| sync_heaps(false, false)).is_err();
                         let mut r = rounds();
                         r.1 += 1;
                         r.2 = failed;
                         SYNC_ROUNDS.1.notify_all();
                     } else if !already_failed
                         && heap_sync().get()
-                        && std::panic::catch_unwind(|| sync_heaps(true)).is_err()
+                        && std::panic::catch_unwind(|| sync_heaps(true, true)).is_err()
                     {
                         rounds().2 = true;
                         tracing::error!("early descriptor heap scan failed");
@@ -769,7 +792,7 @@ fn begin_sync_heaps_inner() -> SyncedHeaps {
     });
     if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
         tracing::warn!("could not start the descriptor heap sync thread, running inline");
-        sync_heaps(false);
+        sync_heaps(false, false);
         return SyncedHeaps(None);
     }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -871,8 +894,14 @@ static BEFORE_LOOK: std::sync::Mutex<Option<BeforeLook>> = std::sync::Mutex::new
 /// store racing the scan may be observed on the next write-watch poll.
 /// With `XTP_HEAP_SYNC=1`, or `ab` in turns ([`heap_sync`]); off, nothing is
 /// looked at.
+///
+/// `may_abort` (the worker thread's early scans only) stands the look down
+/// for a round a submission has asked for: the heaps not yet looked at are
+/// left to the round, and [`Heap::look_for_copies`] commits what it looked
+/// at already (their records into [`Watched::pending`], the pages it did
+/// not reach into [`Watched::unread`]), so nothing is lost.
 #[cfg(windows)]
-fn sync_heaps(scan_only: bool) -> bool {
+fn sync_heaps(scan_only: bool, may_abort: bool) -> bool {
     let started = std::time::Instant::now();
     // Held, not the registry's lock: a heap's release waits for its look,
     // and a heap made since at the same address is another.
@@ -888,6 +917,11 @@ fn sync_heaps(scan_only: bool) -> bool {
     let mut found = Copies::default();
     let mut any_pending = false;
     for (_, hold) in holds {
+        // An early scan stands down as soon as a round is waiting: the
+        // submission's round does not wait behind the rest of the scan.
+        if may_abort && round_pending() {
+            break;
+        }
         hold.with(|heap| {
             #[cfg(test)]
             {
@@ -904,7 +938,7 @@ fn sync_heaps(scan_only: bool) -> bool {
                     (hook.pause)();
                 }
             }
-            if heap.look_for_copies(&mut found, scan_only) {
+            if heap.look_for_copies(&mut found, scan_only, may_abort) {
                 any_pending = true;
             }
         });
@@ -1126,13 +1160,38 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The pages ([`crate::watch::PAGE`]) of a range of slots (`step` bytes
+/// each from `start`).
+#[cfg(windows)]
+fn slot_pages(start: usize, step: usize, slots: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    use crate::watch::PAGE;
+    (start + slots.start * step) / PAGE..(start + slots.end * step).div_ceil(PAGE)
+}
+
+// The bytes of a look's read of its records, kept between looks on each
+// worker thread ([`Heap::look_for_copies`]): a fresh one is half a
+// megabyte allocated, zeroed and faulted in, per worker of every look —
+// several megabytes a frame of page faults. Stale bytes never reach a
+// comparison: [`changed_slots_into`] reads each range it compares into
+// first, and a range whose read failed is not compared.
+#[cfg(windows)]
+thread_local! {
+    /// The read buffer of this thread's scans, kept between looks.
+    static SCAN_BYTES: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[cfg(windows)]
 impl Heap {
     /// [`sync_heaps`]' look at this heap, if it is placed in the title's
     /// memory and has its host heap: the records copied in as bytes since
     /// the last look mirrored in parallel across the sync worker pool, and
-    /// what it found added to `found`.
-    fn look_for_copies(&self, found: &mut Copies, scan_only: bool) -> bool {
+    /// what it found added to `found`. With `may_abort` (an early scan),
+    /// the look stands down for a round a submission has asked for
+    /// ([`round_pending`]): the pages of the chunks not reached go to
+    /// [`Watched::unread`], and the chunks reached are committed like any
+    /// scan-only look's, so nothing is lost.
+    fn look_for_copies(&self, found: &mut Copies, scan_only: bool, may_abort: bool) -> bool {
         let (Some(watch), Some(Some(host)), Some(step)) =
             (&self.watched, self.host.get(), increment(self.desc.kind))
         else {
@@ -1171,11 +1230,28 @@ impl Heap {
             .collect();
         each_sync(read_parts.len(), &|n| {
             let mut out = SyncPart::default();
-            let mut bytes = Vec::new();
             let pages = ranges.chunks(scan_chunk).nth(n).unwrap_or_default();
-            for run in pages.chunk_by(|a, b| a.end == b.start) {
-                changed_slots_into(watch, &mut bytes, (start, step), run, &mut out);
+            // An early scan stands down when a submission's round is
+            // waiting. The pages it leaves are noted as unread, for this
+            // look's asking of the write watch has consumed their kernel
+            // bits and the round's look cannot see them as changed again
+            // ([`Watched::unread`]); the chunks looked at so far are
+            // committed like any scan-only look's, their records into
+            // [`Watched::pending`], so nothing they found is lost.
+            if may_abort && round_pending() {
+                out.unread = pages
+                    .iter()
+                    .flat_map(|slots| slot_pages(start, step, slots.clone()))
+                    .collect();
+                *read_parts[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+                return;
             }
+            // Each worker keeps its read buffer between looks ([`SCAN_BYTES`]).
+            SCAN_BYTES.with_borrow_mut(|bytes| {
+                for run in pages.chunk_by(|a, b| a.end == b.start) {
+                    changed_slots_into(watch, bytes, (start, step), run, &mut out);
+                }
+            });
             *read_parts[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         let mut changed: Vec<(u32, u64)> = Vec::new();
@@ -2023,6 +2099,66 @@ impl Drop for ViewPins {
 }
 
 #[cfg(windows)]
+/// A word-at-a-time hash for keys looked up tens of thousands of times a
+/// frame (the mirror's pinned records, the buffer descriptor cache's
+/// shapes), where the default SipHash's cost shows. The words are mixed in
+/// one by one (rotated, xorred, multiplied), and the total is finished with
+/// splitmix64, so keys near each other scatter over the buckets. Not a hash
+/// for untrusted input: only records and shapes the translator made.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct WordHasher(u64);
+
+#[cfg(windows)]
+impl WordHasher {
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+#[cfg(windows)]
+impl std::hash::Hasher for WordHasher {
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.mix(u64::from_le_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if !bytes.is_empty() {
+            let mut last = [0u8; 8];
+            last[..bytes.len()].copy_from_slice(bytes);
+            self.mix(u64::from_le_bytes(last));
+        }
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.mix(u64::from(n));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.mix(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.mix(n);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.mix(n as u64);
+    }
+}
+
+/// A [`std::collections::HashMap`] of u64 records keyed with
+/// [`WordHasher`].
+#[cfg(windows)]
+type RecordMap<V> = std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<WordHasher>>;
+
 fn pin_view(key: u64) -> Option<(View, ViewPins)> {
     let mut pins = ViewPins([0; 2]);
     let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
@@ -2053,7 +2189,7 @@ fn pin_view(key: u64) -> Option<(View, ViewPins)> {
 #[derive(Default)]
 pub(crate) struct Pinned {
     /// Where each resolved key's view and pins stand in `held`.
-    views: std::collections::HashMap<u64, usize>,
+    views: RecordMap<usize>,
     held: Vec<(View, ViewPins)>,
 }
 
@@ -2571,7 +2707,7 @@ impl PlacedTestHeap {
     /// submission ([`sync_heaps`]): they are mirrored.
     pub(crate) fn look(&self) -> Copies {
         let mut found = Copies::default();
-        heap(self.this).look_for_copies(&mut found, false);
+        heap(self.this).look_for_copies(&mut found, false, false);
         found
     }
 }
@@ -3041,7 +3177,7 @@ mod tests {
     #[cfg(windows)]
     fn look(title: &Heap) -> Copies {
         let mut found = Copies::default();
-        title.look_for_copies(&mut found, false);
+        title.look_for_copies(&mut found, false, false);
         found
     }
 
@@ -3649,14 +3785,91 @@ mod tests {
         let title = heap(h);
         title.host().expect("a host heap");
         let mut found = Copies::default();
-        title.look_for_copies(&mut found, false);
-        assert!(!title.look_for_copies(&mut found, true));
+        title.look_for_copies(&mut found, false, false);
+        assert!(!title.look_for_copies(&mut found, true, false));
         let record = constant_record(256);
         store_record(title, &record, 0);
-        assert!(title.look_for_copies(&mut found, true));
-        title.look_for_copies(&mut found, false);
-        assert!(!title.look_for_copies(&mut found, true));
+        assert!(title.look_for_copies(&mut found, true, false));
+        title.look_for_copies(&mut found, false, false);
+        assert!(!title.look_for_copies(&mut found, true, false));
         release_placed(h);
+    }
+
+    /// An early scan stands down for a round and loses nothing: it looks
+    /// at nothing (a round is waiting), and the round's look after takes
+    /// the pages it left (noted unread, for the scan's asking of the write
+    /// watch has consumed their kernel bits) and mirrors the record; a
+    /// look without `may_abort` is not stood down.
+    #[cfg(windows)]
+    #[test]
+    fn an_early_scan_stands_down_for_a_round_and_loses_nothing() {
+        let test = "descriptor::tests::an_early_scan_stands_down_for_a_round_and_loses_nothing";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let memory = TitlePages::new(1, 0);
+        let h = placed_views(memory.at as u64, 64);
+        let title = heap(h);
+        title.host().expect("a host heap");
+        look(title);
+        let record = constant_record(256);
+        store_record(title, &record, 0);
+        struct Pending(bool);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                TEST_ROUNDS_PENDING.store(self.0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _pending =
+            Pending(TEST_ROUNDS_PENDING.swap(true, std::sync::atomic::Ordering::Relaxed));
+        let mut found = Copies::default();
+        assert!(
+            !title.look_for_copies(&mut found, true, true),
+            "the scan stood down, nothing pending"
+        );
+        assert_eq!(found.slots, 0, "the scan looked at no slots");
+        drop(_pending);
+        // The round's look: the pages the scan left, and the record on them.
+        let mut found = Copies::default();
+        assert!(title.look_for_copies(&mut found, false, false));
+        assert_eq!(found.copied, 1, "{found:?}");
+        assert!(
+            !title.look_for_copies(&mut found, true, false),
+            "the round's record counted once"
+        );
+        release_placed(h);
+        drop(memory);
+    }
+
+    /// The word hasher: a key always hashes the same, and neighbouring
+    /// keys scatter over the shards and the sets the buffer descriptor
+    /// cache picks by it (no bucket takes many times its share).
+    #[cfg(windows)]
+    #[test]
+    fn word_hasher_is_stable_and_scatters_keys() {
+        use std::hash::{Hash, Hasher};
+        let hash = |key: u64| {
+            let mut hasher = WordHasher::default();
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+        for key in [0u64, 1, 0x1000, u64::MAX] {
+            assert_eq!(hash(key), hash(key), "stable at {key:#x}");
+        }
+        let (mut shards, mut sets) = ([0usize; 64], [0usize; 128]);
+        for key in 0..10_000u64 {
+            let h = hash(key) as usize;
+            shards[h % 64] += 1;
+            sets[h / 64 % 128] += 1;
+        }
+        assert!(
+            shards.iter().all(|&n| (50..350).contains(&n)),
+            "shards uneven: {shards:?}"
+        );
+        assert!(
+            sets.iter().all(|&n| (30..250).contains(&n)),
+            "sets uneven: {sets:?}"
+        );
     }
 
     #[cfg(windows)]
@@ -3745,7 +3958,7 @@ mod tests {
         let key = record_key(header(record.as_ptr() as u64));
         store_record(title, &record, 3);
         store_record(title, &record, 4);
-        title.look_for_copies(&mut Copies::default(), true);
+        title.look_for_copies(&mut Copies::default(), true, false);
         assert_eq!(host.made_keys(&[3, 4]), [0, 0]);
         let at = title.start + 4 * 32;
         let rewrite = [28, 4, 0x1689, 0, 0, 1, 0, 0, 0, 0];
