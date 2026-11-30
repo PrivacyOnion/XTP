@@ -30,24 +30,41 @@
 //! shortcut: a pass the title runs only once and whose pipeline takes
 //! longer than the budget is lost; `XTP_PIPELINE_WAIT_MS` raises it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
-/// What a host pipeline is made from, and the host pipeline once made.
+/// A title object's reference to a shared host pipeline build.
 pub(crate) struct Pending {
+    build: Arc<Build>,
+    /// Recording tests inspect the exact stream captured for this title object.
+    #[cfg(test)]
+    pub(crate) stream: Option<super::record::Stream>,
+}
+
+impl Deref for Pending {
+    type Target = Build;
+
+    fn deref(&self) -> &Build {
+        &self.build
+    }
+}
+
+/// A host pipeline's inputs, queue entry, and eventual result.
+pub(crate) struct Build {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     /// Configured as a priority pipeline ([`configure_priority_pipelines`]):
     /// started early even on a cold cache and popped ahead of bulk draws.
     priority: bool,
     /// Compute shader that traces or resolves BVH hits without an admitted builder.
-    rt_without_bvh: Option<&'static str>,
+    rt_without_bvh: OnceLock<Option<&'static str>>,
     /// [`IDLE`], [`EARLY`], [`URGENT`], [`HOT`], [`PRIORITY`] or [`MAKING`]: the queue
     /// it was handed to last, or taken out of it. Changed under the queues' lock.
     queued: AtomicU8,
@@ -61,7 +78,7 @@ pub(crate) struct Pending {
     /// Microseconds title threads have waited for this pipeline across all frames.
     waited_us: AtomicU64,
     /// Set by the call that made it, once what that call counts is in
-    /// place ([`Pending::make`]).
+    /// place ([`Build::make`]).
     finished: AtomicBool,
     /// What identifies it across runs (shader containers and state:
     /// [`key`]), and whether a draw has used it yet.
@@ -69,7 +86,7 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// The graphics state as the title's stream gave it, kept for the
     /// precook once a worker has made the pipeline ([`super::record`]).
-    pub(crate) stream: Option<super::record::Stream>,
+    stream: Option<super::record::Stream>,
     /// Why the host refused it, once it has (diagnostics).
     #[cfg(feature = "diagnostics")]
     refusal: OnceLock<String>,
@@ -77,9 +94,9 @@ pub(crate) struct Pending {
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
-unsafe impl Send for Pending {}
+unsafe impl Send for Build {}
 // SAFETY: as above.
-unsafe impl Sync for Pending {}
+unsafe impl Sync for Build {}
 
 /// Queue states rise in priority until a worker takes the entry. The
 /// final state prevents a second worker from waiting on the same compile.
@@ -186,7 +203,70 @@ pub(crate) fn key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> 
     key.finalize().to_hex()[..32].to_owned()
 }
 
+type Builds = HashMap<String, Vec<Weak<Build>>>;
+
 impl Pending {
+    /// Share queue state and the result before translation or driver work begins.
+    pub(crate) fn new(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        stream: Option<super::record::Stream>,
+    ) -> Pending {
+        Pending {
+            #[cfg(test)]
+            stream: stream.clone(),
+            build: Self::shared(shaders, graphics, stream),
+        }
+    }
+
+    fn shared(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        stream: Option<super::record::Stream>,
+    ) -> Arc<Build> {
+        static BUILDS: Mutex<Option<Builds>> = Mutex::new(None);
+        let stream = stream.filter(|_| {
+            !matches!(&*shaders, [cs] if cs.stage == "compute")
+                && !super::record::keeping_at_creation()
+        });
+        let key = key(&shaders, graphics.as_deref());
+        let mut builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+        let builds = builds.get_or_insert_with(HashMap::new);
+        if let Some(build) = builds.get(&key).and_then(|same_key| {
+            same_key.iter().filter_map(Weak::upgrade).find(|build| {
+                build.shaders.len() == shaders.len()
+                    && build
+                        .shaders
+                        .iter()
+                        .zip(&shaders)
+                        .all(|(a, b)| Arc::ptr_eq(a, b))
+                    && match (build.graphics.as_deref(), graphics.as_deref()) {
+                        (Some(a), Some(b)) => a.same_state(b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                    && build.stream == stream
+            })
+        }) {
+            return build;
+        }
+        // Reclaim dead cache entries when an insertion would grow the table.
+        // Only title objects and outstanding workers own the builds.
+        if builds.len() == builds.capacity() {
+            builds.retain(|_, same_key| {
+                same_key.retain(|entry| entry.strong_count() != 0);
+                !same_key.is_empty()
+            });
+        }
+        let build = Arc::new(Build::with_key(key.clone(), shaders, graphics, stream));
+        let same_key = builds.entry(key).or_default();
+        same_key.retain(|entry| entry.strong_count() != 0);
+        same_key.push(Arc::downgrade(&build));
+        build
+    }
+}
+
+impl Build {
     /// Claims the first successful use. Once claimed, recording threads
     /// can read this flag without contending for a write to it on every bind.
     fn first_use(&self) -> bool {
@@ -196,19 +276,19 @@ impl Pending {
     /// A title pipeline of `shaders`, with the graphics state `graphics`
     /// read from the title's `stream` (none for a compute pipeline or a
     /// plain description).
-    pub(crate) fn new(
+    fn with_key(
+        key: String,
         shaders: Vec<Arc<Shader>>,
         graphics: Option<Box<GraphicsState>>,
         stream: Option<super::record::Stream>,
-    ) -> Pending {
+    ) -> Build {
         let priority = is_priority(&shaders);
-        let rt_without_bvh = rt_without_bvh(&shaders);
-        Pending {
-            key: key(&shaders, graphics.as_deref()),
+        Build {
+            key,
             shaders,
             graphics,
             priority,
-            rt_without_bvh,
+            rt_without_bvh: OnceLock::new(),
             queued: AtomicU8::new(IDLE),
             misses: AtomicU8::new(0),
             pool: AtomicU8::new(CHEAP as u8),
@@ -223,15 +303,44 @@ impl Pending {
         }
     }
 
+    #[cfg(test)]
+    fn new(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        stream: Option<super::record::Stream>,
+    ) -> Self {
+        Self::with_key(
+            key(&shaders, graphics.as_deref()),
+            shaders,
+            graphics,
+            stream,
+        )
+    }
+
+    fn rt_without_bvh(&self) -> Option<&'static str> {
+        *self
+            .rt_without_bvh
+            .get_or_init(|| rt_without_bvh(&self.shaders))
+    }
+
     /// Makes the host pipeline (once); true for the call that made it,
     /// which runs `counted` before signalling it finished: whoever sees
     /// `finished` sees what `counted` counted.
+    #[cfg(test)]
     pub(super) fn make(&self, counted: impl FnOnce()) -> bool {
+        self.make_notifying(counted, None)
+    }
+
+    fn make_notifying(&self, counted: impl FnOnce(), translated: Option<&dyn Fn()>) -> bool {
         self.make_with(counted, || {
             #[cfg(feature = "diagnostics")]
             let _ = super::host::take_refusal();
             let started = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = HostPipeline::new_with_translation_notice(
+                &self.shaders,
+                self.graphics.as_deref(),
+                translated,
+            );
             let ms = started.elapsed().as_millis() as u64;
             if ms >= SLOW_MS {
                 tracing::info!(
@@ -342,7 +451,7 @@ const HEAVY_BYTES: usize = 48 << 10;
 /// refused translation fails its pipelines at once). It is known before
 /// anything is made; the translated size is not: it comes with the
 /// translation, the slow part, and a refused program has none.
-fn heavy(p: &Pending) -> bool {
+fn heavy(p: &Build) -> bool {
     p.shaders
         .iter()
         .any(|s| s.container.len() >= HEAVY_BYTES && !matches!(s.translated.get(), Some(None)))
@@ -354,8 +463,8 @@ fn heavy(p: &Pending) -> bool {
 /// "refused" and the host's reason, with all its shaders. `None` if it has
 /// one.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn missing(p: &Pending) -> Option<(String, Option<String>)> {
-    if let Some(reason) = p.rt_without_bvh
+pub(crate) fn missing(p: &Build) -> Option<(String, Option<String>)> {
+    if let Some(reason) = p.rt_without_bvh()
         && super::builder::held()
     {
         return Some((reason.into(), None));
@@ -509,27 +618,33 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     static FRAME: Frame = Frame::new();
     let frame = crate::frame::current();
     report(frame);
-    POOLS.ready(p, &FRAME, frame, Budget::get())
+    POOLS.ready(&p.build, &FRAME, frame, Budget::get())
 }
 
 /// At the title's creation of a pipeline: starts it at once if it is a
 /// configured priority pipeline (even on a cold cache), or if an earlier run
 /// drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if p.shaders.is_empty() || (p.rt_without_bvh.is_some() && super::builder::held()) {
+    if p.queued.load(Ordering::Relaxed) != IDLE
+        || p.shaders.is_empty()
+        || (p.rt_without_bvh().is_some() && super::builder::held())
+    {
         return;
     }
-    if p.priority {
-        super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        POOLS.start(p, PRIORITY);
+    let lane = if p.priority {
+        PRIORITY
     } else if super::library::wanted_early(&p.key) {
+        EARLY
+    } else {
+        return;
+    };
+    if POOLS.start(&p.build, lane) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        POOLS.start(p, EARLY);
     }
 }
 
 pub(super) fn start_builder(p: &Arc<Pending>) {
-    POOLS.start(p, EARLY);
+    POOLS.start(&p.build, EARLY);
 }
 
 /// Un seul verdict pour toute la session. Un refus suffit, même si d'autres
@@ -571,11 +686,11 @@ fn builder_requires_every_host_pipeline() {
 
 /// Waits for `p` while title frame `frame` has budget left for its kind and
 /// cumulative waiting for `p` stays under [`wait_cap_us`].
-fn wait(p: &Pending, frames: &Frame, frame: u64, budget: Budget) {
+fn wait(p: &Build, frames: &Frame, frame: u64, budget: Budget) {
     wait_with_cap(p, frames, frame, budget, wait_cap_us());
 }
 
-fn wait_with_cap(p: &Pending, frames: &Frame, frame: u64, budget: Budget, cap_us: u64) {
+fn wait_with_cap(p: &Build, frames: &Frame, frame: u64, budget: Budget, cap_us: u64) {
     if p.waited_us.load(Ordering::Relaxed) >= cap_us {
         return;
     }
@@ -610,12 +725,12 @@ fn wait_with_cap(p: &Pending, frames: &Frame, frame: u64, budget: Budget, cap_us
 /// then those started early. A pipeline promoted to a higher lane stays in
 /// earlier queues as a stale entry and is passed over once its state advances.
 struct Queues {
-    priority: VecDeque<Arc<Pending>>,
-    hot: VecDeque<Arc<Pending>>,
-    urgent: VecDeque<Arc<Pending>>,
-    early: VecDeque<Arc<Pending>>,
+    priority: VecDeque<Arc<Build>>,
+    hot: VecDeque<Arc<Build>>,
+    urgent: VecDeque<Arc<Build>>,
+    early: VecDeque<Arc<Build>>,
     /// Being made by the pool's workers.
-    making: Vec<Arc<Pending>>,
+    making: Vec<Arc<Build>>,
     /// Whether a pipeline was passed over since a worker last finished,
     /// for one of `making` ([`Queues::pop`]).
     passed: bool,
@@ -635,7 +750,7 @@ impl Queues {
 
     /// Queues `p` as `how` if it advances the state. Returns whether this
     /// was the first enqueue, or `None` if nothing changed.
-    fn push(&mut self, p: &Arc<Pending>, how: u8) -> Option<bool> {
+    fn push(&mut self, p: &Arc<Build>, how: u8) -> Option<bool> {
         let was = p.queued.load(Ordering::Relaxed);
         if was >= how {
             return None;
@@ -655,7 +770,7 @@ impl Queues {
     /// of the pool. With two pipelines of one program, a worker would wait for the
     /// first one's translation, which takes up to 38 s for a heavy program
     /// ([`waits_for`]). Those passed over keep their place.
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop(&mut self) -> Option<Arc<Build>> {
         let Queues {
             priority,
             hot,
@@ -675,7 +790,7 @@ impl Queues {
 
     /// `p` is made: no longer listed as being made. Whether a pipeline was
     /// passed over for one being made since the last call.
-    fn made(&mut self, p: &Arc<Pending>) -> bool {
+    fn made(&mut self, p: &Arc<Build>) -> bool {
         self.making.retain(|m| !Arc::ptr_eq(m, p));
         std::mem::take(&mut self.passed)
     }
@@ -686,11 +801,11 @@ impl Queues {
 /// used, or taken) is dropped on the way. `passed` is set if one was
 /// passed over.
 fn take(
-    queue: &mut VecDeque<Arc<Pending>>,
-    making: &[Arc<Pending>],
+    queue: &mut VecDeque<Arc<Build>>,
+    making: &[Arc<Build>],
     live: Option<u8>,
     passed: &mut bool,
-) -> Option<Arc<Pending>> {
+) -> Option<Arc<Build>> {
     let mut i = 0;
     while i < queue.len() {
         let p = &queue[i];
@@ -710,7 +825,7 @@ fn take(
 /// doing: one of its heavy programs ([`HEAVY_BYTES`]), not translated yet,
 /// is a shader of a pipeline in `making`. A small program's translation
 /// takes milliseconds: waiting for it is cheaper than passing over.
-fn waits_for(p: &Pending, making: &[Arc<Pending>]) -> bool {
+fn waits_for(p: &Build, making: &[Arc<Build>]) -> bool {
     p.shaders.iter().any(|s| {
         s.container.len() >= HEAVY_BYTES
             && s.translated.get().is_none()
@@ -839,12 +954,12 @@ impl Pools {
     /// budget is the cheap ones'.
     fn ready<'a>(
         &'static self,
-        p: &'a Arc<Pending>,
+        p: &'a Arc<Build>,
         frames: &Frame,
         frame: u64,
         budget: Budget,
     ) -> Option<&'a HostPipeline> {
-        if p.rt_without_bvh.is_some() && super::builder::held() {
+        if p.rt_without_bvh().is_some() && super::builder::held() {
             return None;
         }
         if p.made.get().is_none() {
@@ -871,9 +986,9 @@ impl Pools {
     /// Hands `p` to its pool's workers ([`pool_for`]): once, and once more
     /// ahead of the early ones on a first use, unless a worker has taken
     /// it already.
-    fn start(&'static self, p: &Arc<Pending>, how: u8) {
+    fn start(&'static self, p: &Arc<Build>, how: u8) -> bool {
         if p.queued.load(Ordering::Relaxed) >= how {
-            return;
+            return false;
         }
         let workers = self.workers();
         if workers == [0, 0] {
@@ -889,28 +1004,31 @@ impl Pools {
                     .fetch_add(1, Ordering::Relaxed);
                 self.finish(p);
             }
-            return;
+            return was == IDLE;
         }
         let pool = pool_for(p, workers);
         let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
         let was = p.pool();
-        match queues[pool].push(p, how) {
-            Some(true) => {
+        let Some(first) = queues[pool].push(p, how) else {
+            return false;
+        };
+        match first {
+            true => {
                 PEAK.fetch_max(
                     WAITING.fetch_add(1, Ordering::Relaxed) + 1,
                     Ordering::Relaxed,
                 );
                 self.counts[pool].waiting.fetch_add(1, Ordering::Relaxed);
             }
-            Some(false) if was != pool => {
+            false if was != pool => {
                 self.counts[was].waiting.fetch_sub(1, Ordering::Relaxed);
                 self.counts[pool].waiting.fetch_add(1, Ordering::Relaxed);
             }
-            Some(false) => {}
-            None => return,
+            false => {}
         }
         p.pool.store(pool as u8, Ordering::Relaxed);
         self.ready[pool].notify_one();
+        first
     }
 
     /// A worker of `pool`: makes its pipelines, first uses first, at the
@@ -919,7 +1037,7 @@ impl Pools {
     /// 7 a minute in the world), and XTP's Series S world dropped 571 to
     /// 747 draws a frame waiting for a pipeline "being made".
     fn work(&self, pool: usize) {
-        let mut done: Option<Arc<Pending>> = None;
+        let mut done: Option<Arc<Build>> = None;
         loop {
             let next = {
                 let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -943,18 +1061,32 @@ impl Pools {
         }
     }
 
+    /// Recheck blocked jobs as soon as the shader cells are published.
+    /// The same lock as `pop` and `wait` prevents a missed wakeup.
+    fn translations_ready(&self, pool: usize) {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(&mut queues[pool].passed) {
+            self.ready[pool].notify_all();
+        }
+    }
+
     /// Makes `p` and keeps the counts, in place before `p` is signalled
     /// finished.
-    fn finish(&self, p: &Pending) {
+    fn finish(&self, p: &Build) {
         let started = Instant::now();
-        let made = p.make(|| {
-            let us = started.elapsed().as_micros() as u64;
-            let counts = &self.counts[p.pool()];
-            counts.made.fetch_add(1, Ordering::Relaxed);
-            counts.make_us.fetch_add(us, Ordering::Relaxed);
-            counts.longest_us.fetch_max(us, Ordering::Relaxed);
-            counts.waiting.fetch_sub(1, Ordering::Relaxed);
-        });
+        let pool = p.pool();
+        let notify = || self.translations_ready(pool);
+        let made = p.make_notifying(
+            || {
+                let us = started.elapsed().as_micros() as u64;
+                let counts = &self.counts[p.pool()];
+                counts.made.fetch_add(1, Ordering::Relaxed);
+                counts.make_us.fetch_add(us, Ordering::Relaxed);
+                counts.longest_us.fetch_max(us, Ordering::Relaxed);
+                counts.waiting.fetch_sub(1, Ordering::Relaxed);
+            },
+            (pool == HEAVY).then_some(&notify),
+        );
         if !made {
             return;
         }
@@ -968,7 +1100,7 @@ impl Pools {
 
 #[test]
 fn concurrent_pipeline_lookups_claim_use_once() {
-    let pipeline = Pending::new(Vec::new(), None, None);
+    let pipeline = Build::new(Vec::new(), None, None);
     let start = std::sync::Barrier::new(4);
     let claimed = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..4)
@@ -990,14 +1122,14 @@ fn concurrent_pipeline_lookups_claim_use_once() {
 
 /// The pool that makes `p`: the heavy one for a heavy pipeline
 /// ([`heavy`]), else the cheap one; the other one if that has no worker.
-fn pool_for(p: &Pending, workers: [usize; 2]) -> usize {
+fn pool_for(p: &Build, workers: [usize; 2]) -> usize {
     let pool = if heavy(p) { HEAVY } else { CHEAP };
     if workers[pool] > 0 { pool } else { 1 - pool }
 }
 
 /// Stack of each pipeline worker: room for the driver's shader compiler,
 /// which runs on it (reserved address space; committed only as used).
-/// Every title pipeline is compiled by [`Pending::make`], from
+/// Every title pipeline is compiled by [`Build::make`], from
 /// [`Pools::finish`]: on a worker, or, when none could start, on the
 /// title's thread with the title's stack.
 const PIPELINE_STACK: usize = 64 << 20;
@@ -1124,6 +1256,7 @@ fn describe(taken: [Taken; 2], frames: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::Build as Pending;
     use super::*;
     use std::sync::mpsc;
 
@@ -1146,6 +1279,53 @@ mod tests {
         })
     }
 
+    #[test]
+    fn equivalent_title_pipelines_share_one_queue_entry_and_result() {
+        let shader = program("vertex", HEAVY_BYTES);
+        let start = std::sync::Barrier::new(4);
+        let titles = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        super::Pending::new(vec![shader.clone()], Some(Box::default()), None)
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut queue = Queues::new();
+        assert_eq!(queue.push(&titles[0].build, EARLY), Some(true));
+        for title in &titles[1..] {
+            assert!(Arc::ptr_eq(&titles[0].build, &title.build));
+        }
+        assert_eq!(queue.push(&titles[1].build, URGENT), Some(false));
+        assert_eq!(queue.push(&titles[2].build, URGENT), None);
+        let build = queue.pop().unwrap();
+        assert!(queue.pop().is_none());
+        assert!(build.make_with(|| (), || None));
+        assert!(matches!(titles[3].made.get(), Some(None)));
+
+        let mut different = GraphicsState::default();
+        different.topology =
+            windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let other_state = super::Pending::new(vec![shader], Some(Box::new(different)), None);
+        let other_shader = super::Pending::new(
+            vec![program("vertex", HEAVY_BYTES)],
+            Some(Box::default()),
+            None,
+        );
+        assert!(!Arc::ptr_eq(&build, &other_state.build));
+        assert_eq!(
+            build.key, other_shader.key,
+            "the short key alone cannot alias shaders"
+        );
+        assert!(!Arc::ptr_eq(&build, &other_shader.build));
+    }
+
     /// Pools of their own with `workers` per pool, for a test.
     fn pools(workers: [usize; 2]) -> &'static Pools {
         let pools: &'static Pools = Box::leak(Box::new(Pools::new()));
@@ -1159,7 +1339,7 @@ mod tests {
     /// worker's answer (here: no host pipeline for no shaders).
     #[test]
     fn first_use_is_made_by_a_worker() {
-        let p = Arc::new(Pending::new(Vec::new(), None, None));
+        let p = Arc::new(super::Pending::new(Vec::new(), None, None));
         assert!(ready(&p).is_none());
         // Queued for a first use, or taken by a worker already.
         assert!(p.queued.load(Ordering::Relaxed) >= URGENT);
@@ -1455,6 +1635,45 @@ mod tests {
         assert!(queues.made(&first), "the twin was passed over");
         assert!(Arc::ptr_eq(&queues.pop().unwrap(), &twin));
         assert!(!queues.made(&twin));
+    }
+
+    #[test]
+    fn publishing_a_shared_translation_wakes_a_worker_before_the_pso_finishes() {
+        let shader = program("compute", HEAVY_BYTES);
+        let first = Arc::new(Pending::new(vec![shader.clone()], None, None));
+        let second = Arc::new(Pending::new(vec![shader.clone()], None, None));
+        let pools = Pools::new();
+        {
+            let mut queues = pools.queues.lock().unwrap();
+            let queue = &mut queues[HEAVY];
+            queue.push(&first, URGENT);
+            queue.push(&second, URGENT);
+            assert!(Arc::ptr_eq(&queue.pop().unwrap(), &first));
+        }
+
+        let (parking, parked) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut queues = pools.queues.lock().unwrap();
+                assert!(queues[HEAVY].pop().is_none());
+                parking.send(()).unwrap();
+                let (mut queues, timeout) = pools.ready[HEAVY]
+                    .wait_timeout_while(queues, Duration::from_secs(5), |queues| {
+                        waits_for(&second, &queues[HEAVY].making)
+                    })
+                    .unwrap();
+                assert!(!timeout.timed_out());
+                queues[HEAVY].pop()
+            });
+            parked.recv().unwrap();
+            {
+                let _queues = pools.queues.lock().unwrap();
+                assert!(shader.translated.set(None).is_ok());
+            }
+            pools.translations_ready(HEAVY);
+            assert!(Arc::ptr_eq(&worker.join().unwrap().unwrap(), &second));
+        });
+        assert!(first.made.get().is_none());
     }
 
     #[test]

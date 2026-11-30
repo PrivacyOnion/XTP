@@ -900,7 +900,7 @@ fn listed(shaders: &[Arc<Shader>]) -> Option<Listed> {
 /// those of its shaders' containers that are not. Nothing to do when
 /// descriptions are kept at creation ([`created`]): this one was.
 pub(crate) fn made(shaders: &[Arc<Shader>], stream: &Stream) {
-    if at_creation() && keeper().is_some() {
+    if keeping_at_creation() {
         return;
     }
     // Hashed outside the lock: a container takes up to some 100 KiB.
@@ -912,6 +912,11 @@ pub(crate) fn made(shaders: &[Arc<Shader>], stream: &Stream) {
     if with_writer(|w| w.keep(key, shaders, &listed, &body)) == Some(Keep::Written) {
         KEPT.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Whether complete title streams already go to the recording worker.
+pub(super) fn keeping_at_creation() -> bool {
+    at_creation() && keeper().is_some()
 }
 
 /// Whether descriptions are kept at the title's creation of a pipeline
@@ -1778,6 +1783,16 @@ mod tests {
             shader("vertex", b"variant vs"),
             shader("pixel", b"variant ps"),
         ];
+        let pending = |stream: &Stream| {
+            super::super::make::Pending::new(
+                shaders.to_vec(),
+                Some(Box::new(stream.state().unwrap())),
+                Some(stream.clone()),
+            )
+        };
+        let first = pending(&stream);
+        let second = pending(&other);
+        assert_eq!(std::ptr::eq(&*first, &*second), keeping_at_creation());
         assert_eq!(keep(&mut w, &shaders, &stream), Keep::Written);
         assert_eq!(keep(&mut w, &shaders, &other), Keep::Written);
         let read = super::read(dir.path()).unwrap();
