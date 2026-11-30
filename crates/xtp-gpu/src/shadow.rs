@@ -1533,6 +1533,16 @@ impl Shadow {
             let mut written = 0;
             let parts = read_pieces(at, title);
             for &(a, b) in &parts {
+                // Lazily open the part's guard on the first piece that
+                // actually writes bytes: unchanged parts take zero guard locks,
+                // and multi-piece writes ask watch::writing once per part.
+                let mut part_opened = false;
+                let mut open_part = || {
+                    if !part_opened {
+                        crate::watch::writing(at + a, b - a);
+                        part_opened = true;
+                    }
+                };
                 let mut piece = a;
                 while piece < b {
                     let end = (piece + PIECE - (at + piece) % PIECE).min(b);
@@ -1543,7 +1553,7 @@ impl Shadow {
                         &mut old[piece..end],
                         &title[piece..end],
                     );
-                    written += self.write_gpu_runs(at + piece, host, old, title);
+                    written += self.write_gpu_runs(at + piece, host, old, title, &mut open_part);
                     synced.push((at + piece) / PAGE);
                     piece = end;
                 }
@@ -1557,13 +1567,28 @@ impl Shadow {
     /// submission; `title`, title memory as just read) where the title
     /// left them alone; the copy takes the title's bytes everywhere else.
     /// Updates the preimage to match the merged copy and returns the bytes written.
+    /// `open` is invoked once before the first write in this piece so the
+    /// caller ([`Self::put_back`]) can open the enclosing part's guard lazily.
     ///
     /// A three-way merge (ported from simnJS/AnyPS5 (65a1b01db4), its
     /// `CompareWriteBack`): a byte both changed, the GPU in the copy and the
     /// title in title memory since the snapshot, keeps the title's. Before,
     /// the GPU's went over it; title memory is the title's records first,
     /// and the copy-back comes late (once the submission has finished).
-    fn write_gpu_runs(&self, at: usize, host: &mut [u8], old: &mut [u8], title: &[u8]) -> usize {
+    ///
+    /// When the title wrote nothing of the piece since the snapshot (the
+    /// common one: the title's writes there are the copy-back's own), the
+    /// merge's answer is known: every byte `host` differs from `old` in is
+    /// the GPU's, and it goes back as exact byte runs ([`byte_runs`]),
+    /// scanned once, instead of a `first_change`/`first_same` walk per run.
+    fn write_gpu_runs(
+        &self,
+        at: usize,
+        host: &mut [u8],
+        old: &mut [u8],
+        title: &[u8],
+        open: &mut impl FnMut(),
+    ) -> usize {
         let (mut written, mut opened) = (0, false);
         let piece_len = host.len();
         thread_local! {
@@ -1575,8 +1600,8 @@ impl Shadow {
             RUNS.with_borrow_mut(|runs| {
                 crate::compare::byte_runs(host, old, runs);
                 if let (Some(&(first, _)), Some(&(last, len))) = (runs.first(), runs.last()) {
-                    // The piece's guard, once.
-                    crate::watch::writing(at, piece_len);
+                    // The piece's (or enclosing part's) guard, once.
+                    open();
                     for &(from, len) in runs.iter() {
                         write_title(at + from, host[from..].as_ptr(), len);
                         written += len;
@@ -1591,55 +1616,59 @@ impl Shadow {
             });
             return written;
         }
-        let merge_span =
-            |from: usize, end: usize, host: &mut [u8], written: &mut usize, opened: &mut bool| {
-                let mut i = from;
-                while i < end {
-                    let run = first_change(&host[..end], &old[..end], i);
-                    host[i..run].copy_from_slice(&title[i..run]);
-                    if run == end {
-                        break;
-                    }
-                    i = first_same(&host[..end], &old[..end], run);
-                    // In the run the GPU changed: the parts the title left alone go
-                    // back, those it wrote stay its own (and the copy takes them).
-                    let (title_run, old_run) = (&title[..i], &old[..i]);
-                    let mut j = run;
-                    while j < i {
-                        let theirs = first_change(title_run, old_run, j);
-                        if theirs > j {
-                            if !*opened {
-                                // The piece's guard, once.
-                                crate::watch::writing(at, piece_len);
-                                *opened = true;
-                            }
-                            write_title(at + j, host[j..].as_ptr(), theirs - j);
-                            *written += theirs - j;
-                            #[cfg(any(test, feature = "diagnostics"))]
-                            census::wrote(at + j, theirs - j);
-                            #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::BackRuns, 1);
-                        }
-                        j = first_same(title_run, old_run, theirs);
-                        host[theirs..j].copy_from_slice(&title[theirs..j]);
-                        #[cfg(feature = "diagnostics")]
-                        crate::copystat::add(crate::copystat::C::BackKept, (j - theirs) as u64);
-                    }
+        let merge_span = |from: usize,
+                          end: usize,
+                          host: &mut [u8],
+                          written: &mut usize,
+                          opened: &mut bool,
+                          open: &mut dyn FnMut()| {
+            let mut i = from;
+            while i < end {
+                let run = first_change(&host[..end], &old[..end], i);
+                host[i..run].copy_from_slice(&title[i..run]);
+                if run == end {
+                    break;
                 }
-            };
+                i = first_same(&host[..end], &old[..end], run);
+                // In the run the GPU changed: the parts the title left alone go
+                // back, those it wrote stay its own (and the copy takes them).
+                let (title_run, old_run) = (&title[..i], &old[..i]);
+                let mut j = run;
+                while j < i {
+                    let theirs = first_change(title_run, old_run, j);
+                    if theirs > j {
+                        if !*opened {
+                            // The piece's (or enclosing part's) guard, once.
+                            open();
+                            *opened = true;
+                        }
+                        write_title(at + j, host[j..].as_ptr(), theirs - j);
+                        *written += theirs - j;
+                        #[cfg(any(test, feature = "diagnostics"))]
+                        census::wrote(at + j, theirs - j);
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::BackRuns, 1);
+                    }
+                    j = first_same(title_run, old_run, theirs);
+                    host[theirs..j].copy_from_slice(&title[theirs..j]);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::BackKept, (j - theirs) as u64);
+                }
+            }
+        };
         if wide {
             RUNS.with_borrow_mut(|runs| {
                 crate::compare::word_runs(at, host, old, runs);
                 let mut cursor = 0;
                 for &(from, len) in runs.iter() {
                     host[cursor..from].copy_from_slice(&title[cursor..from]);
-                    merge_span(from, from + len, host, &mut written, &mut opened);
+                    merge_span(from, from + len, host, &mut written, &mut opened, open);
                     cursor = from + len;
                 }
                 host[cursor..].copy_from_slice(&title[cursor..]);
             });
         } else {
-            merge_span(0, piece_len, host, &mut written, &mut opened);
+            merge_span(0, piece_len, host, &mut written, &mut opened, open);
         }
         old.copy_from_slice(host);
         written
@@ -1666,24 +1695,66 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
+        // Runs of contiguous pages (capped to MAX_BATCH so thread-local scratch
+        // stays bounded), verified one read and one compare apiece instead of
+        // one apiece per page (a run's read costs one [`read_whole`] and one
+        // [`differ`] across the whole batch).
+        const MAX_BATCH: usize = 16;
         let current: Vec<usize> = TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
-            pages
-                .iter()
-                .copied()
-                .filter(|&page| {
-                    let from = page * PAGE - start;
-                    // SAFETY: a whole page inside the mapping.
-                    let host = unsafe { std::slice::from_raw_parts(self.data.add(from), PAGE) };
-                    read_whole(page * PAGE, title) && !crate::compare::differ(host, title)
-                })
-                .collect()
+            let mut current = Vec::with_capacity(pages.len());
+            let mut at = 0;
+            while at < pages.len() {
+                let first = pages[at];
+                let mut end = at + 1;
+                while end < pages.len() && end - at < MAX_BATCH && pages[end] == pages[end - 1] + 1
+                {
+                    end += 1;
+                }
+                let count = end - at;
+                if count == 1 {
+                    if Self::page_current(self.data, start, first, title) {
+                        current.push(first);
+                    }
+                } else {
+                    title.resize(count * PAGE, 0);
+                    // SAFETY: whole pages inside the mapping.
+                    let host = unsafe {
+                        std::slice::from_raw_parts(
+                            self.data.add(first * PAGE - start),
+                            count * PAGE,
+                        )
+                    };
+                    if read_whole(first * PAGE, title) && !crate::compare::differ(host, title) {
+                        current.extend_from_slice(&pages[at..end]);
+                    } else {
+                        // A page of the run could not be read, or differs:
+                        // its pages one by one, as before.
+                        for &page in &pages[at..end] {
+                            if Self::page_current(self.data, start, page, title) {
+                                current.push(page);
+                            }
+                        }
+                    }
+                }
+                at = end;
+            }
+            current
         });
         let base = start / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         for page in current {
             copied.replace(page - base, Taken::new(now, 0, PAGE));
         }
+    }
+
+    /// Whether title memory's `page` still equals the copy (`title`, scratch
+    /// of at least [`PAGE`]).
+    fn page_current(data: *mut u8, start: usize, page: usize, title: &mut Vec<u8>) -> bool {
+        title.resize(PAGE, 0);
+        let from = page * PAGE - start;
+        // SAFETY: a whole page inside the mapping.
+        let host = unsafe { std::slice::from_raw_parts(data.add(from), PAGE) };
+        read_whole(page * PAGE, title) && !crate::compare::differ(host, title)
     }
 
     /// At submission: copies what changed of `[address, address + len)`
@@ -10033,11 +10104,21 @@ mod tests {
             }
         }
         let mut before_fast = old.clone();
-        let written_fast =
-            shadow_fast.write_gpu_runs(w_fast, &mut host_fast, &mut before_fast, &title_fast);
+        let written_fast = shadow_fast.write_gpu_runs(
+            w_fast,
+            &mut host_fast,
+            &mut before_fast,
+            &title_fast,
+            &mut || crate::watch::writing(w_fast, PAGE),
+        );
         let mut before_slow = old;
-        let written_slow =
-            shadow_slow.write_gpu_runs(w_slow, &mut host_slow, &mut before_slow, &title_slow);
+        let written_slow = shadow_slow.write_gpu_runs(
+            w_slow,
+            &mut host_slow,
+            &mut before_slow,
+            &title_slow,
+            &mut || crate::watch::writing(w_slow, PAGE),
+        );
         assert_eq!(before_fast, host_fast);
         assert_eq!(before_slow, host_slow);
         assert_eq!(written_fast, written_slow);
@@ -10053,6 +10134,36 @@ mod tests {
 
         unregister(0x5eed_1001, w_fast as u64);
         unregister(0x5eed_1002, w_slow as u64);
+    }
+
+    #[test]
+    fn mark_current_batches_contiguous_runs_and_handles_mismatches() {
+        let test = "shadow::tests::mark_current_batches_contiguous_runs_and_handles_mismatches";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        // 20 write-watched pages > MAX_BATCH (16): exercises multi-batch runs,
+        // fallback per page on a mismatching page inside the first batch, and tail batch.
+        const COUNT: usize = 20;
+        let window = watched(COUNT * PAGE);
+        register(0x5eed_1005, window as u64, (COUNT * PAGE) as u64);
+        let shadow = find(window as u64, (COUNT * PAGE) as u64).unwrap();
+        assert_eq!(shadow.update(window, COUNT * PAGE), COUNT * PAGE);
+
+        // Simulate matching host & title updates across all 20 pages, plus a
+        // mismatching page 10 that must remain stale after mark_current.
+        shadow.set_host(window, COUNT * PAGE, 0x22);
+        set_title(window, COUNT * PAGE, 0x22);
+        set_title(window + 10 * PAGE, 16, 0x99);
+        let base_page = window / PAGE;
+        let pages: Vec<usize> = (base_page..base_page + COUNT).collect();
+        shadow.mark_current(&pages);
+
+        assert!(!shadow.stale(window, window + 10 * PAGE));
+        assert!(shadow.stale(window + 10 * PAGE, window + 11 * PAGE));
+        assert!(!shadow.stale(window + 11 * PAGE, window + COUNT * PAGE));
+
+        unregister(0x5eed_1005, window as u64);
     }
 
     #[test]
