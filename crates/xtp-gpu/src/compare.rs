@@ -20,6 +20,12 @@ pub(crate) fn differ(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return true;
     }
+    // The same slice: the copy-back compares a piece with its preimage,
+    // which a copy-back that put the very same bytes back made equal —
+    // answered without a walk of the bytes.
+    if std::ptr::eq(a.as_ptr(), b.as_ptr()) {
+        return false;
+    }
     #[cfg(target_arch = "x86_64")]
     if a.len() >= 32 && avx2() {
         // SAFETY: AVX2 support was checked at runtime and both slices have the
@@ -43,9 +49,12 @@ unsafe fn differ_avx2(a: &[u8], b: &[u8]) -> bool {
 
     let blocks = a.len() / 32;
     let mut at = 0;
+    // Eight vectors a step (256 bytes, two cache lines): half the steps
+    // and tests of the four-vector walk for the piece-sized compares of a
+    // copy-back scan, whose slices are clean almost always.
     while at < blocks {
         let mut any = _mm256_setzero_si256();
-        let end = (at + 4).min(blocks);
+        let end = (at + 8).min(blocks);
         for k in at..end {
             // SAFETY: `k * 32 + 32 <= blocks * 32 <= a.len() == b.len()`.
             let (x, y) = unsafe {
@@ -484,6 +493,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `differ` answers a slice against itself false without a walk of the
+    /// bytes, and the same bytes under two pointers false as well.
+    #[test]
+    fn differ_answers_a_slice_against_itself_false() {
+        let bytes: Vec<u8> = (0..300u32).map(|i| i as u8).collect();
+        assert!(!differ(&bytes, &bytes), "the same slice");
+        let copy = bytes.clone();
+        assert!(!differ(&bytes, &copy), "equal bytes, other pointers");
+        let mut other = bytes.clone();
+        other[50] ^= 1;
+        assert!(differ(&bytes, &other), "one byte differs");
+        assert!(differ(&bytes[..10], &bytes[..11]), "lengths differ");
     }
 
     #[test]
