@@ -3431,11 +3431,20 @@ fn staging_within(
     texture: &ID3D12Resource,
     room: u64,
 ) -> Result<(Arc<Staging>, u64), Staged> {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(BTreeMap::new);
-    if let Some(s) = map.get(&(resource as usize)) {
+    // The state, taken and let go of the map's lock: making its staging
+    // buffer can wait in the kernel (`Host::upload_buffer`), and every
+    // check (`memory_change`), release and stage of any texture takes the
+    // lock — before, a pass once waited out another texture's
+    // `CreateCommittedResource` behind it, the frame's `textures` span
+    // with it.
+    let held = {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref()
+            .and_then(|m| m.get(&(resource as usize)).cloned())
+    };
+    if let Some(s) = held {
         let made = s.make_upload(room)?;
-        return Ok((s.clone(), made));
+        return Ok((s, made));
     }
     let (memory, desc) = crate::resource::texture_memory(resource).ok_or(Staged::Never)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
@@ -3521,6 +3530,7 @@ fn staging_within(
             bytes = layout.size,
             "a texture the title fills gets a staging buffer"
         );
+        STAGED.fetch_add(total, Ordering::Relaxed);
         (
             Some(Upload {
                 buffer,
@@ -3565,10 +3575,24 @@ fn staging_within(
         #[cfg(feature = "diagnostics")]
         seen: Seen::default(),
     });
-    if made > 0 {
-        STAGED.fetch_add(made, Ordering::Relaxed);
+    let raced = {
+        let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(BTreeMap::new);
+        if let Some(existing) = map.get(&(resource as usize)) {
+            Some(existing.clone())
+        } else {
+            map.insert(resource as usize, s.clone());
+            None
+        }
+    };
+    // A state made meanwhile (another pass's stage, a draw's) is as good:
+    // its buffer is made for the caller's room all the same, ours dropped
+    // (after releasing the map lock so `make_upload` cannot block it).
+    if let Some(existing) = raced {
+        drop(s);
+        let made = existing.make_upload(room)?;
+        return Ok((existing, made));
     }
-    map.insert(resource as usize, s.clone());
     Ok((s, made))
 }
 
@@ -7491,5 +7515,44 @@ pub(crate) mod tests {
             type Release = extern "system" fn(This) -> u32;
             assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
         }
+    }
+
+    #[test]
+    fn concurrent_staging_shares_one_state_and_keeps_staged_balanced() {
+        if host().is_none() {
+            return;
+        }
+        let resource = committed(&sampled(64, 64, 28));
+        let started = Instant::now();
+        while crate::resource::host_resource(resource).is_none() {
+            assert!(started.elapsed().as_secs() < 5);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let texture = crate::resource::host_resource(resource).unwrap();
+        let before = staged_total();
+        let addr = resource as usize;
+        let barrier = std::sync::Barrier::new(4);
+        let states: Vec<Arc<Staging>> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        staging(addr as This, texture).expect("staging")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        for s in &states[1..] {
+            assert!(Arc::ptr_eq(&states[0], s));
+        }
+        let bytes = staged_bytes(resource).expect("staged");
+        assert_eq!(staged_total(), before + bytes);
+        drop(states);
+        type Release = extern "system" fn(This) -> u32;
+        assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
+        assert_eq!(staged_total(), before);
     }
 }
