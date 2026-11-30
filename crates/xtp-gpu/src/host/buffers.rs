@@ -410,6 +410,9 @@ pub(crate) fn start(device: &ID3D12Device) {
     for pool in pools {
         pool.start_reserve();
     }
+    // Copies of title buffers on the card by default, unless its memory is
+    // the host's (before anything asks `cards`).
+    crate::shadow::set_cards_default(!gpu_upload_caps(device).1);
     if crate::shadow::cards() {
         let _ = card_pool(device);
     }

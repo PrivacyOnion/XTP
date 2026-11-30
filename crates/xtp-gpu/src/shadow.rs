@@ -34,8 +34,8 @@
 //! the GPU at their place in the list ([`copy`], [`write`]), so they see
 //! what shaders before them wrote and later commands see their result.
 //!
-//! With `XTP_CARD_BUFFERS=1`, big title buffers have their copy in the
-//! card's own memory ([`cards`], off by default;
+//! On a discrete card, title buffers of 1 MiB and more have their copy in
+//! the card's own memory ([`cards`], off with `XTP_CARD_BUFFERS=0`;
 //! the idea comes from fxceless's VIctory fork, commit 578d459, its
 //! `cards`; reimplemented, none of its code is taken): shaders use it there
 //! without going through PCIe, and what they wrote is found on the card.
@@ -5028,32 +5028,44 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the copies of big title buffers are in the card's own memory
-/// (see the module): with `XTP_CARD_BUFFERS=1`. Off by default, every copy
-/// in system memory as before: there shaders read and write it through
-/// PCIe, and finding what they wrote takes a snapshot of each declared
-/// range before the submission and a compare after it, on the CPU: 41.9
-/// and about 80 ms of a Series S world frame, for about 620 MB a frame
-/// (docs/analysis/lazy-copyback.md, session lazyback-mirrors-ab).
-///
-/// shortcut: off until measured on the PC. Its one Series S session there
-/// (n1b-cards, 2026-11-25 01:28) had a title submission run 19.7 s on the
-/// GPU, and the title stopped itself (its watchdog, a write to 0 at RVA
-/// `0x23cf683`); the cause is not known (the card's pool takes 512 MiB of
-/// the card's memory more, near the VidMm admission threshold of
-/// docs/analysis/stall.md?). On the cloud L4, 214 s of world ran with it
-/// and no slow frame, but the merge of what the card found changed still
-/// cost 71 to 78 ms a frame there, and copies in system memory compared
-/// about 230 MB a frame.
+/// [`cards`]'s default: on for a discrete card.
+static CARDS_DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Sets [`cards`]'s default (off for UMA, where nothing is gained), before
+/// any [`cards`].
+pub(crate) fn set_cards_default(on: bool) {
+    let _ = CARDS_DEFAULT.set(on);
+}
+
+/// Whether copies of title buffers of [`card_limits`]'s least size and more
+/// are in the card's memory (see the module): `XTP_CARD_BUFFERS=1` on, `0`
+/// off, else the device's default (off in tests). In system memory shaders
+/// reach a copy through PCIe, it holds RAM pinned, and a snapshot and a CPU
+/// compare find what they wrote (a world frame: 2–3 fps, 4.5–5.9 here).
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("XTP_CARD_BUFFERS").is_ok_and(|v| v.trim() == "1");
+        let default = !cfg!(test) && CARDS_DEFAULT.get().copied().unwrap_or(false);
+        let on = cards_for(std::env::var("XTP_CARD_BUFFERS").ok().as_deref(), default);
         if on {
-            tracing::info!("copies of big title buffers in the card's memory (XTP_CARD_BUFFERS=1)");
+            let (least, most) = card_limits();
+            tracing::info!(
+                least_kib = least >> 10,
+                budget_mib = most >> 20,
+                "title buffer copies on the card (XTP_CARD_BUFFERS=0: in system memory)"
+            );
         }
         on
     })
+}
+
+/// [`cards`] for `XTP_CARD_BUFFERS`: `1` on, `0` off, else `default`.
+fn cards_for(setting: Option<&str>, default: bool) -> bool {
+    match setting.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default,
+    }
 }
 
 /// Whether short aligned uploads into copies on the card go through the scatter
@@ -5068,25 +5080,25 @@ fn card_scatter() -> bool {
 }
 
 /// Parses card-buffer size limits from `min_kb` (`XTP_CARD_BUFFERS_MIN_KB`),
-/// falling back to `min_mb` (`XTP_CARD_BUFFERS_MIN_MB`, default 16 MiB),
+/// falling back to `min_mb` (`XTP_CARD_BUFFERS_MIN_MB`, default 1 MiB),
 /// clamped to at least 64 KiB, and `max_mb` (`XTP_CARD_BUFFERS_MB`, default
-/// 512 MiB).
+/// 1536 MiB).
 fn card_limits_for(min_kb: Option<&str>, min_mb: Option<&str>, max_mb: Option<&str>) -> (u64, u64) {
     let parse = |raw: Option<&str>| raw.and_then(|v| v.trim().parse::<u64>().ok());
     let min = if let Some(kb) = parse(min_kb) {
         kb << 10
     } else {
-        parse(min_mb).unwrap_or(16) << 20
+        parse(min_mb).unwrap_or(1) << 20
     }
     .max(1 << 16);
-    let max = parse(max_mb).unwrap_or(512) << 20;
+    let max = parse(max_mb).unwrap_or(1536) << 20;
     (min, max)
 }
 
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies at once: `XTP_CARD_BUFFERS_MIN_KB` (takes
-/// precedence, floored at 64 KiB) or `XTP_CARD_BUFFERS_MIN_MB` (16), and
-/// `XTP_CARD_BUFFERS_MB` (512). A buffer past the budget keeps its copy in
+/// precedence, floored at 64 KiB) or `XTP_CARD_BUFFERS_MIN_MB` (1), and
+/// `XTP_CARD_BUFFERS_MB` (1536). A buffer past the budget keeps its copy in
 /// system memory, as before. The Series S world makes seven buffers of 24
 /// MB or more, 383 MB in all (session lazyback-mirrors-ab).
 fn card_limits() -> (u64, u64) {
@@ -8640,15 +8652,19 @@ mod tests {
 
     #[test]
     fn card_limits_prefers_min_kb_and_clamps_to_page_floor() {
-        assert_eq!(card_limits_for(None, None, None), (16 << 20, 512 << 20));
+        assert_eq!(card_limits_for(None, None, None), (1 << 20, 1536 << 20));
         assert_eq!(
             card_limits_for(Some("64"), Some("16"), Some("1024")),
             (64 << 10, 1024 << 20)
         );
         assert_eq!(
             card_limits_for(Some("16"), Some("8"), None),
-            (1 << 16, 512 << 20)
+            (1 << 16, 1536 << 20)
         );
+        assert!(cards_for(Some("1"), false));
+        assert!(!cards_for(Some(" 0 "), true));
+        assert!(cards_for(None, true), "the device's default");
+        assert!(!cards_for(None, false));
         assert_eq!(
             card_limits_for(Some("bad"), Some("32"), Some("256")),
             (32 << 20, 256 << 20)
