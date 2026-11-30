@@ -21,9 +21,8 @@
 //! A word that every thread adds to wraps once enough rejected records
 //! have charged it, and lets work in again.
 //!
-//! shortcut: one group walks every record, 64 at a time, so the clamp's
-//! time grows with the records a title passes (43 ms for 2^20 records on
-//! an RTX 4080, by #1510's author).
+//! One group walks the active records 64 at a time. A GPU count can limit
+//! that work even when the title reserves a large argument buffer.
 //!
 //! Indirect rectangle-list draws follow the clamp with an expansion on the
 //! GPU ([`crate::rectangles`]).
@@ -56,6 +55,7 @@ groupshared uint costs[64];
 groupshared uint sizes[64];
 groupshared uint starts[64];
 groupshared uint metrics[16];
+groupshared uint activeRecords;
 
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -67,17 +67,20 @@ void main(uint lane : SV_GroupIndex) {
         uint4 spec = run.Load4(16 + e * 32);
         uint kind = spec.x, stride = spec.y, records = spec.z, flags = spec.w;
         uint4 offsets = run.Load4(32 + e * 32);
-        uint active = records;
-        if (flags & 1) active = min(active, countBuffer.Load(offsets.y));
+        bool counted = (flags & 1) != 0;
+        if (counted && lane == 0) activeRecords = min(records, countBuffer.Load(offsets.y));
         bool measure = (flags & 2) != 0;
         if (measure && lane < 16) metrics[lane] = 0;
         GroupMemoryBarrierWithGroupSync();
+        uint active = counted ? activeRecords : records;
         bool compact = (flags & 4) != 0;
         bool prefix = (flags & 8) != 0;
         uint nativeAt = offsets.z + 16 + 24 * min(records + MAX_GROUPS / LIMIT, MAX_GROUPS);
         uint nativeCount = 0, written = 0;
-        for (uint tile = 0; tile < records; tile += 64) {
-            uint n = min(records - tile, 64u);
+        // Slots beyond the GPU count consume no budget and produce no
+        // commands or metrics. They need no group synchronization either.
+        for (uint tile = 0; tile < active; tile += 64) {
+            uint n = min(active - tile, 64u);
             uint at = offsets.x + (tile + lane) * stride;
             uint cost = 0, size = 0;
             uint3 g = 0;
@@ -1638,6 +1641,57 @@ void main() {
         unsafe {
             assert_eq!(*a.cast::<[u32; 5]>(), [2, 1 << 24, 4, 3, 8]);
             assert_eq!(*b.cast::<[u32; 5]>(), [1, 0, 0, 9, 4]);
+        }
+    }
+
+    #[test]
+    fn sparse_gpu_counts_keep_command_order_and_budget() {
+        let test = "indirect::tests::sparse_gpu_counts_keep_command_order_and_budget";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let list = gpu.new_list().unwrap();
+        const RECORDS: u32 = 512;
+        let (args, data) = gpu.shared_buffer(u64::from(RECORDS) * 16).unwrap();
+        let (count, counts) = gpu.shared_buffer(12).unwrap();
+        // SAFETY: both mapped buffers have the stated sizes and the list is not submitted.
+        unsafe {
+            std::slice::from_raw_parts_mut(data.cast::<[u32; 4]>(), RECORDS as usize).fill([
+                1 << 24,
+                4,
+                3,
+                8,
+            ]);
+            counts.cast::<[u32; 3]>().write([0, 1, RECORDS + 1]);
+        }
+        let outputs = [0, 4, 8].map(|offset| {
+            bound(
+                &list,
+                (&args, 0),
+                (0, 16, RECORDS),
+                Some((&count, offset)),
+                None,
+                Writes::default(),
+                Output::Draw,
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            outputs.each_ref().map(|out| out.dispatched),
+            [true, false, false]
+        );
+        let (_a, zero) = read_commands(&list, &outputs[0], 4);
+        let (_b, one) = read_commands(&list, &outputs[1], 20);
+        let (_c, full) = read_commands(&list, &outputs[2], 4 + 24 + 16);
+        list.close();
+        gpu.execute(&[&list]);
+        gpu.drain();
+        // SAFETY: the list has finished writing the three mapped readbacks.
+        unsafe {
+            assert_eq!(zero.cast::<u32>().read(), 0);
+            assert_eq!(one.cast::<[u32; 5]>().read(), [1, 1 << 24, 4, 3, 8]);
+            assert_eq!(full.cast::<[u32; 5]>().read(), [RECORDS, 1 << 24, 4, 3, 8]);
+            assert_eq!(full.add(28).cast::<[u32; 4]>().read(), [0, 0, 3, 8]);
         }
     }
 
