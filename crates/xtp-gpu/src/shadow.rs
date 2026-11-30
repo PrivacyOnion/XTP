@@ -375,6 +375,12 @@ struct Mirror {
 /// The pages of memory that [`MIRRORS_WRITTEN`] counts.
 const MIRROR_PAGE: usize = 4 << 10;
 
+/// The most spare snapshot mirrors a copy keeps ([`Snapshots::spare`]):
+/// submissions in flight overlap a little, and a copy may snapshot twice
+/// again before a mirror comes back; more would hold the copy's bytes a
+/// second time for nothing.
+const SPARE_MIRRORS: usize = 2;
+
 impl Mirror {
     fn new(len: usize) -> Mirror {
         #[cfg(feature = "diagnostics")]
@@ -633,13 +639,16 @@ fn cold_secs() -> u64 {
     })
 }
 
-/// The most bytes the lone loose windows may hold at once, once per
-/// process: `XTP_LOOSE_BUDGET_MB` or 512; `0` turns the budget off. Past
-/// it, the sweeps and every window made drop the least recently touched
-/// lone windows however warm they are: a world's lookups wander, and
-/// windows left behind push a 16 GiB host into paging that costs more than
-/// the copies they save. Windows a list or a pending submission still
-/// holds are not the budget's to free ([`trim_loose_locked`]).
+/// The most bytes the loose windows may hold at once, once per process:
+/// `XTP_LOOSE_BUDGET_MB` or 512; `0` turns the budget off. Past it, the
+/// sweeps and every window made drop the least recently touched lone
+/// windows however warm they are ([`trim_loose_locked`]): a world's
+/// lookups wander, and windows left behind push a 16 GiB host into paging
+/// that costs more than the copies they save. Windows a list or a pending
+/// submission still holds are not the budget's to free, but their bytes
+/// count toward it, so that a world whose views pin windows past the
+/// budget (a host heap's listing keeps the copies its views named,
+/// `descriptor::host`) does not hold windows without end beside it.
 fn loose_budget() -> u64 {
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -672,15 +681,21 @@ fn any_sweep_on() -> bool {
 /// Drops the lone loose windows ([`loose`]) the cold tests and
 /// [`loose_budget`] ask for, under `LOOSE`'s lock, which the caller holds:
 /// the cold ones ([`is_cold`]) first, then the least recently touched warm
-/// ones while the bytes of the lone windows alone are past the budget.
-/// Windows a list or a pending submission still holds
-/// ([`Arc::strong_count`] above 1) are left for when they come back lone:
-/// the budget counts what a sweep could free, not what pinned windows hold
-/// besides — counting them made every sweep drop every lone window,
-/// whatever it was looked up at, while pinned ones held the budget over,
-/// and the world's next lookup copied each again (1,316 windows and
-/// 1,400 MiB a run at a 512 MiB budget, the paging of which slowed every
-/// read of title memory). Returns the dropped windows, for the caller to
+/// ones while the bytes of all the windows together are past the budget.
+///
+/// The budget counts the pinned windows too, but the warm trim is limited
+/// to a fourth of the budget a sweep: past that, a population pinned for
+/// good (a host heap's listing holds the copies its views named) would
+/// have every sweep drop every lone window whatever it was looked up at,
+/// and the world's next lookup copied each again — 1,316 windows and
+/// 1,400 MiB a run at a 512 MiB budget once, the paging of which slowed
+/// every read of title memory. A fourth of the budget a sweep bounds that
+/// re-copying while the total still comes down to the budget, and a
+/// look-up that finds a covering window still in the map ([`loose`]) is
+/// served by it without a copy at all. Windows a list or a pending
+/// submission still holds ([`Arc::strong_count`] above 1) are never the
+/// sweep's to free: a sole owner in [`LOOSE`] is in no flight anywhere,
+/// on the GPU included. Returns the dropped windows, for the caller to
 /// release with the lock let go (a `Shadow` frees a GPU resource).
 fn trim_loose_locked(
     map: &mut BTreeMap<(u64, u64), Arc<Shadow>>,
@@ -691,6 +706,8 @@ fn trim_loose_locked(
         return Vec::new();
     }
     let budget = loose_budget();
+    // The bytes of all the windows: the budget's measure ([`loose_budget`]).
+    let mut total: u64 = map.values().map(|shadow| shadow.len).sum();
     let mut lone: Vec<(bool, u64, (u64, u64), u64)> = map
         .iter()
         .filter(|(_, shadow)| Arc::strong_count(shadow) == 1)
@@ -706,14 +723,21 @@ fn trim_loose_locked(
     // Cold ones first, then by the time of the last use, so a budget past
     // trims the least recently touched.
     lone.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut held: u64 = lone.iter().map(|&(.., len)| len).sum();
     let mut out = Vec::new();
+    // The most bytes of warm lone windows a sweep gives up (a fourth of the
+    // budget): the re-copying a population pinned past the budget costs is
+    // bounded at this a sweep ([`trim_loose_locked`]'s doc).
+    let warm_cap = budget / 4;
+    let mut warm = 0;
     for (is_cold, _, key, len) in lone {
-        if !is_cold && (budget == 0 || held <= budget) {
+        if !is_cold && (budget == 0 || total <= budget || warm >= warm_cap) {
             break;
         }
         if let Some(shadow) = map.remove(&key) {
-            held -= len;
+            total = total.saturating_sub(len);
+            if !is_cold {
+                warm += len;
+            }
             out.push(shadow);
         }
     }
@@ -728,6 +752,11 @@ fn trim_loose_locked(
 /// GPU included. A window asked for again is copied again from title
 /// memory; its write-watch restarts empty, as if it had just been made.
 ///
+/// The spare snapshot mirrors of the cold windows that stay (pinned ones,
+/// which [`trim_loose_locked`] cannot drop) go too: a window nobody writes
+/// through is far from snapshotting, and a mirror made again costs only
+/// its first taking's page faults ([`Shadow::trim_spare_mirrors`]).
+///
 /// Past [`loose_budget`]'s memory, the least recently touched lone windows
 /// go too, however warm ([`trim_loose_locked`]).
 fn evict_cold(now: u64) {
@@ -735,9 +764,17 @@ fn evict_cold(now: u64) {
         return;
     }
     let secs = now_secs();
-    let dropped = {
+    let (dropped, cold) = {
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        trim_loose_locked(&mut map, now, secs)
+        let dropped = trim_loose_locked(&mut map, now, secs);
+        // Cloned with the map's lock held, their mirrors trimmed with it
+        // let go (the mirrors sit behind the copy's own lock).
+        let cold: Vec<Arc<Shadow>> = map
+            .values()
+            .filter(|shadow| is_cold(shadow, now, secs))
+            .cloned()
+            .collect();
+        (dropped, cold)
     };
     if !dropped.is_empty() {
         tracing::debug!(
@@ -748,6 +785,9 @@ fn evict_cold(now: u64) {
     }
     // Dropped with the lock released: a `Shadow` frees a GPU resource.
     drop(dropped);
+    for shadow in cold {
+        shadow.trim_spare_mirrors();
+    }
 }
 
 /// The most bytes the copies of registered buffers ([`find`]) may hold at
@@ -1255,6 +1295,18 @@ impl Shadow {
         }
     }
 
+    /// Drops the copy's spare snapshot mirrors ([`Snapshots::spare`]): the
+    /// memory of the next snapshots, which a cold copy does not need until
+    /// it is used again ([`evict_cold`]; a mirror made again costs only its
+    /// first taking's page faults). The live snapshots' mirrors keep.
+    fn trim_spare_mirrors(&self) {
+        self.before
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .spare
+            .clear();
+    }
+
     /// At the preparation of `submission`: a buffer copy it records on the
     /// GPU writes `[address, address + len)` of the copy, which refreshes
     /// leave alone until [`Shadow::write_back`] has put it in title memory.
@@ -1505,9 +1557,16 @@ impl Shadow {
                 .position(|b| b.submission == submission)
         {
             // Its mirror serves the copy's next snapshots (unless each is to
-            // have fresh memory).
+            // have fresh memory); no more than a couple ([`SPARE_MIRRORS`]):
+            // more spare mirrors of the same copy would hold its bytes a
+            // second time for nothing (a 16 GiB host pages them out
+            // meanwhile), and the oldest is the one the least submissions
+            // have touched since.
             let done = snapshots.live.swap_remove(i);
             if mirrors_kept() {
+                while snapshots.spare.len() >= SPARE_MIRRORS {
+                    snapshots.spare.remove(0);
+                }
                 snapshots.spare.push(done.mirror);
             } else {
                 snapshots.spare.clear();
@@ -6626,15 +6685,43 @@ fn window_for(asked: Option<&str>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// An existing window copy that covers all of `[start, end)`, the most
+/// recently touched of them: a lookup whose reach differs from an earlier
+/// one's (a view's end is its own) would otherwise copy an overlapping
+/// window of the same title memory, and windows past [`loose_budget`] page
+/// a 16 GiB host ([`trim_loose_locked`]). Only windows starting at or
+/// before `start` can cover it, which the range bound asks for; the one
+/// reused is the one used last (`Shadow::cold_at`), so the sweep does not
+/// drop the one the next lookups share.
+fn covering_loose(
+    map: &BTreeMap<(u64, u64), Arc<Shadow>>,
+    start: u64,
+    end: u64,
+) -> Option<Arc<Shadow>> {
+    let mut best: Option<(u64, &Arc<Shadow>)> = None;
+    for (&(at, len), shadow) in map.range(..=(start, u64::MAX)) {
+        // `at <= start` the range's bound gives; the cover needs all of the
+        // lookup's reach (offsets in the window are title addresses here).
+        if end - at <= len {
+            let touched = shadow.cold_at.load(Ordering::Relaxed);
+            if best.is_none_or(|(junior, _)| touched > junior) {
+                best = Some((touched, shadow));
+            }
+        }
+    }
+    best.map(|(_, shadow)| shadow.clone())
+}
+
 fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     let win = window();
     let start = address & !(win - 1);
     let len = end.next_multiple_of(win) - start;
-    let found = LOOSE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(start, len))
-        .cloned();
+    let found = {
+        let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&(start, len))
+            .cloned()
+            .or_else(|| covering_loose(&map, start, end))
+    };
     if let Some(shadow) = found {
         shadow.note_lookup(address, end);
         return Some(shadow);
@@ -7441,14 +7528,17 @@ mod tests {
         );
     }
 
-    /// A window a flight holds does not spend the budget of the lone ones:
-    /// the budget counts what a sweep could free, so a pinned window over
-    /// it does not churn every lone window the world looked up at (they
-    /// were copied again, and read title memory again, for nothing). In a
+    /// The budget counts the windows a flight holds ([`loose_budget`]): a
+    /// world whose views pin windows past it (a host heap's listing keeps
+    /// the copies its views named) does not hold lone windows without end
+    /// beside them, and a sweep gives up no more warm lone windows than a
+    /// fourth of the budget ([`trim_loose_locked`]) — before, counting the
+    /// pinned ones had every sweep drop every lone window whatever it was
+    /// looked up at, and the world's next lookup copied each again. In a
     /// process of its own, for the settings read once.
     #[test]
-    fn a_pinned_window_does_not_spend_the_budget_of_the_lone_ones() {
-        let test = "shadow::tests::a_pinned_window_does_not_spend_the_budget_of_the_lone_ones";
+    fn the_loose_budget_counts_windows_a_flight_holds() {
+        let test = "shadow::tests::the_loose_budget_counts_windows_a_flight_holds";
         alone_with(
             test,
             &[
@@ -7461,49 +7551,198 @@ mod tests {
                 let Some(_gpu) = crate::testgpu::device(test) else {
                     return;
                 };
-                let mut keys = Vec::new();
+                assert_eq!(loose_budget(), 1 << 20, "the budget of the test");
+                assert_eq!(window(), 256 << 10, "the window size of the test");
+                let lone = || {
+                    LOOSE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .filter(|shadow| Arc::strong_count(shadow) == 1)
+                        .count()
+                };
+                // Four windows the test holds: the budget's 1 MiB, spent
+                // on them.
                 let mut held = Vec::new();
-                for _ in 0..5 {
+                for _ in 0..4 {
                     let base = watched(PAGE) as u64;
-                    let shadow = find(base + 0x40, 0x40).expect("a window copy");
-                    keys.push((shadow.start, shadow.len));
-                    held.push(shadow);
+                    held.push(find(base + 0x40, 0x40).expect("a window copy"));
                 }
-                // The last made is the lone one (warm: looked up at its
-                // making, and the coldest of them, so the trims below are
-                // not a tie); the other four are pinned.
-                let lone = keys.pop().expect("a window");
-                let lone_shadow = held.pop().expect("the lone window's copy");
-                let secs = now_secs();
-                lone_shadow.cold_at.store(secs, Ordering::Relaxed);
-                drop(lone_shadow);
-                for (i, shadow) in held.iter().enumerate() {
-                    shadow.cold_at.store(secs + 1 + i as u64, Ordering::Relaxed);
-                }
-                // Five windows of 256 KiB are past the 1 MiB budget; the
-                // pinned ones cannot go, and the lone one is warm.
+                // A warm lone window beside them: the five are past the
+                // budget together, so the sweep takes the lone one — the
+                // pinned ones are not the sweep's to free.
+                let base = watched(PAGE) as u64;
+                let lone_window = find(base + 0x40, 0x40).expect("a window copy");
+                let lone_key = (lone_window.start, lone_window.len);
+                drop(lone_window);
                 evict_cold(SUBMISSIONS.load(Ordering::Relaxed).max(1));
                 {
-                    let held = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+                    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
                     assert!(
-                        held.contains_key(&lone),
-                        "the lone window stayed: the pinned ones do not spend its budget"
+                        !map.contains_key(&lone_key),
+                        "the budget counts the pinned windows beside the lone one"
                     );
-                    assert_eq!(held.len(), 5, "nothing went");
+                    assert_eq!(
+                        map.len(),
+                        4,
+                        "the pinned ones stay: not the sweep's to free"
+                    );
                 }
-                // Lone themselves, the five are past the budget: the least
-                // recently touched go until within it.
+                // A sweep gives up one window of warm lone ones (a fourth
+                // of the budget is one window of the test's), however far
+                // past the budget the pinned ones hold it: the world's
+                // lookups are not copied again wholesale a sweep.
+                for _ in 0..3 {
+                    let base = watched(PAGE) as u64;
+                    drop(find(base + 0x40, 0x40).expect("a window copy"));
+                    assert_eq!(
+                        lone(),
+                        1,
+                        "no more than a fourth of the budget of warm trim a sweep"
+                    );
+                }
+                assert_eq!(
+                    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                    5,
+                    "the four pinned and the one lone the trim left"
+                );
+                // The tests' holds let go, the five are within the budget:
+                // the sweeps leave them be.
                 drop(held);
                 evict_cold(SUBMISSIONS.load(Ordering::Relaxed).max(1));
-                let held = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-                let bytes: u64 = held.values().map(|s| s.len).sum();
+                let bytes: u64 = LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .map(|s| s.len)
+                    .sum();
                 assert!(bytes <= loose_budget(), "{bytes} bytes past the budget");
-                assert!(
-                    !held.contains_key(&lone),
-                    "the least recently touched went first"
-                );
             },
         );
+    }
+
+    /// A lookup whose reach differs from an earlier one's is served by the
+    /// window that covers it ([`loose`]): no overlapping copy of the same
+    /// title memory made. In a process of its own, for the window size
+    /// read once.
+    #[test]
+    fn a_lookup_reuses_a_window_that_covers_it() {
+        let test = "shadow::tests::a_lookup_reuses_a_window_that_covers_it";
+        alone_with(test, &[("XTP_SHADOW_WINDOW_KIB", "256")], || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            assert_eq!(window(), 256 << 10, "the window size of the test");
+            let base = watched(PAGE) as u64;
+            // A two-window lookup: one copy of both windows.
+            let wide = find(base + 0x40, window() + PAGE as u64).expect("a window copy");
+            assert_eq!(wide.len, 2 * window(), "both windows of the lookup");
+            // A one-window lookup inside it: the wide copy serves it.
+            let narrow = find(wide.start + 0x100, 0x10).expect("a window copy");
+            assert!(
+                Arc::ptr_eq(&narrow, &wide),
+                "the covering window serves the lookup"
+            );
+            assert_eq!(
+                LOOSE.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                1,
+                "no overlapping window made"
+            );
+            // A lookup reaching past it needs more than the wide copy
+            // holds: its own window again.
+            let wider = find(base + 0x80, window() * 2).expect("a window copy");
+            assert_eq!(wider.len, 3 * window(), "the reach of the lookup");
+            assert_eq!(
+                LOOSE.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                2,
+                "a second window for the wider lookup"
+            );
+        });
+    }
+
+    /// A copy keeps no more spare snapshot mirrors than
+    /// [`SPARE_MIRRORS`]: more would hold the copy's bytes a second time
+    /// for nothing ([`Snapshots::spare`]).
+    #[test]
+    fn a_copy_keeps_no_more_than_a_couple_of_spare_mirrors() {
+        let test = "shadow::tests::a_copy_keeps_no_more_than_a_couple_of_spare_mirrors";
+        alone(test, || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let window = watched(2 * PAGE);
+            let shadow = find(window as u64, (2 * PAGE) as u64).expect("a host copy");
+            shadow.update(window, 2 * PAGE);
+            let (a, b, c) = (submission(), submission(), submission());
+            shadow.writing(a, window, PAGE);
+            shadow.writing(b, window + PAGE, PAGE);
+            shadow.writing(c, window, PAGE);
+            assert_eq!(
+                shadow.before.read().unwrap().live.len(),
+                3,
+                "one mirror each in flight"
+            );
+            shadow.set_host(window + 0x10, 4, 0x61);
+            assert_eq!(shadow.copy_back(a, window, PAGE), 4);
+            assert_eq!(shadow.copy_back(b, window + PAGE, PAGE), 0);
+            assert_eq!(
+                shadow.before.read().unwrap().spare.len(),
+                SPARE_MIRRORS,
+                "two spare: the cap not reached yet"
+            );
+            // The third's mirror would be a third copy of the copy's bytes:
+            // the oldest spare goes instead.
+            assert_eq!(shadow.copy_back(c, window, PAGE), 0);
+            assert_eq!(
+                shadow.before.read().unwrap().spare.len(),
+                SPARE_MIRRORS,
+                "the cap"
+            );
+        });
+    }
+
+    /// The sweep drops the spare snapshot mirrors of the cold windows it
+    /// keeps ([`evict_cold`]): a window nobody writes through is far from
+    /// snapshotting, and a mirror made again costs only its first taking's
+    /// page faults. A window the test holds is pinned (the sweep cannot
+    /// drop it), and its mirror goes all the same.
+    #[test]
+    fn the_sweep_drops_the_mirrors_of_the_cold_windows_it_keeps() {
+        let test = "shadow::tests::the_sweep_drops_the_mirrors_of_the_cold_windows_it_keeps";
+        alone(test, || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let window = watched(2 * PAGE);
+            let shadow = find(window as u64, (2 * PAGE) as u64).expect("a host copy");
+            shadow.update(window, 2 * PAGE);
+            let a = submission();
+            shadow.writing(a, window, PAGE);
+            shadow.set_host(window + 0x10, 4, 0x61);
+            assert_eq!(shadow.copy_back(a, window, PAGE), 4);
+            assert_eq!(
+                shadow.before.read().unwrap().spare.len(),
+                1,
+                "the mirror kept for the next snapshots"
+            );
+            // As cold as it gets, and pinned by the test's hold.
+            shadow.looked[0].store(1, Ordering::Relaxed);
+            shadow.cold_at.store(0, Ordering::Relaxed);
+            let key = (shadow.start, shadow.len);
+            evict_cold(SUBMISSIONS.load(Ordering::Relaxed).max(1));
+            assert!(
+                LOOSE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&key),
+                "kept while the test holds it"
+            );
+            assert_eq!(
+                shadow.before.read().unwrap().spare.len(),
+                0,
+                "the mirror of a cold window goes"
+            );
+        });
     }
 
     /// The time test alone sweeps: `XTP_SHADOW_COLD_FRAMES=0` with
