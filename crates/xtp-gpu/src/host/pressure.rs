@@ -55,9 +55,18 @@ pub(crate) const PRESSURED_OFF: u64 = 72;
 pub(crate) const CRITICAL_ON: u64 = 88;
 pub(crate) const CRITICAL_OFF: u64 = 82;
 
+/// The physical memory load (percent of RAM in use, Windows' own reading)
+/// that makes the RAM short, and the one it takes to leave that state.
+/// The shared segment and the commit can both look fine while the host
+/// pages: a 16 GiB host held 22 GiB of private commit with a 6 GiB working
+/// set and half its shared segment free.
+pub(crate) const RAM_SHORT_ON: u32 = 90;
+pub(crate) const RAM_SHORT_OFF: u32 = 84;
+
 static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
 static SHARED_CRITICAL: AtomicBool = AtomicBool::new(false);
 static COMMIT_CRITICAL: AtomicBool = AtomicBool::new(false);
+static RAM_SHORT: AtomicBool = AtomicBool::new(false);
 /// Until when (ms) an allocation refused lately keeps the pressure
 /// critical.
 static OOM_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -101,9 +110,20 @@ pub(crate) fn commit_critical(commit_available: u64) -> bool {
     commit_available < CRITICAL_COMMIT
 }
 
-/// Commit available (page file and RAM still uncommitted) in bytes, from
-/// `GlobalMemoryStatusEx`. `None` if Windows cannot tell.
-fn commit_available() -> Option<u64> {
+/// Whether the RAM is short with `load` percent of it in use, after
+/// `was` (the state of the last reading).
+pub(crate) fn next_ram_short(was: bool, load: u32) -> bool {
+    if was {
+        load >= RAM_SHORT_OFF
+    } else {
+        load >= RAM_SHORT_ON
+    }
+}
+
+/// Commit available (page file and RAM still uncommitted) in bytes and
+/// the physical memory load in percent, from `GlobalMemoryStatusEx`.
+/// `None` if Windows cannot tell.
+fn memory_status() -> Option<(u64, u32)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -111,7 +131,15 @@ fn commit_available() -> Option<u64> {
     };
     // SAFETY: a sized structure of ours.
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-    ok.then_some(status.ullAvailPageFile)
+    ok.then_some((status.ullAvailPageFile, status.dwMemoryLoad))
+}
+
+/// Whether the host's RAM is short now ([`RAM_SHORT_ON`]): spare memory
+/// kept ahead of need goes back to the OS (the buffer pools' slack heaps,
+/// `host::buffers`). Apart from [`pressured`], whose readers drop memory
+/// that is still warm.
+pub(crate) fn ram_short() -> bool {
+    enabled() && RAM_SHORT.load(Ordering::Relaxed)
 }
 
 /// The host's memory pressure now: any of the shared segment's pressured
@@ -200,13 +228,31 @@ pub(crate) fn refresh(device: &ID3D12Device) {
             );
         }
     }
-    let commit = commit_available().is_some_and(commit_critical);
+    let status = memory_status();
+    let commit = status.is_some_and(|(available, _)| commit_critical(available));
     let was = COMMIT_CRITICAL.swap(commit, Ordering::Relaxed);
     if commit && !was {
         tracing::warn!(
             commit_critical_mib = CRITICAL_COMMIT >> 20,
             "the OS commit is nearly spent: retired memory is dropped and snapshot rooms are not kept"
         );
+    }
+    if let Some((_, load)) = status {
+        let was = RAM_SHORT.load(Ordering::Relaxed);
+        let short = next_ram_short(was, load);
+        RAM_SHORT.store(short, Ordering::Relaxed);
+        if short != was {
+            tracing::info!(
+                load_pct = load,
+                short,
+                "the host's RAM {}",
+                if short {
+                    "is short: idle spare buffer heaps go back to the OS"
+                } else {
+                    "is no longer short"
+                }
+            );
+        }
     }
 }
 
@@ -295,6 +341,19 @@ mod tests {
         assert!(commit_critical(0));
         assert!(!commit_critical(CRITICAL_COMMIT));
         assert!(!commit_critical(4 * GIB));
+    }
+
+    /// The RAM gets short at 90 % in use and stays so down to 84 %, so a
+    /// load near either line does not flip it at every reading.
+    #[test]
+    fn the_ram_is_short_from_90_percent_and_held_to_84() {
+        assert!(!next_ram_short(false, RAM_SHORT_ON - 1));
+        assert!(next_ram_short(false, RAM_SHORT_ON));
+        assert!(next_ram_short(false, 100));
+        assert!(next_ram_short(true, RAM_SHORT_ON - 1), "held");
+        assert!(next_ram_short(true, RAM_SHORT_OFF));
+        assert!(!next_ram_short(true, RAM_SHORT_OFF - 1));
+        assert!(!next_ram_short(false, RAM_SHORT_OFF), "not reached yet");
     }
 
     #[test]

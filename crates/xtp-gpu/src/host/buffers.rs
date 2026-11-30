@@ -19,7 +19,10 @@
 //! The reserve thread keeps at least [`RESERVE`] bytes free in each pool
 //! (bounded by the remaining payload budget for VRAM copies),
 //! makes a heap when a thread waits for room, and releases empty heaps
-//! past one heap's worth of spare room. A buffer larger than a heap gets a
+//! past one heap's worth of spare room; while the host is short of memory
+//! (its RAM, `host::pressure::ram_short`, or the shared segment) an empty
+//! heap within that slack goes too once it has idled [`SPARE_IDLE`], the
+//! reserve itself always kept. A buffer larger than a heap gets a
 //! heap of its own, made on the asking thread. `XTP_BUFFER_POOL=0` brings
 //! back the committed buffers.
 //!
@@ -63,6 +66,40 @@ const HEAP: u64 = 256 << 20;
 const HEAP: u64 = 4 << 20;
 /// Free bytes the reserve thread keeps in each pool.
 const RESERVE: u64 = HEAP / 2;
+/// How long an empty heap beyond the reserve stays while the host is short
+/// of memory ([`Weigh::lean`]): past it the heap's slack goes back to the
+/// OS. System and upload heaps are pinned in RAM while resident, and a
+/// pool kept up to a heap and a half free whatever the host's paging.
+const SPARE_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often the reserve thread looks at its heaps without being woken
+/// (the host's memory changes without telling it).
+const SPARE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What the reserve thread weighs to release an empty heap: the pool's
+/// free bytes, its reserve, the slack kept beyond it, and whether the host
+/// is short of memory now.
+#[derive(Clone, Copy)]
+struct Weigh {
+    spare: u64,
+    target: u64,
+    slack: u64,
+    lean: bool,
+    now: std::time::Instant,
+}
+
+impl Weigh {
+    /// Whether an empty heap of `size` bytes, empty since `since`, goes:
+    /// past the reserve and the slack; or, short of memory, past the
+    /// reserve alone once it has been empty [`SPARE_IDLE`] (one a burst
+    /// of demand empties and fills again stays).
+    fn releases(&self, size: u64, since: Option<std::time::Instant>) -> bool {
+        let left = self.spare.saturating_sub(size);
+        left >= self.target + self.slack
+            || (self.lean
+                && left >= self.target
+                && since.is_some_and(|t| self.now.saturating_duration_since(t) >= SPARE_IDLE))
+    }
+}
 
 /// Free ranges of a heap: best fit, merged when given back.
 #[derive(Default)]
@@ -174,6 +211,8 @@ struct Heap {
     /// bytes; a new heap is zeroed).
     used: Vec<bool>,
     rt_reservation: Option<RtReservation>,
+    /// Since when no buffer has been in it (`None`: one is).
+    empty_since: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -206,6 +245,7 @@ impl State {
             .filter(|h| h.free.largest() >= len)
             .min_by_key(|h| h.free.largest())?;
         let offset = heap.free.take(len)?;
+        heap.empty_since = None;
         let mut dirty: Vec<(u64, u64)> = Vec::new();
         for unit in offset / ALIGN..(offset + len) / ALIGN {
             if std::mem::replace(&mut heap.used[unit as usize], true) {
@@ -229,6 +269,7 @@ impl State {
         self.next_id += 1;
         self.heaps.push(Heap {
             rt_reservation: None,
+            empty_since: Some(std::time::Instant::now()),
             id,
             heap,
             size,
@@ -257,6 +298,9 @@ pub(crate) struct Pool {
     changed: Condvar,
     /// Microseconds title threads waited for room, and how many times.
     waited: [AtomicU64; 2],
+    /// Empty heaps released within the slack while the host was short of
+    /// memory ([`Weigh::lean`]), since the start.
+    lean_released: AtomicU64,
 }
 
 // SAFETY: D3D12 devices and heaps are free-threaded.
@@ -537,8 +581,12 @@ pub(crate) fn summary() -> Option<String> {
             } else {
                 format!(" (by caller: {callers})")
             };
+            let lean = match p.lean_released.load(Ordering::Relaxed) {
+                0 => String::new(),
+                n => format!(", {n} idle heaps given back short of memory"),
+            };
             format!(
-                "{:?} {heaps} heaps {} MiB, {} MiB used, {waits} waits {:.1} ms{callers}",
+                "{:?} {heaps} heaps {} MiB, {} MiB used, {waits} waits {:.1} ms{lean}{callers}",
                 p.kind,
                 reserved >> 20,
                 (reserved - free) >> 20,
@@ -558,6 +606,7 @@ impl Pool {
             state: Mutex::default(),
             changed: Condvar::new(),
             waited: Default::default(),
+            lean_released: AtomicU64::new(0),
         }
     }
 
@@ -650,17 +699,34 @@ impl Pool {
                     if (spare < target || s.waiting > 0) && !s.failed {
                         break None;
                     }
-                    // An empty heap the rest of the reserve can spare.
-                    if let Some(i) = s.heaps.iter().position(|h| h.free.free == h.size)
-                        && spare - s.heaps[i].size
-                            >= target + if self.kind == Kind::Card { 0 } else { HEAP }
-                    {
+                    // An empty heap the rest of the reserve can spare: with
+                    // a heap's slack beyond it, or without once the heap
+                    // idled while the host is short of memory.
+                    let weigh = Weigh {
+                        spare,
+                        target,
+                        slack: if self.kind == Kind::Card { 0 } else { HEAP },
+                        lean: crate::host::pressure::ram_short()
+                            || crate::host::pressure::pressured(),
+                        now: std::time::Instant::now(),
+                    };
+                    if let Some(i) = s.heaps.iter().position(|h| {
+                        h.free.free == h.size && weigh.releases(h.size, h.empty_since)
+                    }) {
                         let heap = s.heaps.swap_remove(i);
+                        if spare - heap.size < target + weigh.slack {
+                            self.lean_released.fetch_add(1, Ordering::Relaxed);
+                        }
                         break Some(heap.heap);
                     }
-                    // After a failure, again only once room is wanted anew.
-                    s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
-                    if s.waiting > 0 && s.failed {
+                    // After a failure, again only once room is wanted anew
+                    // (a wake-up, not the tick that looks at idle heaps).
+                    let (woken, waited) = self
+                        .changed
+                        .wait_timeout(s, SPARE_TICK)
+                        .unwrap_or_else(|e| e.into_inner());
+                    s = woken;
+                    if !waited.timed_out() && s.waiting > 0 && s.failed {
                         s.failed = false;
                     }
                 }
@@ -727,8 +793,11 @@ impl Pool {
         if let Some(i) = s.heaps.iter().position(|h| h.id == heap) {
             let h = &mut s.heaps[i];
             h.free.give(offset, len);
-            if h.rt_reservation.is_some() && h.free.free == h.size {
-                s.heaps.swap_remove(i);
+            if h.free.free == h.size {
+                h.empty_since = Some(std::time::Instant::now());
+                if h.rt_reservation.is_some() {
+                    s.heaps.swap_remove(i);
+                }
             }
         }
         // Room for a waiting thread, or an empty heap to release.
@@ -1051,6 +1120,47 @@ mod tests {
         assert!(!by_caller(Kind::Card, 6).contains(&line));
     }
 
+    /// An empty heap goes past the reserve and a heap's slack; short of
+    /// memory, past the reserve alone, once it has been empty
+    /// [`SPARE_IDLE`]; never into the reserve.
+    #[test]
+    fn the_slack_heap_goes_only_idle_and_short_of_memory() {
+        let now = std::time::Instant::now();
+        let long_ago = now.checked_sub(SPARE_IDLE).unwrap();
+        let lately = now.checked_sub(SPARE_IDLE / 2).unwrap();
+        // Two empty heaps free beside a reserve of half a heap.
+        let weigh = |lean| Weigh {
+            spare: 2 * HEAP,
+            target: RESERVE,
+            slack: HEAP,
+            lean,
+            now,
+        };
+        // Within the slack: kept, short of memory or not, unless idle.
+        assert!(!weigh(false).releases(HEAP, Some(long_ago)));
+        assert!(!weigh(true).releases(HEAP, Some(lately)));
+        assert!(!weigh(true).releases(HEAP, None), "in use a moment ago");
+        assert!(weigh(true).releases(HEAP, Some(long_ago)));
+        // Past the slack: goes at once, as before.
+        let roomy = Weigh {
+            spare: 3 * HEAP,
+            ..weigh(false)
+        };
+        assert!(roomy.releases(HEAP, None));
+        // Never into the reserve, however idle.
+        let tight = Weigh {
+            spare: HEAP + RESERVE - ALIGN,
+            ..weigh(true)
+        };
+        assert!(!tight.releases(HEAP, Some(long_ago)));
+        // The card's pool has no slack: its rule is unchanged.
+        let card = Weigh {
+            slack: 0,
+            ..weigh(false)
+        };
+        assert!(card.releases(HEAP, None));
+    }
+
     #[test]
     fn ranges_take_the_best_fit_and_merge_what_comes_back() {
         let mut r = Ranges::new(10 * ALIGN);
@@ -1128,6 +1238,7 @@ mod tests {
             state: Mutex::default(),
             changed: Condvar::new(),
             waited: Default::default(),
+            lean_released: AtomicU64::new(0),
         }));
         let add = || {
             let heap = pool.make_heap(HEAP).expect("a heap");
@@ -1188,6 +1299,7 @@ mod tests {
             state: Mutex::default(),
             changed: Condvar::new(),
             waited: Default::default(),
+            lean_released: AtomicU64::new(0),
         }));
         std::thread::spawn(move || pool.reserve());
         // More than the reserve holds: most of them wait for heaps.
