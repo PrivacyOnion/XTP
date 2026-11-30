@@ -50,7 +50,9 @@
 //! so such a write does not fault: after it the runtime looks up the
 //! title's views of the pages written and opens their guards ([`writing`]),
 //! before the request's status says it completed, which is when the title
-//! may read them. While nothing is guarded ([`guarding`]) it does not look.
+//! may read them. Without a guarded block of its own (checked without the
+//! guards' lock, per range) it does not look, even when other views are
+//! guarded.
 //!
 //! The kernel's writes into title memory for the runtime (file reads,
 //! DirectStorage's raw reads) do not fault into our handler either: a
@@ -66,10 +68,12 @@
 //!
 //! Costs (the review of the VIctory #464 and #490 ports; gpu-measure.md
 //! §4, run1's world frames): the 4.6 to 9.9 GB a world frame checks is not
-//! reduced yet. `guard` walks every block of an asking with one to four set
-//! lookups each (one for a clean block), and `writes` and the copies'
-//! `copy_stale` walk every page. The [`writing`] fast path never fires in
-//! the world, where some view is always guarded. Cutting that volume is
+//! reduced yet. `guard` walks the runs of blocks an asking finds not clean
+//! (one walk of its clean blocks finds them all; the lookups of the other
+//! sets are one per member they have in the asking, not one per block), and
+//! `writes` and the copies' `copy_stale` walk every page. The [`writing`]
+//! fast path fires for the ranges the runtime writes that hold no guarded
+//! block of their own, without the guards' lock. Cutting that volume is
 //! G16 to G18's. Other views (the VIctory #1122 port): `protect` asks the
 //! runtime's index once per run it guards, and a write only for the blocks
 //! a guard linked to other views (`Guards::aliased`), so a write where no
@@ -555,6 +559,30 @@ impl FaultPages {
         }
     }
 
+    /// Whether any entry in `pages` is set, without allocating and without
+    /// the guards' lock: a reader (`writing`'s shortcut) scans the words
+    /// of the regions noted, skipping the ones never allocated whole.
+    fn any(&self, pages: Range<usize>) -> bool {
+        let mut at = pages.start;
+        while at < pages.end {
+            let Some(bits) = self.0.get(at >> 16).and_then(OnceLock::get) else {
+                // No entry of this 4 GiB region was ever noted: none can be
+                // set in it (and ranges past the address space end here).
+                at = ((at >> 16) + 1) << 16;
+                continue;
+            };
+            let bit = at & 63;
+            let len = (pages.end - at).min(64 - bit);
+            let mask = (u64::MAX >> (64 - len)) << bit;
+            if bits[(at >> 6) & 1023].load(SeqCst) & mask != 0 {
+                return true;
+            }
+            // Nothing set of the range's entries in this word: past it.
+            at = (at | 63) + 1;
+        }
+        false
+    }
+
     /// Returns the end of the contiguous run of set bits starting at `page`,
     /// capped at `limit`.
     fn contiguous_set_end(&self, mut page: usize, limit: usize) -> usize {
@@ -623,6 +651,59 @@ fn aliases(blocks: Range<usize>, out: &mut Vec<(usize, usize)>) {
     out.retain(|&(block, other)| block != other);
 }
 
+/// The members of one of the guards' sets across an asked range, to walk
+/// beside the blocks instead of looking each block up: one step per member
+/// the set has in the range, and none at all where it has none (the common
+/// case, probed first).
+struct Members {
+    rest: Vec<usize>,
+    at: usize,
+}
+
+impl Members {
+    fn of(set: &BTreeSet<usize>, first: usize, last: usize) -> Self {
+        let rest = if set.range(first..last).next().is_some() {
+            set.range(first..last).copied().collect()
+        } else {
+            Vec::new()
+        };
+        Self { rest, at: 0 }
+    }
+
+    /// Whether `block` is a member, consuming it: the blocks are asked in
+    /// order, so one pass answers for the range.
+    fn take(&mut self, block: usize) -> bool {
+        match self.rest.get(self.at) {
+            Some(&next) if next == block => {
+                self.at += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The runs of blocks in `[first, last)` not noted clean: what the asking
+/// reports and guards again. One walk of `clean` finds them all, where the
+/// asking looked every block up; the clean blocks between them only closed
+/// the run, which each run's end does here. A block is clean only while it
+/// is protected, and the blocks a kernel write opens and the placeholders
+/// are not protected, so the runs hold everything the loop below acts on.
+fn dirty_runs(g: &Guards, first: usize, last: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut prev = first;
+    for block in g.clean.range(first..last).copied() {
+        if block > prev {
+            runs.push((prev, block));
+        }
+        prev = block + 1;
+    }
+    if prev < last {
+        runs.push((prev, last));
+    }
+    runs
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (through any view of them), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -648,28 +729,40 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // Blocks the kernel is writing for the runtime: left open, reported
     // written, not clean (see `kernel_writing`).
     let flying = flying(first..last);
-    for block in first..=last {
-        #[cfg(feature = "diagnostics")]
-        if block < last && g.absent.contains(&block) {
-            crate::copystat::add(crate::copystat::C::Absent, 1);
-        }
-        let landing = block < last && (is_flying(&flying, block) || g.opening.contains(&block));
-        let open =
-            block < last && (landing || !g.clean.contains(&block)) && !g.absent.contains(&block);
-        if open {
-            written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
-            if landing {
-                // Its write opens it if a guard got there first.
-            } else if g.protected.contains(&block) {
-                // Written through the runtime, still read-only.
-                g.clean.insert(block);
-            } else if !g.unguardable.contains(&block) {
-                run.get_or_insert(block);
-                continue;
+    // Each set's members in the range, walked beside the blocks: one step
+    // per member, not a lookup per block.
+    let mut absent = Members::of(&g.absent, first, last);
+    let mut opening = Members::of(&g.opening, first, last);
+    let mut unguardable = Members::of(&g.unguardable, first, last);
+    for (at, to) in dirty_runs(&g, first, last) {
+        for block in at..to {
+            let absent_here = absent.take(block);
+            let landing = is_flying(&flying, block) || opening.take(block);
+            let kept_open = !unguardable.take(block);
+            #[cfg(feature = "diagnostics")]
+            if absent_here {
+                crate::copystat::add(crate::copystat::C::Absent, 1);
+            }
+            if !absent_here {
+                written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+                if landing {
+                    // Its write opens it if a guard got there first.
+                } else if g.protected.contains(&block) {
+                    // Written through the runtime, still read-only.
+                    g.clean.insert(block);
+                } else if kept_open {
+                    run.get_or_insert(block);
+                    continue;
+                }
+            }
+            if let Some(from) = run.take() {
+                protect(&mut g, from, block);
             }
         }
+        // A clean block between the runs closed it; the run's end does as
+        // well (and so does the asking's end: the runs end at `last`).
         if let Some(from) = run.take() {
-            protect(&mut g, from, block);
+            protect(&mut g, from, to);
         }
     }
     Some(written)
@@ -1091,6 +1184,20 @@ pub fn writing(at: usize, len: usize) {
         return;
     }
     let range = blocks(at, len);
+    // Nor when none of its blocks is, still without the lock: the runtime
+    // writes physical pages run by run, and with some other view guarded
+    // `GUARDED` read nonzero for every one of them, taking the lock against
+    // the other kernel writes, faults and remaps for nothing. `WRITE_FAULTS`
+    // is raised before a block is made read-only and lowered once write
+    // access is back, so a range without a bit is one the locked path opens
+    // nothing of: `open` removes only protected blocks, whose bits are set,
+    // and their aliases, which are protected too. A guard raised after the
+    // scan makes its blocks read-only under the runtime's write, which
+    // faults into the handler at the runtime's view — as one raised just
+    // after a `writing` that took the lock already can.
+    if !WRITE_FAULTS.any(range.clone()) {
+        return;
+    }
     let mut g = settled(range.clone());
     let opening = open(&mut g, range, false);
     reopen(g, opening);
@@ -1243,8 +1350,9 @@ pub(super) fn kernel_writing_range(at: usize, len: usize, learn: bool) -> Kernel
     // shortcut): a copy may be guarding these blocks right now, having
     // looked for writes under way before this one was counted. The lock
     // waits for it, and the opening undoes what it guarded; a copy after it
-    // sees this write. (`writing`'s shortcut never fires in the world, where
-    // some view is always guarded.)
+    // sees this write. (`writing`'s shortcut answers for its own range's
+    // blocks only, and none of these is guarded yet, so it would not open
+    // what a copy guards here afterwards.)
     let mut g = settled(pages.clone());
     let opening = open(&mut g, pages.clone(), learn);
     reopen(g, opening);
@@ -2383,39 +2491,221 @@ pub(crate) mod tests {
 
     /// F5: with nothing guarded, a kernel write does not wait for the
     /// guards' lock (many DirectStorage workers call it); with a block
-    /// guarded it does.
+    /// guarded elsewhere, neither does one whose range holds no guarded
+    /// block (the shortcut is per range, read without the lock); over the
+    /// guarded blocks themselves it does.
     #[test]
-    fn writing_takes_the_lock_only_when_something_is_guarded() {
+    fn writing_takes_the_lock_only_for_the_ranges_it_opens() {
         use std::time::Duration;
         let _serial = serial();
         let plain = vec![0u8; PAGE];
         let at = plain.as_ptr() as usize;
-        let returns = |lock_held_for: Duration| {
+        let returns = |range: std::ops::Range<usize>, within: Duration| {
             let (tx, rx) = std::sync::mpsc::channel();
             let g = guards();
             std::thread::scope(|s| {
                 s.spawn(move || {
-                    writing(at, PAGE);
+                    writing(range.start, range.end - range.start);
                     tx.send(()).unwrap();
                 });
-                let returned = rx.recv_timeout(lock_held_for).is_ok();
+                let returned = rx.recv_timeout(within).is_ok();
                 drop(g);
                 returned
             })
         };
         assert_eq!(GUARDED.load(SeqCst), 0, "`serial` gave every guard back");
         assert!(!guarding());
-        assert!(returns(Duration::from_secs(10)), "it waited for the lock");
+        assert!(
+            returns(at..at + PAGE, Duration::from_secs(10)),
+            "nothing guarded: no lock"
+        );
         let view = mapped(1);
         assert!(guard(view, view + BLOCK).is_some());
         assert_eq!(GUARDED.load(SeqCst), 1);
         assert!(guarding(), "the runtime looks up the views it writes");
         assert!(
-            !returns(Duration::from_millis(200)),
-            "it did not take the lock"
+            returns(at..at + PAGE, Duration::from_millis(200)),
+            "a guarded view elsewhere is not this range's"
+        );
+        assert!(
+            !returns(view..view + BLOCK, Duration::from_millis(200)),
+            "its own guarded blocks wait for the lock"
         );
         unmapped(view, 1);
         assert!(!guarding());
+    }
+
+    /// A guard raised while `writing` asks (as `protect_span` raises its
+    /// bit before the protection change it precedes): the ask sees the bit
+    /// and waits for the lock, which opens the block, rather than taking
+    /// the range for open while it turns read-only.
+    #[test]
+    fn writing_waits_for_a_bit_raised_before_a_protection_change() {
+        use std::time::Duration;
+        let _serial = serial();
+        let view = mapped(1);
+        let other = mapped(1);
+        assert_eq!(
+            guard(other, other + BLOCK),
+            Some(vec![other / PAGE]),
+            "something else guarded"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let g = guards();
+            s.spawn(move || {
+                writing(view, BLOCK);
+                tx.send(()).unwrap();
+            });
+            // Nothing of `view`'s range is guarded: the ask returns with the
+            // lock held.
+            assert_eq!(rx.recv_timeout(Duration::from_millis(200)), Ok(()));
+            // The bit raised now, under the lock, as `protect_span` raises
+            // it before its protection change: the ask sees it and waits.
+            WRITE_FAULTS.set(view / BLOCK..view / BLOCK + 1, true);
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                writing(view, BLOCK);
+                tx2.send(()).unwrap();
+            });
+            assert!(rx2.recv_timeout(Duration::from_millis(200)).is_err());
+            drop(g);
+            // The waiting ask went on once the lock was back, and opened
+            // nothing (nothing of the view was protected).
+            assert_eq!(rx2.recv_timeout(Duration::from_secs(10)), Ok(()));
+        });
+        assert!(!guards().protected.contains(&(view / BLOCK)));
+        assert_eq!(GUARDED.load(SeqCst), 1, "`other` alone");
+        WRITE_FAULTS.set(view / BLOCK..view / BLOCK + 1, false);
+        unmapped(other, 1);
+        unmapped(view, 1);
+    }
+
+    /// `writing` over a range that holds a guarded block among unguarded
+    /// ones: the scan finds the bit, the lock is taken, and only the
+    /// guarded block is opened and reported.
+    #[test]
+    fn writing_over_a_partly_guarded_range_opens_only_the_guarded_blocks() {
+        use std::time::Duration;
+        let _serial = serial();
+        let view = mapped(2);
+        assert_eq!(
+            guard(view + BLOCK, view + 2 * BLOCK),
+            Some(vec![view / PAGE + 1])
+        );
+        assert!(!writable(view + BLOCK) && writable(view));
+        assert_eq!(GUARDED.load(SeqCst), 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let g = guards();
+            s.spawn(move || {
+                writing(view, 2 * BLOCK);
+                tx.send(()).unwrap();
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the guarded block's bit made the ask wait for the lock"
+            );
+            drop(g);
+        });
+        assert!(writable(view + BLOCK), "the guarded block opened");
+        assert_eq!(GUARDED.load(SeqCst), 0);
+        // The block the copy took is written: reported again; the other was
+        // never guarded, so it was not reported.
+        assert_eq!(
+            guard(view + BLOCK, view + 2 * BLOCK),
+            Some(vec![view / PAGE + 1])
+        );
+        assert_eq!(guard(view + BLOCK, view + 2 * BLOCK), Some(Vec::new()));
+        unmapped(view, 2);
+    }
+
+    /// An asking over a range all of whose blocks are clean reports
+    /// nothing, with no protection change and no address-space query: the
+    /// askings of a steady frame pay for the blocks written since the last
+    /// one only.
+    #[test]
+    fn a_clean_asking_reports_and_changes_nothing() {
+        let _serial = serial();
+        let view = mapped(4);
+        assert_eq!(
+            guard(view, view + 4 * BLOCK),
+            Some((view / PAGE..view / PAGE + 4).collect())
+        );
+        let (asked, set) = (queried(), protected());
+        for _ in 0..3 {
+            assert_eq!(guard(view, view + 4 * BLOCK), Some(Vec::new()));
+        }
+        assert_eq!((queried(), protected()), (asked, set));
+        // One written block in the middle: reported alone, guarded alone.
+        poke(view + 2 * BLOCK + 8, 1);
+        let before = protected();
+        assert_eq!(guard(view, view + 4 * BLOCK), Some(vec![view / PAGE + 2]));
+        assert_eq!(protected() - before, 1, "the written block alone");
+        assert_eq!(guard(view, view + 4 * BLOCK), Some(Vec::new()));
+        unmapped(view, 4);
+    }
+
+    /// The runtime's writes race a copier guarding the same blocks: what
+    /// `writing` opens lands, and what its scan missed (a guard being
+    /// raised) faults into the handler and lands too; nothing is lost.
+    #[test]
+    fn writing_races_a_copier_guarding_the_same_blocks() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        const BLOCKS: usize = 8;
+        const WRITES: u32 = 2_000;
+        let _serial = serial();
+        let view = mapped(BLOCKS);
+        let len = BLOCKS * BLOCK;
+        guard(view, view + len).expect("a view");
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Relaxed) {
+                    guard(view, view + len).expect("a view");
+                }
+            });
+            for k in 0..WRITES {
+                let at = view + (k % BLOCKS as u32) as usize * BLOCK + 64;
+                writing(at, 128);
+                // SAFETY: a mapped byte of the test's view.
+                unsafe { (at as *mut u8).write_volatile(k as u8) };
+            }
+            stop.store(true, Relaxed);
+        });
+        // The last write to every block landed.
+        for b in 0..BLOCKS {
+            assert_eq!(
+                peek(view + b * BLOCK + 64),
+                (WRITES - BLOCKS as u32 + b as u32) as u8,
+                "block {b}'s last write"
+            );
+        }
+        // What was written since the copier's last ask is reported.
+        guard(view, view + len).expect("a view");
+        unmapped(view, BLOCKS);
+    }
+
+    /// The scan behind `writing`'s shortcut: a bit raised anywhere in a
+    /// range shows, none shows where none is, an empty range shows none,
+    /// and the regions nothing was ever noted in — up to the address
+    /// space's end — are skipped whole.
+    #[test]
+    fn a_range_scan_finds_a_raised_bit_anywhere_in_it() {
+        // Pages far apart, in regions beside each other, where no test's
+        // memory lies.
+        let (a, b) = (1 << 28, ((1 << 12) + 1) << 16 | 1);
+        assert!(!WRITE_FAULTS.any(a..b + 1));
+        WRITE_FAULTS.set(b..b + 1, true);
+        assert!(WRITE_FAULTS.any(a..b + 1));
+        assert!(!WRITE_FAULTS.any(a..b), "the bit past the range's end");
+        assert!(!WRITE_FAULTS.any(a + 1..b), "the bit before the range");
+        WRITE_FAULTS.set(b..b + 1, false);
+        assert!(!WRITE_FAULTS.any(a..b + 1));
+        assert!(!WRITE_FAULTS.any(0..0), "an empty range");
+        // Past the regions noted, at the address space's end and beyond it.
+        assert!(!WRITE_FAULTS.any((1 << 31) - 2..1 << 31));
+        assert!(!WRITE_FAULTS.any(1 << 31..(1 << 31) + 2));
     }
 
     /// A view is asked about once across its mapped region, again only
