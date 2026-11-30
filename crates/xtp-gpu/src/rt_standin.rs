@@ -976,12 +976,15 @@ fn clear(
             list.list
                 .SetPredication(words, at, D3D12_PREDICATION_OP_EQUAL_ZERO);
         }
+        // One descriptor for the format the clear writes and the trailing
+        // buffer check below.
+        let desc = target.GetDesc();
         match fill {
             Fill::Uint(v) => {
                 // Drivers differ on values wider than their channels: the
                 // low bits only, in the format the clear writes (the
                 // texture's, a typed buffer view's, none for raw ones).
-                let own = target.GetDesc().Format.0 as u32;
+                let own = desc.Format.0 as u32;
                 let format = match (own, words) {
                     (0, Some(w)) if !untyped => crate::resource::pc_format(w[0]),
                     _ => own,
@@ -999,7 +1002,7 @@ fn clear(
             list.list
                 .SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
         }
-        if target.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             // Finish the clear and restore the state title buffer copies
             // expect. The clear itself promotes a COMMON buffer to UAV.
             list.list.ResourceBarrier(&[crate::host::transition(
