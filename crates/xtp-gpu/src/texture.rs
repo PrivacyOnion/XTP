@@ -110,7 +110,7 @@
 //! shortcut: the safety net covers guarded textures only, not those in
 //! write-watched memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -248,6 +248,15 @@ struct Last {
 unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // A texture marked for the safety net but gone before a walk reached
+        // it takes its mark out of the counter, so a walk with nothing left
+        // marked reads no map ([`net_walk`]).
+        let _ = sampled_take(&self.sampled, &SAMPLED);
+    }
+}
 
 /// Staging states by title resource, in the order the safety net walks.
 static STAGING: Mutex<Option<BTreeMap<usize, Arc<Staging>>>> = Mutex::new(None);
@@ -1876,7 +1885,7 @@ fn lap_due(last: Option<Instant>, now: Instant) -> bool {
 }
 
 /// The safety net (module doc): its budget, where its walk is, the texture
-/// it is hashing.
+/// it is hashing, and the textures one scan gathered for the walks to come.
 #[derive(Default)]
 struct Net {
     allowance: Allowance,
@@ -1885,6 +1894,10 @@ struct Net {
     /// When it last went round from the last resource to the first.
     lap: Option<Instant>,
     hashing: Option<Hashing>,
+    /// Textures the last scan found marked ([`gather_sampled`]), to hash in
+    /// order: one scan serves every walk of a frame's budget, and what the
+    /// budget left over waits here for the next one, in resource order.
+    pending: VecDeque<Arc<Staging>>,
     /// Room for what it reads.
     read: Vec<u8>,
 }
@@ -1938,7 +1951,13 @@ static NET_LATER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// allows of the guarded textures checked since it last hashed them, in
 /// resource order from where it stopped, a lap every [`NET_LAP`] at most,
 /// and marks suspect those whose memory no longer hashes as what was
-/// detiled.
+/// detiled. One scan of the map gathers every texture marked so far
+/// ([`gather_sampled`]); the walks of a frame's budget hash what it holds.
+/// With nothing marked (a clean frame's checks marked nothing new: the
+/// world's textures in write-watched memory never are), no scan at all —
+/// before, every check of the frame walked the map from where the last walk
+/// stopped, an atomic exchange on each texture it passed, hundreds of full
+/// maps a frame at tens of submissions of serial texture steps.
 pub(crate) fn net_walk() {
     let budget = net_budget();
     if budget == 0 {
@@ -1952,20 +1971,36 @@ pub(crate) fn net_walk() {
         cursor,
         lap,
         hashing,
+        pending,
         read,
     } = net.get_or_insert_with(Net::default);
     allowance.renew(budget, frame, now);
-    // Textures looked at in this walk: a lap at most.
-    let mut looked = 0;
     let mut hashed = 0;
     while allowance.left > 0 {
         let Some(h) = hashing else {
-            *hashing = next_sampled(cursor, &mut looked, lap, now);
-            if hashing.is_none() {
-                // Nothing left to hash, or the next lap is not due: the
-                // rest waits for the next budget.
-                allowance.left = 0;
+            if pending.is_empty() {
+                // Nothing marked, nothing mid-lap to look for: the rest
+                // waits for a texture's next check to mark it (or for a
+                // lap's due time, which a walk with marks will honour).
+                if SAMPLED.load(Ordering::Relaxed) == 0 {
+                    allowance.left = 0;
+                    continue;
+                }
+                *pending = gather_sampled(cursor, lap, now).into();
+                if pending.is_empty() {
+                    // Nothing left to hash, or the next lap is not due: the
+                    // rest waits for the next budget.
+                    allowance.left = 0;
+                }
+                continue;
             }
+            let staging = pending.pop_front().expect("a gathered texture");
+            *hashing = Some(Hashing {
+                written: staging.written.load(Ordering::Acquire),
+                staging,
+                at: 0,
+                hasher: blake3::Hasher::new(),
+            });
             continue;
         };
         let size = h.staging.layout.size as usize;
@@ -1993,44 +2028,67 @@ pub(crate) fn net_walk() {
     NET_SEEN[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
-/// The next texture after `cursor` checked through its guards since the
-/// safety net last hashed it, going round to the first resource if a lap is
-/// due (`lap`: when the last one began); `looked` counts the textures looked
-/// at, a lap at most.
-fn next_sampled(
+/// How many textures are marked for the safety net to hash
+/// ([`Staging::sampled`]): a walk with none marked reads no map
+/// ([`net_walk`]). Marked one at a time ([`sampled_set`]), taken one at a
+/// time ([`sampled_take`]), so it trails the true count only between the
+/// two of a pair's atomics.
+static SAMPLED: AtomicU64 = AtomicU64::new(0);
+
+/// Marks `flag` for the safety net, counting it in `count` once (a mark of
+/// an already marked texture is one texture to hash, not two). The
+/// counter is passed in so tests count their own flags'.
+fn sampled_set(flag: &AtomicBool, count: &AtomicU64) {
+    if !flag.swap(true, Ordering::Relaxed) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Takes `flag` (the safety net is about to hash it, or a check will hash it
+/// itself): whether it was marked; `count` follows.
+fn sampled_take(flag: &AtomicBool, count: &AtomicU64) -> bool {
+    if flag.swap(false, Ordering::Relaxed) {
+        count.fetch_sub(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// Every texture after `cursor` checked through its guards since the safety
+/// net last hashed it, going round to the first resource if a lap is due
+/// (`lap`: when the last one began), a lap of the map at most, in resource
+/// order. One scan gathers them all, where before the walk scanned the map
+/// again for every texture it hashed. Each gathered one is taken
+/// (`sampled.load`, then [`sampled_take`]): a plain load passes the map's
+/// crowded cache lines, the exchange only where a texture is marked.
+fn gather_sampled(
     cursor: &mut usize,
-    looked: &mut usize,
     lap: &mut Option<Instant>,
     now: Instant,
-) -> Option<Hashing> {
+) -> Vec<Arc<Staging>> {
     use std::ops::Bound::{Excluded, Unbounded};
+    let mut gathered = Vec::new();
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.as_ref()?;
+    let Some(map) = map.as_ref() else {
+        return gathered;
+    };
     let after = map.range((Excluded(*cursor), Unbounded));
-    for (&resource, s) in after.chain(map.range(..=*cursor)) {
-        if *looked >= map.len() {
-            return None;
-        }
+    for (&resource, s) in after.chain(map.range(..=*cursor)).take(map.len()) {
         if resource <= *cursor {
             // Round again.
             if !lap_due(*lap, now) {
-                return None;
+                break;
             }
             *lap = Some(now);
             NET_SEEN[2].fetch_add(1, Ordering::Relaxed);
         }
-        *looked += 1;
         *cursor = resource;
-        if s.sampled.swap(false, Ordering::Relaxed) {
-            return Some(Hashing {
-                staging: s.clone(),
-                at: 0,
-                hasher: blake3::Hasher::new(),
-                written: s.written.load(Ordering::Acquire),
-            });
+        if s.sampled.load(Ordering::Relaxed) && sampled_take(&s.sampled, &SAMPLED) {
+            gathered.push(s.clone());
         }
     }
-    None
+    gathered
 }
 
 /// Predicates for texture copies: 8-byte words of one upload buffer (in a
@@ -2493,7 +2551,7 @@ impl Staging {
                 return change;
             }
             if !verify_guards() {
-                self.sampled.store(true, Ordering::Relaxed);
+                sampled_set(&self.sampled, &SAMPLED);
                 return change;
             }
         }
@@ -2606,7 +2664,7 @@ impl Staging {
             && !crate::watch::changed_since(start, start + size, last.asked)
         {
             last.asked = now;
-            self.sampled.store(true, Ordering::Relaxed);
+            sampled_set(&self.sampled, &SAMPLED);
             self.note_check(&mut last);
             #[cfg(feature = "diagnostics")]
             self.seen.clean.fetch_add(1, Ordering::Relaxed);
@@ -2729,7 +2787,7 @@ impl Staging {
                 reported = true;
             }
             // Hashed below: nothing for the safety net until the next check.
-            self.sampled.store(false, Ordering::Relaxed);
+            let _ = sampled_take(&self.sampled, &SAMPLED);
         }
         // A reserved host copy takes the units whose memory is committed
         // (`map_units`): a texture streaming in shows the mips it has. Any
@@ -4085,6 +4143,102 @@ pub(crate) mod tests {
     fn net_next_frame() {
         NET_LATER[0].fetch_add(1, Ordering::Relaxed);
         NET_LATER[1].fetch_add(NET_LAP.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// A mark counts once in the counter it was given, however often it is
+    /// repeated, and the take that hashes it (or drops its texture) counts
+    /// it out. The counter is the tests' own ([`sampled_set`]): the walks'
+    /// real one is shared with every other test's textures.
+    #[test]
+    fn sampled_marks_are_counted_once_each() {
+        let flag = AtomicBool::new(false);
+        let count = AtomicU64::new(0);
+        sampled_set(&flag, &count);
+        assert!(flag.load(Ordering::Relaxed));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        sampled_set(&flag, &count);
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "marked twice, counted once"
+        );
+        assert!(sampled_take(&flag, &count), "taken when marked");
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert!(!flag.load(Ordering::Relaxed));
+        assert!(!sampled_take(&flag, &count), "nothing to take");
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        // Several flags: one mark each.
+        let [a, b] = [const { AtomicBool::new(false) }; 2];
+        sampled_set(&a, &count);
+        sampled_set(&b, &count);
+        sampled_set(&b, &count);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert!(sampled_take(&b, &count));
+        assert!(sampled_take(&a, &count));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    /// One scan of the walk gathers every texture marked since the safety
+    /// net last hashed it (each mark taken where it stands), hashes what its
+    /// budget allows, and carries what is left over to the next frame's
+    /// budget, no marking again needed: three textures of a MiB against the
+    /// two MiB a frame cannot all be hashed at once, and none is lost. The
+    /// walk hashes with a hasher of its own; what it finished shows in the
+    /// texture it marked suspect (its memory hashes as something else than
+    /// what was detiled: these were never detiled).
+    /// Before, the walk scanned the map again for every texture it picked,
+    /// an atomic exchange on each one it passed, a full map a walk when
+    /// nothing was marked.
+    #[test]
+    fn the_net_gathers_marked_textures_and_carries_them_over_frames() {
+        let test = "texture::tests::the_net_gathers_marked_textures_and_carries_them_over_frames";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let _host = gpu.host();
+        if !guards() || net_budget() == 0 {
+            return;
+        }
+        let _serial = crate::watch::tests::serial();
+        const MIB: usize = 1 << 20;
+        let (view, other) = section_views(3 * MIB);
+        let marked: Vec<(This, Arc<Staging>)> = (0..3)
+            .map(|i| {
+                let (resource, texture) = square_texture_in(view + i * MIB, 512);
+                let staging = staging(resource, texture).unwrap();
+                assert_eq!(
+                    staging.layout.size as usize, MIB,
+                    "a MiB of title memory each"
+                );
+                assert!(!staging.suspect.load(Ordering::Relaxed), "not yet walked");
+                sampled_set(&staging.sampled, &SAMPLED);
+                (resource, staging)
+            })
+            .collect();
+        // Three MiB marked against a budget of two a frame.
+        let mut frames = 0;
+        while marked
+            .iter()
+            .any(|(_, s)| !s.suspect.load(Ordering::Relaxed))
+        {
+            frames += 1;
+            assert!(frames <= 6, "only {frames} frames for 3 marked textures");
+            net_next_frame();
+            net_walk();
+        }
+        for (_, s) in &marked {
+            assert!(s.suspect.load(Ordering::Relaxed), "hashed by the net");
+            assert!(!s.sampled.load(Ordering::Relaxed), "taken where gathered");
+        }
+        type Release = extern "system" fn(This) -> u32;
+        for (resource, _) in &marked {
+            assert_eq!(
+                crate::object::slot::<Release>(*resource, 0x10)(*resource),
+                0
+            );
+        }
+        crate::watch::title_memory_remapped(view, 3 * MIB);
+        let _ = other;
     }
 
     /// Two read-write views of one fresh pagefile section of `len` bytes:
