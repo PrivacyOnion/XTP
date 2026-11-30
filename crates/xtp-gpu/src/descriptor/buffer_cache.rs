@@ -60,7 +60,13 @@ impl Set {
             entries.push(entry);
             return (slot, true);
         }
-        let slot = if entries.len() < WAYS {
+        // A full set first gives a dead owner's entry back (its resource is
+        // gone, nothing hits it again): evicting the least recently used
+        // live one instead would make that one's next look a miss, and the
+        // dead entry would only be found by another eviction later.
+        let slot = if let Some(i) = entries.iter().position(|e| e.owner.upgrade().is_none()) {
+            entries.remove(i).slot
+        } else if entries.len() < WAYS {
             entries.len()
         } else {
             entries.remove(0).slot
@@ -261,5 +267,49 @@ mod tests {
         });
         assert_eq!(created.load(Ordering::Relaxed), 1, "the miss created once");
         assert_eq!(take_counts(), (hits + 1, misses + 1), "{hits} {misses}");
+    }
+
+    /// A full set gives a dead owner's entry back before it evicts a live
+    /// one: the new entry takes the dead entry's slot, and every live
+    /// entry still hits — where evicting the least recently used live one
+    /// would make that one's next look a miss.
+    #[test]
+    fn a_dead_entry_is_replaced_before_a_live_one_is_evicted() {
+        let Some(_gpu) =
+            crate::testgpu::device("buffer_cache::a_dead_entry_is_replaced_before_a_live_one")
+        else {
+            return;
+        };
+        let shape = |i| Shape::Constant(i * 256, 256);
+        let mut buffers: Vec<_> = (0..WAYS)
+            .map(|_| crate::testgpu::TitleBuffer::new(4096))
+            .collect();
+        // Each owner with the shape index it was filled under, so one
+        // removed keeps the rest's pairings.
+        let mut owners: Vec<_> = (0..WAYS).map(|i| (buffers[i].shadow(), i)).collect();
+        let mut set = Set::default();
+        for (owner, i) in &owners {
+            assert_eq!(set.slot(owner, shape(*i as u64)), (*i, false));
+        }
+        // Most recently used last: a hit on 3, then owner 1 dies.
+        assert_eq!(set.slot(&owners[3].0, shape(3)), (3, true));
+        drop(owners.remove(1).0);
+        drop(buffers.remove(1));
+        let newcomer = crate::testgpu::TitleBuffer::new(4096);
+        let new_owner = newcomer.shadow();
+        assert_eq!(
+            set.slot(&new_owner, shape(WAYS as u64)),
+            (1, false),
+            "the dead entry's slot is reused"
+        );
+        assert_eq!(
+            set.slot(&owners[0].0, shape(0)),
+            (0, true),
+            "the least recently used live entry was not evicted"
+        );
+        for (owner, i) in owners.iter().skip(1) {
+            let (_, hit) = set.slot(owner, shape(*i as u64));
+            assert!(hit, "owner {i} still hits");
+        }
     }
 }

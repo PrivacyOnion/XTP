@@ -679,11 +679,30 @@ fn each_sync(count: usize, f: &(dyn Fn(usize) + Sync)) {
 /// The `xtp-heap-sync` thread's state: rounds requested, rounds completed,
 /// and whether a scan or mirror panicked. A partial pass can consume notes
 /// and dirty bits, so a failed worker cannot approve later submissions.
+/// The counts and the flag are lock-free atomics: a submission's wait and
+/// an early scan's stand-down read them dozens of times a frame (per heap,
+/// per run, per chunk), and every read of the condvar's lock before took
+/// the same mutex a submitting thread holds across its own wait, so the
+/// waiters stood behind the readers they were waiting on. The mutex stays
+/// for the condvar alone: askers hold it around their notify, and waiters
+/// re-check the counts under it, so a wakeup is never missed.
 #[cfg(windows)]
-static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64, bool)>, std::sync::Condvar) = (
-    std::sync::Mutex::new((0, 0, false)),
-    std::sync::Condvar::new(),
-);
+static SYNC_ROUNDS: (std::sync::Mutex<()>, std::sync::Condvar) =
+    (std::sync::Mutex::new(()), std::sync::Condvar::new());
+
+/// Rounds requested ([`SYNC_ROUNDS`]): each submission's ask adds one.
+#[cfg(windows)]
+static SYNC_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Rounds completed ([`SYNC_ROUNDS`]): the worker adds one per round, and
+/// publishes [`SYNC_FAILED`] before it.
+#[cfg(windows)]
+static SYNC_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a scan or mirror panicked ([`SYNC_ROUNDS`]); sticky until the
+/// next round finishes without one.
+#[cfg(windows)]
+static SYNC_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether a mirroring round ([`sync_heaps`] with `scan_only` false) has
 /// been asked for and not finished: an early scan stands down for it, so
@@ -694,8 +713,16 @@ fn round_pending() -> bool {
     if TEST_ROUNDS_PENDING.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    let rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-    rounds.0 != rounds.1
+    rounds_asked()
+}
+
+/// [`round_pending`] as the worker itself asks it (the tests' stand-down is
+/// not its to honor: it runs a round whatever a test's flag says, as the
+/// old rounds tuple's counts were its to read).
+#[cfg(windows)]
+fn rounds_asked() -> bool {
+    SYNC_ASKED.load(std::sync::atomic::Ordering::Relaxed)
+        != SYNC_DONE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Stands an early scan down for a round whatever [`SYNC_ROUNDS`] says
@@ -746,44 +773,55 @@ fn begin_sync_heaps_inner() -> SyncedHeaps {
 
                 let mut last = std::time::Instant::now();
                 loop {
-                    let mut r = rounds();
-                    let mut asked = r.0 != r.1;
+                    let mut asked = rounds_asked();
                     while !asked {
                         let remaining =
                             std::time::Duration::from_millis(500).saturating_sub(last.elapsed());
+                        let guard = rounds();
+                        asked = rounds_asked();
+                        if asked {
+                            break;
+                        }
                         let Some(every) = sync_early()
-                            .filter(|_| !r.2 && !remaining.is_zero() && heap_sync().get())
+                            .filter(|_| {
+                                !SYNC_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+                                    && !remaining.is_zero()
+                                    && heap_sync().get()
+                            })
                             .map(|every| every.min(remaining))
                         else {
-                            r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
-                            asked = r.0 != r.1;
+                            let guard =
+                                SYNC_ROUNDS.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            drop(guard);
                             continue;
                         };
-                        let (back, over) = SYNC_ROUNDS
+                        let (guard, over) = SYNC_ROUNDS
                             .1
-                            .wait_timeout(r, every)
+                            .wait_timeout(guard, every)
                             .unwrap_or_else(|e| e.into_inner());
-                        r = back;
-                        asked = r.0 != r.1;
+                        drop(guard);
                         if over.timed_out() {
                             break;
                         }
                     }
-                    let already_failed = r.2;
-                    drop(r);
+                    let already_failed = SYNC_FAILED.load(std::sync::atomic::Ordering::Relaxed);
                     if asked {
                         last = std::time::Instant::now();
                         let failed = already_failed
                             || std::panic::catch_unwind(|| sync_heaps(false, false)).is_err();
-                        let mut r = rounds();
-                        r.1 += 1;
-                        r.2 = failed;
+                        // The failed flag before the round's count: a
+                        // waiter that reads `SYNC_DONE` at its round then
+                        // reads the failure that round ended with.
+                        SYNC_FAILED.store(failed, std::sync::atomic::Ordering::Release);
+                        SYNC_DONE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        let guard = rounds();
                         SYNC_ROUNDS.1.notify_all();
+                        drop(guard);
                     } else if !already_failed
                         && heap_sync().get()
                         && std::panic::catch_unwind(|| sync_heaps(true, true)).is_err()
                     {
-                        rounds().2 = true;
+                        SYNC_FAILED.store(true, std::sync::atomic::Ordering::Release);
                         tracing::error!("early descriptor heap scan failed");
                     }
                 }
@@ -795,11 +833,12 @@ fn begin_sync_heaps_inner() -> SyncedHeaps {
         sync_heaps(false, false);
         return SyncedHeaps(None);
     }
-    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-    rounds.0 += 1;
-    let mine = rounds.0;
-    drop(rounds);
+    let mine = SYNC_ASKED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    // Under the condvar's lock, as its waiters re-check the counts under
+    // it: a notify before one sleeps is never missed.
+    let guard = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
     SYNC_ROUNDS.1.notify_all();
+    drop(guard);
     SyncedHeaps(Some(mine))
 }
 
@@ -815,15 +854,17 @@ impl SyncedHeaps {
             return true;
         };
         let began = std::time::Instant::now();
-        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-        while rounds.1 < mine {
-            rounds = SYNC_ROUNDS
-                .1
-                .wait(rounds)
-                .unwrap_or_else(|e| e.into_inner());
+        // The done count lock-free; the condvar's lock only to sleep on.
+        // The fast path of a round already finished is one load.
+        if SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) < mine {
+            let mut guard = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+            while SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) < mine {
+                guard = SYNC_ROUNDS.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
         }
-        let succeeded = !rounds.2;
-        drop(rounds);
+        // Published before the round's count ([`SYNC_FAILED`]): what this
+        // round ended with, and what earlier failures left it.
+        let succeeded = !SYNC_FAILED.load(std::sync::atomic::Ordering::Acquire);
         SYNCED.lock().unwrap_or_else(|e| e.into_inner()).2 += began.elapsed().as_micros() as u64;
         succeeded
     }
@@ -1296,16 +1337,25 @@ impl Heap {
             let mut pinned = Pinned::default();
             let mut ops = host::MirrorOps::default();
             for &(index, key) in &changed[jobs[n].clone()] {
+                let note = &watch.noted[index as usize];
+                // A slot already stably made from this exact record, with
+                // the record not superseded since the scan noted it, needs
+                // no mirror: the slow path would take the slot's lock, find
+                // `shown == key`, and leave the slot as it is. Draws make
+                // most copied slots so (a draw's mirror does not note, so
+                // the look finds them copied again), and each skipped
+                // mirror was a slot lock, a records read, and a texture
+                // queue or listing change for a slot nothing changed on.
+                if note.load(std::sync::atomic::Ordering::Relaxed) == key
+                    && let Some(kind) = host.copied_kind_made(index, key, &mut pinned, swept)
+                {
+                    local.add_slot(kind, true);
+                    continue;
+                }
                 let made = host.made_key(index);
-                let Some(kind) = host.mirror_copied(
-                    index,
-                    key,
-                    &watch.noted[index as usize],
-                    swept,
-                    picking,
-                    &mut pinned,
-                    &mut ops,
-                ) else {
+                let Some(kind) =
+                    host.mirror_copied(index, key, note, swept, picking, &mut pinned, &mut ops)
+                else {
                     // Superseded by a newer API write before mirroring ran.
                     continue;
                 };
@@ -3850,6 +3900,82 @@ mod tests {
         );
         release_placed(h);
         drop(memory);
+    }
+
+    /// A round's ask, wait and failure over the lock-free counts: an ask
+    /// makes the round pending without the condvar's lock, the worker's
+    /// finish publishes its failed flag before its count, a finished round
+    /// is waited for without a wait on the condvar (the wait's fast path),
+    /// and a good round leaves no failure and no pending ask.
+    #[cfg(windows)]
+    #[test]
+    fn a_round_is_asked_waited_and_cleared_without_the_rounds_lock() {
+        let done = SYNC_DONE.load(std::sync::atomic::Ordering::Acquire);
+        begin_sync_heaps_inner().finish();
+        assert!(
+            SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) > done,
+            "the round finished"
+        );
+        assert!(!round_pending(), "the ask was consumed");
+        assert!(
+            !SYNC_FAILED.load(std::sync::atomic::Ordering::Acquire),
+            "the round did not fail"
+        );
+    }
+
+    /// A copied slot a draw already made from its record (a draw's mirror
+    /// does not note, so the look finds the record copied again) is counted
+    /// copied and made by the fast path, without a mirror of its slot: the
+    /// mirror would take the slot's lock, find `shown == key`, and leave
+    /// the slot as the draw made it.
+    #[cfg(windows)]
+    #[test]
+    fn a_copied_slot_a_draw_already_made_is_counted_without_a_mirror() {
+        use crate::resource::tests_support::{committed, sampled};
+        let test =
+            "descriptor::tests::a_copied_slot_a_draw_already_made_is_counted_without_a_mirror";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let memory = TitlePages::new(1, 0);
+        let h = placed_views(memory.at as u64, 16);
+        let title = heap(h);
+        let host = title.host().expect("a host heap");
+        let texture = committed(&sampled(16, 16, 28));
+        let started = std::time::Instant::now();
+        while crate::resource::host_resource(texture).is_none() {
+            assert!(started.elapsed().as_secs() < 5, "never resident");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut record = [0u64; 4];
+        create_srv(
+            std::ptr::null(),
+            texture,
+            &[28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0],
+            record.as_mut_ptr() as u64,
+        );
+        let key = record_key(header(record.as_ptr() as u64));
+        // The title copies the record as bytes; a draw then makes the slot
+        // from it and publishes it on the fast path.
+        store_record(title, &record, 3);
+        assert!(host.mirror(3, title.start + 3 * 32, true).is_some());
+        assert_eq!(host.made_key(3), key);
+        let hits = host::COPIED_MADE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+        let found = look(title);
+        assert!(
+            host::COPIED_MADE_HITS.load(std::sync::atomic::Ordering::Relaxed) > hits,
+            "the fast path answered the copied slot"
+        );
+        assert_eq!(
+            (found.copied, found.unmade, found.textures),
+            (1, 0, 1),
+            "{found:?}"
+        );
+        assert_eq!(host.made_key(3), key, "the slot stays as the draw made it");
+        assert_eq!(look(title).copied, 0, "the look noted the record");
+        release_placed(h);
+        drop(memory);
+        crate::resource::resource_release(texture);
     }
 
     /// The word hasher: a key always hashes the same, and neighbouring
