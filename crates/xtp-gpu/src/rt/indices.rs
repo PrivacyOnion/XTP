@@ -331,14 +331,19 @@ pub(super) fn record_batch(
             let (x, y) = groups(job.count);
             c.Dispatch(x, y, 1);
         };
-        for plan in &plans {
+        let indexed = plans.iter().any(|plan| plan.indexed);
+        for plan in plans.iter().filter(|plan| plan.indexed) {
             let entry_gpu = gpu + plan.entry_base;
             c.SetComputeRootUnorderedAccessView(2, entry_gpu);
             run(entry_gpu, None, CLEAR);
         }
-        // The title's and our writes of the inputs, and the flags' resets,
-        // before they are read.
-        c.ResourceBarrier(&[uav_barrier()]);
+        // Order title writers before reading inputs, and flag resets before
+        // any index job updates them. Vertex-only jobs have no flag access.
+        if rec.list.take_uav_dirty() {
+            c.ResourceBarrier(&[uav_barrier()]);
+        } else if indexed {
+            c.ResourceBarrier(&[crate::host::uav_barrier_for(&built)]);
+        }
         for plan in &plans {
             let entry_gpu = gpu + plan.entry_base;
             c.SetComputeRootUnorderedAccessView(2, entry_gpu);
@@ -346,9 +351,16 @@ pub(super) fn record_batch(
                 run(entry_gpu, Some((job, first)), MAKE);
             }
         }
-        // What the pass made before it is read; the title's copies back
-        // to the common state.
-        let mut barriers = vec![uav_barrier()];
+        // Return the title's copies to COMMON. The output either feeds the
+        // index fixup in UAV state or goes straight to the BLAS build.
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let output = if indexed {
+            crate::host::uav_barrier_for(&built)
+        } else {
+            crate::host::transition(&built, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read)
+        };
+        let mut barriers = Vec::with_capacity(sources.len() + 1);
+        barriers.push(output);
         barriers.extend(sources.iter().map(|source| {
             crate::host::transition(
                 source,
@@ -357,10 +369,7 @@ pub(super) fn record_batch(
             )
         }));
         c.ResourceBarrier(&barriers);
-        for plan in &plans {
-            if !plan.indexed {
-                continue;
-            }
+        for plan in plans.iter().filter(|plan| plan.indexed) {
             let entry_gpu = gpu + plan.entry_base;
             c.SetComputeRootUnorderedAccessView(2, entry_gpu);
             for (job, &first) in entries[plan.entry_idx].jobs.iter().zip(&plan.firsts) {
@@ -369,7 +378,6 @@ pub(super) fn record_batch(
                 }
             }
         }
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         if any_flags {
             c.ResourceBarrier(&[crate::host::transition(
                 &built,
@@ -386,7 +394,7 @@ pub(super) fn record_batch(
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 read,
             )]);
-        } else {
+        } else if indexed {
             c.ResourceBarrier(&[crate::host::transition(
                 &built,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,

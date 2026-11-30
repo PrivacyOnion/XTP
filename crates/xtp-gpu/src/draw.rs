@@ -226,6 +226,11 @@ pub(crate) struct State {
     title_roots: [usize; 2],
     vertex: [VertexView; 32],
     index: IndexView,
+    /// Host IA views already set on this recording. Rectangle expansion
+    /// and external passes can replace these bindings.
+    host_vertex: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    host_vertex_count: usize,
+    host_index: Option<D3D12_INDEX_BUFFER_VIEW>,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     missing_targets: u8,
@@ -306,7 +311,7 @@ enum ComputeRoot {
 }
 
 impl ComputeRoot {
-    fn set(self, list: &HostList, compute: bool, param: u32) {
+    fn set(&self, list: &HostList, compute: bool, param: u32) {
         let l = &list.list;
         // SAFETY: bind a validé les ressources et la racine de ce pipeline.
         unsafe {
@@ -314,17 +319,17 @@ impl ComputeRoot {
                 (true, Self::Constants(v)) => {
                     l.SetComputeRoot32BitConstants(param, v.len() as u32, v.as_ptr().cast(), 0)
                 }
-                (true, Self::Cbv(gpu)) => l.SetComputeRootConstantBufferView(param, gpu),
-                (true, Self::Srv(gpu)) => l.SetComputeRootShaderResourceView(param, gpu),
-                (true, Self::Table(handle)) => l.SetComputeRootDescriptorTable(param, handle),
-                (true, Self::Uav(gpu)) => l.SetComputeRootUnorderedAccessView(param, gpu),
+                (true, Self::Cbv(gpu)) => l.SetComputeRootConstantBufferView(param, *gpu),
+                (true, Self::Srv(gpu)) => l.SetComputeRootShaderResourceView(param, *gpu),
+                (true, Self::Table(handle)) => l.SetComputeRootDescriptorTable(param, *handle),
+                (true, Self::Uav(gpu)) => l.SetComputeRootUnorderedAccessView(param, *gpu),
                 (false, Self::Constants(v)) => {
                     l.SetGraphicsRoot32BitConstants(param, v.len() as u32, v.as_ptr().cast(), 0)
                 }
-                (false, Self::Cbv(gpu)) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                (false, Self::Srv(gpu)) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                (false, Self::Table(handle)) => l.SetGraphicsRootDescriptorTable(param, handle),
-                (false, Self::Uav(gpu)) => l.SetGraphicsRootUnorderedAccessView(param, gpu),
+                (false, Self::Cbv(gpu)) => l.SetGraphicsRootConstantBufferView(param, *gpu),
+                (false, Self::Srv(gpu)) => l.SetGraphicsRootShaderResourceView(param, *gpu),
+                (false, Self::Table(handle)) => l.SetGraphicsRootDescriptorTable(param, *handle),
+                (false, Self::Uav(gpu)) => l.SetGraphicsRootUnorderedAccessView(param, *gpu),
             }
         }
     }
@@ -529,7 +534,7 @@ impl Own {
         len: u64,
         pad: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        use crate::host::{transition, uav_barrier_for};
+        use crate::host::transition;
         debug_assert!(pad < 256);
         let zeros = if pad > 0 {
             Some(self.zeros(list)?)
@@ -582,18 +587,10 @@ impl Own {
             let mut before: [D3D12_RESOURCE_BARRIER; 3] =
                 std::array::from_fn(|_| Default::default());
             let mut n = 0;
-            if list.uav_dirty() {
-                if list.uav_barriered(from) {
-                    list.barrier_recorded(false);
-                } else {
-                    CBV_COPY_FLUSHES.fetch_add(1, Ordering::Relaxed);
-                    before[n] = uav_barrier_for(from);
-                    n += 1;
-                    list.note_uav_barriered(from);
-                    list.barrier_recorded(true);
-                }
-            } else {
-                list.barrier_recorded(false);
+            if let Some(barrier) = crate::list::copy_uav_barrier(list, from) {
+                CBV_COPY_FLUSHES.fetch_add(1, Ordering::Relaxed);
+                before[n] = barrier;
+                n += 1;
             }
             if let Some(b) = list.buffer_to(from, source) {
                 before[n] = b;
@@ -1093,7 +1090,9 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
-        self.host_root_args = Default::default();
+        self.host_root_args.iter_mut().for_each(Vec::clear);
+        self.host_vertex_count = 0;
+        self.host_index = None;
     }
 
     /// A pass of ours was recorded between the title's commands
@@ -1400,7 +1399,6 @@ impl State {
             saved.rebind(list, self.pipeline);
         }
         self.bind(list, p, false, [0; 3])?;
-        let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let count = (u32::BITS - p.slots.leading_zeros()) as usize;
@@ -1433,12 +1431,7 @@ impl State {
                 StrideInBytes: v.stride,
             };
         }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
-            }
-        }
+        self.bind_vertex_views(list, &views[..count]);
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
@@ -1458,14 +1451,26 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if self.host_index != Some(view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { list.list.IASetIndexBuffer(Some(&view)) };
+                self.host_index = Some(view);
+            }
         }
         const RENDER_TARGET: u32 = 0x4;
         const DEPTH_WRITE: u32 = 0x10;
+        let mut transitions = std::array::from_fn::<_, 8, _>(|_| Default::default());
+        let mut count = 0;
         for &t in &self.targets {
             crate::resource::decode::wrote(list, t as This);
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            if let Some(barrier) = crate::list::texture_transition(list, t as This, RENDER_TARGET) {
+                transitions[count] = barrier;
+                count += 1;
+            }
+        }
+        if count != 0 {
+            // SAFETY: an open list and its live color targets.
+            unsafe { list.list.ResourceBarrier(&transitions[..count]) };
         }
         if self.depth != 0 {
             // The draw's pipeline is set: no pass of ours before its depth.
@@ -1474,6 +1479,18 @@ impl State {
             crate::list::ensure_state(list, self.depth as This, DEPTH_WRITE);
         }
         Ok(())
+    }
+
+    fn bind_vertex_views(&mut self, list: &HostList, views: &[D3D12_VERTEX_BUFFER_VIEW]) {
+        let count = views.len();
+        let bound = &mut self.host_vertex[..count];
+        if count <= self.host_vertex_count && bound == views {
+            return;
+        }
+        // SAFETY: an open list; the views name live host buffers.
+        unsafe { list.list.IASetVertexBuffers(0, Some(views)) };
+        bound.copy_from_slice(views);
+        self.host_vertex_count = self.host_vertex_count.max(count);
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -1540,26 +1557,23 @@ impl State {
         if self.host_heaps == wanted && !replaced {
             return;
         }
-        let heaps: Vec<Option<ID3D12DescriptorHeap>> = wanted
-            .into_iter()
-            .zip(heaps)
-            .filter_map(|(key, heap)| {
-                if key != 0 && heap.is_none() {
-                    // A root signature that indexes the heaps directly then
-                    // meets message 1419 again.
-                    once!(key, "no host descriptor heap to bind in a heap slot");
-                }
-                heap
-            })
-            .map(|h| Some(h.clone()))
-            .collect();
-        heaps.iter().flatten().for_each(|h| list.keep(h));
+        let mut bound = [None, None];
+        let mut count = 0;
+        for (key, heap) in wanted.into_iter().zip(heaps) {
+            if let Some(heap) = heap {
+                list.keep(heap);
+                bound[count] = Some(heap.clone());
+                count += 1;
+            } else if key != 0 {
+                once!(key, "no host descriptor heap to bind in a heap slot");
+            }
+        }
         // SAFETY: an open list and shader-visible heaps.
-        unsafe { list.list.SetDescriptorHeaps(&heaps) };
+        unsafe { list.list.SetDescriptorHeaps(&bound[..count]) };
         self.host_heaps = wanted;
         self.host_roots = [0; 2];
         // The tables the arguments bound name the heaps: bound again.
-        self.host_root_args = Default::default();
+        self.host_root_args.iter_mut().for_each(Vec::clear);
     }
 
     /// Title heap `key` has another host heap than this recording used
@@ -1613,14 +1627,14 @@ impl State {
             return;
         }
         let bound = &mut self.host_root_args[usize::from(compute)];
-        if bound.iter().any(|(p, v)| *p == param && *v == value) {
+        let at = bound.iter().position(|(p, _)| *p == param);
+        if at.is_some_and(|i| bound[i].1 == value) {
             return;
         }
-        let tracked = value.clone();
         value.set(list, compute, param);
-        match bound.iter().position(|(p, _)| *p == param) {
-            Some(at) => bound[at].1 = tracked,
-            None => bound.push((param, tracked)),
+        match at {
+            Some(at) => bound[at].1 = value,
+            None => bound.push((param, value)),
         }
     }
 
@@ -4058,7 +4072,7 @@ impl State {
     /// Binds vertex buffers holding the rectangles of `count` vertices from
     /// `first` as triangles, made when the list is submitted, for the
     /// pipeline's per-vertex slots: whether it has any.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> Result<bool, Unready> {
+    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> Result<bool, Unready> {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return Err(Unready::NoPipeline);
         };
@@ -4108,6 +4122,7 @@ impl State {
             };
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            self.host_vertex_count = self.host_vertex_count.min(slot as usize);
             expanded = true;
         }
         Ok(expanded)
@@ -4583,6 +4598,7 @@ impl State {
             unsafe { list.list.SetPipelineState(&pso) };
             self.host_pipeline = pso.as_raw() as usize;
             prepared.bind_vertices(list);
+            self.host_vertex_count = 0;
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
                 let text = match arguments.0 {
@@ -8110,6 +8126,46 @@ float4 ps(V v) : SV_Target { return v.color; }
             },
         ];
         (p, c, views)
+    }
+
+    #[test]
+    fn vertex_view_cache_rebinds_after_an_external_pass() {
+        let test = "draw::tests::vertex_view_cache_rebinds_after_an_external_pass";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let painter = Painter::new(gpu.host(), true);
+        let (_positions, _colors, views) = cell_rectangles();
+        let list = TitleList::new();
+        let host = list.host();
+        let views = views.map(|view| {
+            let shadow = crate::shadow::find(view.address, u64::from(view.size)).unwrap();
+            shadow.refresh(host, view.address, u64::from(view.size));
+            D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: shadow.gpu(view.address),
+                SizeInBytes: view.size,
+                StrideInBytes: view.stride,
+            }
+        });
+        let mut state = State::default();
+        painter.clear(host);
+        painter.bind(host);
+        state.bind_vertex_views(host, &views);
+        state.bind_vertex_views(host, &views[..1]);
+        assert_eq!(state.host_vertex_count, 2);
+        // SAFETY: an open list. The replacement view is restored before drawing.
+        unsafe {
+            host.list
+                .IASetVertexBuffers(1, Some(&[D3D12_VERTEX_BUFFER_VIEW::default()]))
+        };
+        state.forget_host();
+        state.bind_vertex_views(host, &views);
+        // SAFETY: the painter's pipeline and both live input views are bound.
+        unsafe { host.list.DrawInstanced(3, 1, 0, 0) };
+        assert_eq!(
+            pixel(&painter.read(gpu.host(), &list), 0, SIDE - 1),
+            COLORS[0]
+        );
     }
 
     #[test]

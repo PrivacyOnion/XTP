@@ -483,13 +483,13 @@ pub(crate) fn dropped(
             continue;
         }
         let cleared = match &commands {
-            None => clear(list, view, fill, None),
+            None => clear(list, view, fill, None, heaps),
             Some((buffer, offset)) => {
                 if predicate.is_none() {
                     predicate = Some(predicate_word(list, buffer, *offset));
                 }
                 match &predicate {
-                    Some(Ok(word)) => clear(list, view, fill, Some(*word)),
+                    Some(Ok(word)) => clear(list, view, fill, Some(*word), heaps),
                     Some(Err(why)) => Err(*why),
                     None => Err("no predicate"),
                 }
@@ -896,6 +896,7 @@ fn clear(
     view: &View,
     fill: Fill,
     predicate: Option<(&ID3D12Resource, u64)>,
+    heap_bound: bool,
 ) -> Result<(), &'static str> {
     const UNORDERED_ACCESS: u32 = 0x8;
     let words: Option<&[u32]> = match view {
@@ -946,17 +947,18 @@ fn clear(
         // The pass dump samples what a "clear UAV … of <resource>" writes.
         list.note_op(|| format!("clear UAV {fill:?} of {:#x} (rt stand-in)", *resource));
     }
-    list.keep(&heap.heap);
     list.keep(&target);
     let gpu = heap.gpu_handle(slot);
     // SAFETY: an open list; XTP's shader-visible heap, bound here, holds
     // the view at `gpu`, the CPU-only one at `at`, both of the live
-    // `target`; the barriers name no resource.
+    // `target`.
     unsafe {
-        list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
-        // The clear is an unordered write: after the work before it that
-        // wrote the same memory, and before the work after it.
-        list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
+        if !heap_bound {
+            list.keep(&heap.heap);
+            list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+        }
+        list.list
+            .ResourceBarrier(&[crate::host::uav_barrier_for(&target)]);
         // Only the clear is predicated: the copies that bring a buffer's
         // host copy up to date above run whatever the count.
         if let Some((words, at)) = predicate {
@@ -986,7 +988,19 @@ fn clear(
             list.list
                 .SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
         }
-        list.list.ResourceBarrier(&[crate::host::uav_barrier()]);
+        if target.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            // Finish the clear and restore the state title buffer copies
+            // expect. The clear itself promotes a COMMON buffer to UAV.
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &target,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+            list.note_buffer_common(&target);
+        } else {
+            list.list
+                .ResourceBarrier(&[crate::host::uav_barrier_for(&target)]);
+        }
     }
     drop(slots);
     Ok(())
@@ -1178,6 +1192,28 @@ mod tests {
             assert!(!may_write(&Work::Groups(empty)), "{empty:?}");
         }
         assert!(!may_write(&Work::Commands(None)));
+    }
+
+    #[test]
+    fn rt_standin_clears_multiple_outputs_through_one_heap() {
+        use crate::testgpu::{TitleBuffer, TitleList, device};
+        let test = "rt_standin::tests::rt_standin_clears_multiple_outputs_through_one_heap";
+        let Some(_gpu) = device(test) else { return };
+        let list = TitleList::new();
+        let a = TitleBuffer::new(256);
+        let b = TitleBuffer::new(256);
+        let view = |buffer: &TitleBuffer| {
+            let mut desc = [0; 10];
+            desc[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT.0 as u32;
+            desc[1] = D3D12_UAV_DIMENSION_BUFFER.0 as u32;
+            desc[4] = 64;
+            View::Unordered(buffer.resource() as usize, 0, Some(desc))
+        };
+        clear(list.host(), &view(&a), Fill::Uint([17; 4]), None, false).unwrap();
+        clear(list.host(), &view(&b), Fill::Uint([23; 4]), None, true).unwrap();
+        list.run();
+        assert_eq!(a.words(), [17; 64]);
+        assert_eq!(b.words(), [23; 64]);
     }
 
     #[test]
