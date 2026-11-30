@@ -389,6 +389,36 @@ const DUMPED_CBV_BYTES: u64 = 384;
 struct CbvInput {
     gpu_source: Option<usize>,
     writes: u64,
+    /// Copied on the GPU only because GPU work wrote its host copy before
+    /// ([`learned_cbvs`]): filled from title memory if the copy cannot be
+    /// made.
+    learned: bool,
+}
+
+/// Whether a CBV of a host copy that GPU work has written before
+/// (`Shadow::gpu_written`) is copied on the GPU from it, in queue order,
+/// even with no writer of it known when the list is recorded: unless
+/// `XTP_CBV_LEARNED=0`.
+///
+/// A CBV filled from title memory takes its bytes when its list is
+/// submitted, and must wait there for every submission in flight whose
+/// shaders write them, then for their copy back. The title records its
+/// lists before it submits them, so a list's producer is mostly not in
+/// flight yet when a CBV of its output is recorded, and only a writer
+/// known then (in the list, or in flight: `Host::fill_writer`) made the
+/// copy a GPU one. In a world session such fills waited 26 to 92 ms a
+/// frame, the longest of the submissions' waits. A GPU copy reads the host
+/// copy after the work before it in the queue, and its refresh brings in
+/// what the title wrote since; it waits only where the title wrote bytes
+/// a submission in flight writes too, as any refresh.
+fn learned_cbvs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| learned_cbvs_for(std::env::var("XTP_CBV_LEARNED").ok().as_deref()))
+}
+
+/// [`learned_cbvs`] for `XTP_CBV_LEARNED`'s value: on unless `0`.
+fn learned_cbvs_for(setting: Option<&str>) -> bool {
+    setting.is_none_or(|v| v.trim() != "0")
 }
 
 impl CbvInput {
@@ -400,12 +430,16 @@ impl CbvInput {
     ) -> Self {
         let copy = shadow.map(|s| std::sync::Arc::as_ptr(s) as usize);
         let (title, gpu) = list.input_writes(copy, address, len);
-        let gpu_source = copy.filter(|&c| {
+        let known = copy.filter(|&c| {
             gpu != 0 || crate::host::host().and_then(|h| h.fill_writer(address, len)) == Some(c)
         });
+        let learned = known.is_none()
+            && shadow.is_some_and(|s| s.gpu_written.load(Ordering::Relaxed))
+            && learned_cbvs();
         Self {
-            gpu_source,
+            gpu_source: known.or(copy.filter(|_| learned)),
             writes: title.max(gpu),
+            learned,
         }
     }
 }
@@ -3254,28 +3288,47 @@ impl State {
                     .rev()
                     .find_map(|(&(_, _, start), copy)| copy.view(address - start, len, input))
             });
+        // A learned copy may also take a fill of the same bytes made earlier
+        // (when a copy could not be made): it needs no GPU bytes.
+        let as_fill = CbvInput {
+            gpu_source: None,
+            learned: false,
+            ..input
+        };
+        let cached = cached.or_else(|| {
+            input
+                .learned
+                .then(|| self.cbv_copies.get(&key)?.view(0, len, as_fill))
+                .flatten()
+        });
         if let Some(gpu) = cached {
             if input.gpu_source.is_some() {
                 CBV_COPY_HITS.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(gpu);
         }
-        let gpu = if input.gpu_source.is_some() {
-            let Some((buffer, at)) = self.own.gpu_copy(
+        let copied = input.gpu_source.and_then(|_| {
+            self.own.gpu_copy(
                 list,
                 &shadow.buffer,
                 shadow.offset(address),
                 len,
                 padding(len),
-            ) else {
-                counted!(
-                    warn,
-                    address,
-                    bytes = len,
-                    "bind dropped: could not copy a CBV on the GPU"
-                );
-                return Err("could not copy a CBV on the GPU");
-            };
+            )
+        });
+        if input.gpu_source.is_some() && copied.is_none() && !input.learned {
+            counted!(
+                warn,
+                address,
+                bytes = len,
+                "bind dropped: could not copy a CBV on the GPU"
+            );
+            return Err("could not copy a CBV on the GPU");
+        }
+        // A learned copy that could not be made is filled: cached as a fill,
+        // so a CBV that needs the GPU's bytes does not take it.
+        let input = if copied.is_none() { as_fill } else { input };
+        let gpu = if let Some((buffer, at)) = copied {
             shadow.refresh(list, address, len);
             list.cbv_read(shadow, address, len);
             CBV_COPIES.fetch_add(1, Ordering::Relaxed);
@@ -7460,6 +7513,64 @@ void main(uint3 id : SV_DispatchThreadID) {{
         let got = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), WORDS) };
         assert_eq!(&got[..64], (0..64).map(pattern).collect::<Vec<_>>());
         assert_eq!(&got[64..], [0; WORDS - 64]);
+    }
+
+    /// A list recorded before the one whose shaders write its CBV's bytes
+    /// is submitted: no writer is known then, but GPU work has written the
+    /// host copy, so the CBV is copied on the GPU in queue order
+    /// ([`learned_cbvs`]). Its submission does not wait for the writer
+    /// (held behind a closed gate), and it reads the writer's output.
+    #[test]
+    fn a_cbv_of_a_copy_the_gpu_writes_is_copied_on_the_gpu_without_a_wait() {
+        use crate::host::submissions::{Gate, watched};
+        let _serial = crate::host::submissions::serial();
+        let test =
+            "draw::tests::a_cbv_of_a_copy_the_gpu_writes_is_copied_on_the_gpu_without_a_wait";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let reader = Reader::new(host, ReaderView::RootCbv);
+        let kernel = Kernel::new(host);
+        let (out, data) = host.shared_buffer(WORDS as u64 * 4).unwrap();
+        let mut state = state(std::ptr::null());
+        let (first, second) = (host.new_list().unwrap(), host.new_list().unwrap());
+        let base = watched(4 << 20) as u64;
+        let address = base + 16; // Misaligned on the host: copied or filled.
+        let shadow = crate::shadow::find(base, CBV_SPAN + 16).unwrap();
+        shadow.refresh(&first, base, crate::watch::PAGE as u64);
+        kernel.dispatch(&first, Pass::Fill, base + 2 * CBV_SPAN, address);
+        first.close();
+        // Recorded before `first` is submitted: nothing in flight writes it.
+        heaps(&mut state, &second);
+        let _ = take_cbv_copies();
+        let cbv = state.root_cbv(&second, address).unwrap();
+        assert_eq!(take_cbv_copies()[0], 1, "copied on the GPU, not filled");
+        // SAFETY: the mapped output lives through the dispatch.
+        reader.dispatch(&second, Bind::Cbv(cbv), unsafe {
+            out.GetGPUVirtualAddress()
+        });
+        second.close();
+        let mut gate = Gate::close(host);
+        host.execute(&[&first]);
+        host.execute(&[&second]);
+        assert!(
+            first.running() && second.running(),
+            "the second submission did not wait for the first"
+        );
+        gate.open();
+        host.drain();
+        // SAFETY: the GPU is done writing the mapped result.
+        let got = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), WORDS) };
+        assert_eq!(&got[..64], (0..64).map(pattern).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn learned_cbvs_follow_their_variable() {
+        assert!(learned_cbvs_for(None));
+        assert!(learned_cbvs_for(Some("1")));
+        assert!(!learned_cbvs_for(Some("0")));
+        assert!(!learned_cbvs_for(Some(" 0 ")));
     }
 
     /// A root CBV copy records its global flush only when shader writes are

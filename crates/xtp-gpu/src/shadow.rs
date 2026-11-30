@@ -93,7 +93,7 @@ pub(crate) struct Shadow {
     /// defer_gpu_write`], [`HostList::defer_gpu_copy`]): a range of it is
     /// never provably the title memory's own ([`Self::unchanged`]), since
     /// a declared write may still be waiting in a list to run.
-    gpu_written: AtomicBool,
+    pub(crate) gpu_written: AtomicBool,
     /// Per submission not finished yet whose shaders write the copy: the
     /// copy's bytes before it ran, over the ranges they write. What the GPU
     /// wrote differs.
@@ -5041,7 +5041,7 @@ pub(crate) fn set_cards_default(on: bool) {
 /// are in the card's memory (see the module): `XTP_CARD_BUFFERS=1` on, `0`
 /// off, else the device's default (off in tests). In system memory shaders
 /// reach a copy through PCIe, it holds RAM pinned, and a snapshot and a CPU
-/// compare find what they wrote (a world frame: 2–3 fps, 4.5–5.9 here).
+/// compare find what they wrote.
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
