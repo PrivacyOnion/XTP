@@ -20,7 +20,7 @@
 //! write.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -128,7 +128,7 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+static TICKETS: RwLock<Vec<Weak<Ticket>>> = RwLock::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 /// Whether any texture readback ticket has been tracked. Allows hot paths
@@ -145,7 +145,7 @@ fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
         end,
         valid: AtomicBool::new(true),
     });
-    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Release);
@@ -157,7 +157,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
         return;
     }
     TICKETS
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|weak| {
             let Some(ticket) = weak.upgrade() else {
@@ -423,8 +423,10 @@ pub(crate) fn land(back: &Back) -> usize {
         drop(mapped);
         // Serialize the final write into title memory with resource release,
         // replacement, and remap invalidations without holding `TICKETS` across
-        // `Map` and CPU tiling.
-        let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        // `Map` and CPU tiling. A shared read lock lets disjoint parallel
+        // `land` workers run `kernel_writing_range` and `write_mapped`
+        // concurrently while still excluding `invalidate`.
+        let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
         if !back.ticket.valid.load(Ordering::Acquire) {
             log_stale();
             return 0;
