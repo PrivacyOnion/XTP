@@ -575,32 +575,49 @@ impl Own {
         // other resource too), and a list with none pending takes none.
         // The flag stays set: writes to other resources keep waiting for
         // the next global flush, as the title's own barrier calls do (#131).
+        // A buffer already barriered since the last write takes none of its
+        // own: hundreds of copies from the same host copy would otherwise
+        // record hundreds of barriers on the one resource (#131).
         unsafe {
-            let mut before = Vec::with_capacity(3);
+            let mut before: [D3D12_RESOURCE_BARRIER; 3] =
+                std::array::from_fn(|_| Default::default());
+            let mut n = 0;
             if list.uav_dirty() {
-                CBV_COPY_FLUSHES.fetch_add(1, Ordering::Relaxed);
-                before.push(uav_barrier_for(from));
-                list.barrier_recorded(true);
+                if list.uav_barriered(from) {
+                    list.barrier_recorded(false);
+                } else {
+                    CBV_COPY_FLUSHES.fetch_add(1, Ordering::Relaxed);
+                    before[n] = uav_barrier_for(from);
+                    n += 1;
+                    list.note_uav_barriered(from);
+                    list.barrier_recorded(true);
+                }
             } else {
                 list.barrier_recorded(false);
             }
             if let Some(b) = list.buffer_to(from, source) {
-                before.push(b);
+                before[n] = b;
+                n += 1;
             }
-            before.push(transition(&c.buffer, c.state, dest));
-            list.list.ResourceBarrier(&before);
+            before[n] = transition(&c.buffer, c.state, dest);
+            n += 1;
+            list.list.ResourceBarrier(&before[..n]);
             list.list.CopyBufferRegion(&c.buffer, at, from, offset, len);
             if let Some((zeros, zeros_at)) = &zeros {
                 // Within the 256-byte steps `place` gives.
                 list.list
                     .CopyBufferRegion(&c.buffer, at + len, zeros, *zeros_at, pad);
             }
-            let mut after = Vec::with_capacity(2);
+            let mut after: [D3D12_RESOURCE_BARRIER; 2] =
+                std::array::from_fn(|_| Default::default());
+            let mut n = 0;
             if let Some(b) = list.buffer_to(from, common) {
-                after.push(b);
+                after[n] = b;
+                n += 1;
             }
-            after.push(transition(&c.buffer, dest, read));
-            list.list.ResourceBarrier(&after);
+            after[n] = transition(&c.buffer, dest, read);
+            n += 1;
+            list.list.ResourceBarrier(&after[..n]);
         }
         c.state = read;
         Some((c.buffer.clone(), at))
@@ -7112,7 +7129,9 @@ void main(uint3 id : SV_DispatchThreadID) {{
 
     /// A root CBV copy records its global flush only when shader writes are
     /// not flushed yet (`Own::gpu_copy`, #131): a new list starts
-    /// unflushed, a consumed flag does not flush twice, a marked one does.
+    /// unflushed, a consumed flag does not flush twice, a marked one does,
+    /// and copies from one buffer flush it once between writes (later ones
+    /// from the same buffer take no barrier of their own).
     /// The copies only read, in both cases.
     #[test]
     fn a_cbv_copy_flushes_only_unflushed_shader_writes() {
@@ -7151,8 +7170,9 @@ void main(uint3 id : SV_DispatchThreadID) {{
         // flush (writes to other resources may still be pending).
         let shifted = state.root_cbv(&second, address + 16).unwrap();
         assert_ne!(shifted, first, "another source offset, another copy");
-        // Nothing consumed the flag, so this copy flushes too — a targeted
-        // one, scoped to the copied buffer, not a global drain.
+        // Nothing consumed the flag, but the same buffer was barriered
+        // already: these copies take none of their own — one barrier on a
+        // resource orders its pending writes for every later copy of it.
         let third = state.root_cbv(&second, address + 32).unwrap();
         assert_ne!(third, first);
         assert!(
@@ -7169,8 +7189,8 @@ void main(uint3 id : SV_DispatchThreadID) {{
         let [copies, _hits, flushes] = take_cbv_copies();
         assert_eq!(
             (copies, flushes),
-            (5, 4),
-            "copies flush while writes are pending, and stop when none is"
+            (5, 2),
+            "copies flush while writes are pending, once per buffer between writes"
         );
         // SAFETY: the mapped output lives through the dispatch.
         reader.dispatch(&second, Bind::Cbv(first), unsafe {
@@ -7182,6 +7202,84 @@ void main(uint3 id : SV_DispatchThreadID) {{
         // SAFETY: the GPU finished writing the mapped result.
         let got = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), WORDS) };
         assert_eq!(got, bounded(4, 64));
+    }
+
+    /// Two GPU copies from one host buffer, with no shader dispatch between
+    /// them, record the UAV barrier scoped to it once (`Own::gpu_copy`):
+    /// copies of hundreds of CBVs out of the same host copy would otherwise
+    /// repeat the same barrier on the same resource hundreds of times a
+    /// frame (#131). One barrier on a buffer orders its pending writes for
+    /// every later copy of it.
+    #[test]
+    fn gpu_copies_from_one_buffer_barrier_it_once_between_writes() {
+        let _serial = crate::host::submissions::serial();
+        let test = "draw::tests::gpu_copies_from_one_buffer_barrier_it_once_between_writes";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let list = host.new_list().unwrap();
+        // The host copy the copies read (in the common state, as every use
+        // of one takes it). A fresh list starts dirty: an earlier list's
+        // writes may be pending, so the first copy takes its barrier,
+        // scoped to this buffer.
+        let (from, _data) = host.shared_buffer(4 << 20).unwrap();
+        let mut state = state(std::ptr::null());
+        state.own.gpu_copy(&list, &from, 0, 256, 0).unwrap();
+        assert_eq!(
+            list.take_barriers(),
+            [1, 0],
+            "the first copy from a dirty list flushes"
+        );
+        // The second copy from the same buffer has those writes ordered
+        // already: none of its own, and the flag stays for the next global
+        // flush (writes to other resources may still be pending).
+        state.own.gpu_copy(&list, &from, 256, 256, 0).unwrap();
+        assert_eq!(
+            list.take_barriers(),
+            [0, 1],
+            "the same buffer takes no second barrier"
+        );
+        assert!(list.uav_dirty());
+        list.close();
+        host.execute(&[&list]);
+        host.drain();
+    }
+
+    /// A shader dispatch after a copy from a buffer (`mark_uav_dirty`, as
+    /// every dispatch on the list takes) makes the next copy from it take a
+    /// fresh barrier on it (`Own::gpu_copy`): the one before ordered the
+    /// writes before it alone, and the dispatch's may be newer.
+    #[test]
+    fn a_gpu_copy_after_a_dispatch_barriers_its_buffer_again() {
+        let _serial = crate::host::submissions::serial();
+        let test = "draw::tests::a_gpu_copy_after_a_dispatch_barriers_its_buffer_again";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let list = host.new_list().unwrap();
+        let (from, _data) = host.shared_buffer(4 << 20).unwrap();
+        let mut state = state(std::ptr::null());
+        state.own.gpu_copy(&list, &from, 0, 256, 0).unwrap();
+        assert_eq!(
+            list.take_barriers(),
+            [1, 0],
+            "the first copy from a dirty list flushes"
+        );
+        // A dispatch's UAV writes may touch the buffer again: the next copy
+        // from it takes a barrier of its own, though the buffer took one
+        // before the dispatch.
+        list.mark_uav_dirty();
+        state.own.gpu_copy(&list, &from, 256, 256, 0).unwrap();
+        assert_eq!(
+            list.take_barriers(),
+            [1, 0],
+            "a write after the barrier barriers the buffer again"
+        );
+        list.close();
+        host.execute(&[&list]);
+        host.drain();
     }
 
     #[test]
