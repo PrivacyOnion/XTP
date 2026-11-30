@@ -3,6 +3,44 @@
 
 use super::*;
 
+/// Submits `list` while `gate` holds the GPU, on a thread of its own:
+/// whether it waited (for 2 s) for what the gate holds. Opens the gate.
+fn waits_behind(
+    host: &crate::host::Host,
+    list: HostList,
+    gate: &mut crate::host::submissions::Gate,
+) -> bool {
+    struct SendList(HostList);
+    // SAFETY: D3D12 command lists are free-threaded; one thread submits it.
+    unsafe impl Send for SendList {}
+    let list = SendList(list);
+    let (done, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let list = list;
+            host.execute(&[&list.0]);
+            let _ = done.send(());
+        });
+        let waited = rx.recv_timeout(std::time::Duration::from_secs(2)).is_err();
+        gate.open();
+        waited
+    })
+}
+
+/// Title memory of `len` bytes, write-watched, registered as a title
+/// buffer, and its copy holding it all, as an earlier frame leaves it.
+fn held_buffer(host: &crate::host::Host, resource: usize, len: u64) -> (u64, Arc<Shadow>) {
+    let at = crate::host::submissions::watched(len as usize) as u64;
+    register(resource, at, len);
+    let shadow = find(at, len).unwrap();
+    let s0 = host.new_list().unwrap();
+    shadow.refresh(&s0, at, len);
+    s0.close();
+    host.execute(&[&s0]);
+    host.drain();
+    (at, shadow)
+}
+
 /// Two submissions write the same 64 KiB piece of a copy on the card, in
 /// write-watched title memory: the second is prepared and submitted while
 /// the first is held on the GPU (its card passes wait there for the first's
@@ -27,18 +65,9 @@ fn a_write_in_a_piece_in_flight_waits_on_the_gpu_and_keeps_title_writes() {
         };
         let host = gpu.host();
         let kernel = Kernel::new(host);
-        let len = 256u64 << 10;
-        let at = crate::host::submissions::watched(len as usize) as u64;
-        register(0x6a7e, at, len);
-        let shadow = find(at, len).unwrap();
+        let (at, shadow) = held_buffer(host, 0x6a7e, 256 << 10);
         assert!(shadow.carded());
         let piece = at + (1 << 16);
-        // The copy holds it all, as an earlier frame left it.
-        let s0 = host.new_list().unwrap();
-        shadow.refresh(&s0, at, len);
-        s0.close();
-        host.execute(&[&s0]);
-        host.drain();
         let (s1, s2) = (host.new_list().unwrap(), host.new_list().unwrap());
         kernel.dispatch(&s1, Pass::Fill, at, piece);
         s1.close();
@@ -88,15 +117,8 @@ fn a_refresh_under_a_cbv_copy_in_flight_waits_only_off_the_card() {
         };
         let host = gpu.host();
         for (resource, len, carded) in [(0x6a7f, 256u64 << 10, true), (0x6a80, 64 << 10, false)] {
-            let at = crate::host::submissions::watched(len as usize) as u64;
-            register(resource, at, len);
-            let shadow = find(at, len).unwrap();
+            let (at, shadow) = held_buffer(host, resource, len);
             assert_eq!(shadow.carded(), carded);
-            let s0 = host.new_list().unwrap();
-            shadow.refresh(&s0, at, len);
-            s0.close();
-            host.execute(&[&s0]);
-            host.drain();
             let (s1, s2) = (host.new_list().unwrap(), host.new_list().unwrap());
             shadow.refresh(&s1, at, 256);
             s1.cbv_read(&shadow, at, 256);
@@ -107,24 +129,58 @@ fn a_refresh_under_a_cbv_copy_in_flight_waits_only_off_the_card() {
             unsafe { (at as *mut u32).write_volatile(0x5a5a_5a5a) };
             shadow.refresh(&s2, at, 256);
             s2.close();
-            struct SendList(HostList);
-            // SAFETY: D3D12 command lists are free-threaded; one thread
-            // submits it.
-            unsafe impl Send for SendList {}
-            let s2 = SendList(s2);
-            let (done, rx) = std::sync::mpsc::channel();
-            let waited = std::thread::scope(|scope| {
-                scope.spawn(move || {
-                    let s2 = s2;
-                    host.execute(&[&s2.0]);
-                    let _ = done.send(());
-                });
-                let waited = rx.recv_timeout(std::time::Duration::from_secs(2)).is_err();
-                gate.open();
-                waited
-            });
+            let waited = waits_behind(host, s2, &mut gate);
             host.drain();
             assert_eq!(waited, !carded, "carded: {carded}");
+        }
+    });
+}
+
+/// A refresh over a range a submission in flight writes through a copy on
+/// the card, in a 64 KiB page the title wrote: when the title wrote beside
+/// that range, the refresh does not wait for the submission and the card
+/// takes the title's bytes (a copy of them reads them); when it wrote in
+/// it, the refresh waits.
+#[test]
+fn a_refresh_beside_a_write_in_flight_on_the_card_does_not_wait() {
+    use crate::testgpu::{Kernel, Pass, pattern};
+    let test = "shadow::tests::gate::a_refresh_beside_a_write_in_flight_on_the_card_does_not_wait";
+    let vars = [
+        ("XTP_CARD_BUFFERS", "1"),
+        ("XTP_CARD_BUFFERS_MIN_KB", "64"),
+        ("XTP_CARD_BUFFERS_MB", "4"),
+    ];
+    alone_with(test, &vars, || {
+        let _serial = crate::host::submissions::serial();
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let kernel = Kernel::new(host);
+        for (resource, beside) in [(0x6a81, true), (0x6a82, false)] {
+            let (at, shadow) = held_buffer(host, resource, 256 << 10);
+            assert!(shadow.carded());
+            let (piece, out) = (at + (1 << 16), at + (3 << 16));
+            let (s1, s2) = (host.new_list().unwrap(), host.new_list().unwrap());
+            kernel.dispatch(&s1, Pass::Fill, at, piece);
+            s1.close();
+            let mut gate = crate::host::submissions::Gate::close(host);
+            host.execute(&[&s1]);
+            let written = if beside { piece + 4096 } else { piece + 8 };
+            // SAFETY: the test's own memory.
+            unsafe { (written as *mut u32).write_volatile(0x5a5a_5a5a) };
+            shadow.refresh(&s2, piece, 8192);
+            kernel.dispatch(&s2, Pass::Copy, written, out);
+            s2.close();
+            let waited = waits_behind(host, s2, &mut gate);
+            host.drain();
+            assert_eq!(waited, !beside, "beside: {beside}");
+            // SAFETY: the test's own memory, the GPU done with it.
+            let word = |at: u64| unsafe { std::ptr::read_volatile(at as *const u32) };
+            assert_eq!(word(out), 0x5a5a_5a5a, "beside: {beside}");
+            if beside {
+                assert_eq!(word(piece + 8), pattern(2));
+            }
         }
     });
 }

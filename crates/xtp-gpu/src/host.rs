@@ -5794,10 +5794,29 @@ impl Batch<'_> {
                     }
                 };
                 let above = max_settle.or(settled_floor);
-                if let Some(value) = host
-                    .timeline
-                    .refresh_conflict_above(copy, *from, *to, above, is_stale)
-                {
+                // Pages are written as a whole as far as the journal knows
+                // (64 KiB): over a range a submission in flight writes
+                // through a copy on the card, a page the title wrote
+                // elsewhere is looked at closer (`Shadow::card_holds`),
+                // unless a copy-back ran meanwhile.
+                let quiet = shadow.carded().then(|| host.timeline.quiet()).flatten();
+                let held = std::cell::Cell::new(false);
+                let value =
+                    host.timeline
+                        .refresh_conflict_above(copy, *from, *to, above, |a, b| {
+                            is_stale(a, b)
+                                && !(quiet.is_some() && shadow.card_holds(a, b) && {
+                                    held.set(true);
+                                    true
+                                })
+                        });
+                let value = if held.get() && host.timeline.quiet() != quiet {
+                    host.timeline
+                        .refresh_conflict_above(copy, *from, *to, above, is_stale)
+                } else {
+                    value
+                };
+                if let Some(value) = value {
                     max_settle = Some(max_settle.map_or(value, |cur| cur.max(value)));
                 }
                 if let Some(value) = shadow.card_upload_conflict(*from, *to, completed, is_stale) {

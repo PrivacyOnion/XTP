@@ -2437,6 +2437,27 @@ impl Shadow {
         self.stale_polled(from, to)
     }
 
+    /// For a copy on the card, whether its CPU side holds title memory's
+    /// bytes over `[from, to)` (at most 1 MiB), a range a submission in
+    /// flight writes: there it is the card's bytes from before that
+    /// submission, which nothing changes until its copy-back.
+    pub(crate) fn card_holds(&self, from: usize, to: usize) -> bool {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if self.card.is_none() || from >= to || to - from > 1 << 20 {
+            return false;
+        }
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        // SAFETY: inside the CPU side's mapping.
+        let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start), to - from) };
+        TITLE.with_borrow_mut(|title| {
+            title.resize(to - from, 0);
+            read_whole(from, title) && !crate::compare::differ(held, title)
+        })
+    }
+
     /// [`Shadow::update_gaps`] of `[from, to)` (inside the buffer) where no
     /// GPU work writes.
     fn update_free(&self, from: usize, to: usize) -> usize {

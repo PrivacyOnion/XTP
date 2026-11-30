@@ -214,6 +214,10 @@ pub(crate) struct Timeline<W> {
     /// Entries naming texture staging buffers (for
     /// [`Timeline::staging_conflict`]).
     staging: AtomicUsize,
+    /// Submissions whose finishing began, and those finished: equal while
+    /// none is being finished ([`Timeline::quiet`]).
+    taken: AtomicU64,
+    done: AtomicU64,
 }
 
 impl<W> Timeline<W> {
@@ -225,7 +229,17 @@ impl<W> Timeline<W> {
             bits: OnceLock::new(),
             cbv: AtomicUsize::new(0),
             staging: AtomicUsize::new(0),
+            taken: AtomicU64::new(0),
+            done: AtomicU64::new(0),
         }
+    }
+
+    /// While no submission is being finished, the number of those whose
+    /// finishing began: a check made between two equal answers saw no
+    /// copy-back run (`Shadow::card_holds`). `None` while one runs.
+    pub(crate) fn quiet(&self) -> Option<u64> {
+        let taken = self.taken.load(Ordering::Acquire);
+        (self.done.load(Ordering::Acquire) == taken).then_some(taken)
     }
 
     /// The summaries, made on the first push.
@@ -647,13 +661,17 @@ impl<W> Timeline<W> {
             let work = {
                 let mut entries = self.entries();
                 match entries.front_mut() {
-                    Some(first) if first.value <= reached => first.work.take(),
+                    Some(first) if first.value <= reached => {
+                        self.taken.fetch_add(1, Ordering::AcqRel);
+                        first.work.take()
+                    }
                     _ => return,
                 }
             };
             if let Some(work) = work {
                 finish(work);
             }
+            self.done.fetch_add(1, Ordering::AcqRel);
             let mut entries = self.entries();
             if let Some(done) = entries.pop_front() {
                 // Under the lock, so the summary never loses a bit an
