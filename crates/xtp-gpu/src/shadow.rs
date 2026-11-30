@@ -1304,8 +1304,9 @@ impl Shadow {
                 live.len() - 1
             }
         };
+        let wide = snapshot_wide() && !crate::workers::in_wide();
         let _took = live[i].cover_gaps(from, to, |mirror, a, b| {
-            self.snapshot_gap(mirror, a, b, crate::workers::wide())
+            self.snapshot_gap(mirror, a, b, wide)
         });
         #[cfg(feature = "diagnostics")]
         {
@@ -2701,6 +2702,22 @@ fn scan_wide() -> bool {
     })
 }
 
+/// Whether a submission's snapshot fans its gaps out across the worker pool
+/// ([`Shadow::snapshot_gap`], each gap of [`WIDE_COPY_MIN`] or more): on
+/// unless `XTP_SHADOW_SNAPSHOT=0`. The snapshot used to follow `XTP_WIDE`
+/// ([`crate::workers::wide`]); without that, every mirror copy ran on the
+/// preparing thread alone — tens of milliseconds a world frame of `memcpy`
+/// over the big declared ranges the passes cover, beside the copy-back's
+/// own scan of them.
+fn snapshot_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("XTP_SHADOW_SNAPSHOT")
+            .ok()
+            .is_none_or(|v| v.trim() != "0")
+    })
+}
+
 /// Copies back shader-written ranges after their GPU fence has passed.
 pub(crate) fn copy_back_all(submission: u64, back: &[(Arc<Shadow>, usize, usize)]) -> usize {
     copy_back_all_with(submission, back, scan_wide())
@@ -2714,7 +2731,7 @@ pub(crate) fn copy_back_all_with(
     if !wide || back.is_empty() || back.iter().map(|(_, _, len)| *len).sum::<usize>() <= 4 * PIECE {
         return back
             .iter()
-            .map(|(shadow, address, len)| shadow.copy_back(submission, *address, *len))
+            .map(|(shadow, address, len)| copy_back_one(submission, shadow, *address, *len, wide))
             .sum();
     }
     #[cfg(feature = "diagnostics")]
@@ -2736,9 +2753,49 @@ pub(crate) fn copy_back_all_with(
         .map(|(i, ((shadow, address, len), range))| {
             let changed = (!range.is_empty() && !found.serial[i].load(Ordering::Relaxed))
                 .then(|| &found.words[range]);
-            shadow.copy_back_with(submission, *address, *len, changed)
+            match changed {
+                Some(words) => shadow.copy_back_with(submission, *address, *len, Some(words)),
+                None => copy_back_one(submission, shadow, *address, *len, wide),
+            }
         })
         .sum()
+}
+
+/// One declared range's copy-back. A big range scans on the worker pool
+/// ([`find_pieces`]) and lands only the pieces it found dirty, like the
+/// grouped scan of [`copy_back_all_with`] — before, a range the grouped
+/// scan declined (overlapping or carded groups, the serial fallback of
+/// `XTP_SHADOW_SCAN=0`) compared every one of its pieces on the completion
+/// thread, one 64 KiB piece at a time. Small ranges, `XTP_SHADOW_SCAN=0`,
+/// and a scan already inside a worker ([`crate::workers::in_wide`]) compare
+/// as they land.
+fn copy_back_one(
+    submission: u64,
+    shadow: &Arc<Shadow>,
+    address: usize,
+    len: usize,
+    wide: bool,
+) -> usize {
+    if !wide || len < WIDE_COPY_MIN || crate::workers::in_wide() {
+        return shadow.copy_back(submission, address, len);
+    }
+    let one = [(Arc::clone(shadow), address, len)];
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let found = find_pieces(submission, &one);
+    #[cfg(feature = "diagnostics")]
+    if !found.words.is_empty() {
+        crate::copystat::add(
+            crate::copystat::C::BackScanNs,
+            started.elapsed().as_nanos() as u64,
+        );
+    }
+    let changed = (!found.ranges[0].is_empty() && !found.serial[0].load(Ordering::Relaxed))
+        .then(|| &found.words[found.ranges[0].clone()]);
+    match changed {
+        Some(words) => shadow.copy_back_with(submission, address, len, Some(words)),
+        None => shadow.copy_back(submission, address, len),
+    }
 }
 
 struct ChangedPieces {
@@ -11724,6 +11781,96 @@ mod tests {
         assert_eq!(
             shadow_wide.host_bytes(base_wide, total_len),
             shadow_seq.host_bytes(base_seq, total_len)
+        );
+    }
+
+    /// One big range on its own ([`copy_back_one`]): wide, it finds its
+    /// dirty pieces on the worker pool and lands only them; sequentially it
+    /// compares piece by piece as it lands. Both agree on what they write,
+    /// on title memory, and on the copy.
+    #[test]
+    fn copy_back_one_wide_matches_sequential_on_a_big_range() {
+        let test = "shadow::tests::copy_back_one_wide_matches_sequential_on_a_big_range";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = 9 * PAGE;
+        let buf_wide = crate::testgpu::TitleBuffer::new(total_len);
+        let buf_seq = crate::testgpu::TitleBuffer::new(total_len);
+        let pattern = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9) ^ 0x5a5a_c0de;
+        buf_wide.set_words(pattern);
+        buf_seq.set_words(pattern);
+        let shadow_wide = buf_wide.shadow();
+        let shadow_seq = buf_seq.shadow();
+        let base_wide = buf_wide.address() as usize;
+        let base_seq = buf_seq.address() as usize;
+        assert_eq!(shadow_wide.update(base_wide, total_len), total_len);
+        assert_eq!(shadow_seq.update(base_seq, total_len), total_len);
+
+        let (id_wide, id_seq) = (submission(), submission());
+        shadow_wide.writing(id_wide, base_wide, total_len);
+        shadow_seq.writing(id_seq, base_seq, total_len);
+        // Dirty pieces at the edges and across pages; the title writes in
+        // two of them meanwhile.
+        for &(off, len, byte) in &[
+            (0x40, 24usize, 0x21u8),
+            (PAGE + 0x100, 48, 0x32),
+            (3 * PAGE + PAGE / 2, 64, 0x43),
+            (7 * PAGE + 0x200, 32, 0x54),
+            (total_len - 0x30, 16, 0x65),
+        ] {
+            shadow_wide.set_host(base_wide + off, len, byte);
+            shadow_seq.set_host(base_seq + off, len, byte);
+        }
+        set_title(base_wide + PAGE + 0x110, 8, 0x7d);
+        set_title(base_seq + PAGE + 0x110, 8, 0x7d);
+        set_title(base_wide + 3 * PAGE + PAGE / 2 + 8, 8, 0x6e);
+        set_title(base_seq + 3 * PAGE + PAGE / 2 + 8, 8, 0x6e);
+
+        let written_wide = copy_back_one(id_wide, &shadow_wide, base_wide, total_len, true);
+        let written_seq = copy_back_one(id_seq, &shadow_seq, base_seq, total_len, false);
+        assert_eq!(written_wide, written_seq);
+        assert!(written_wide > 0);
+        assert_eq!(title(base_wide, total_len), title(base_seq, total_len));
+        assert_eq!(
+            shadow_wide.host_bytes(base_wide, total_len),
+            shadow_seq.host_bytes(base_seq, total_len)
+        );
+        assert!(shadow_wide.busy().iter().all(|b| b.submission != id_wide));
+    }
+
+    /// [`copy_back_one`] of a range whose submission took no snapshot (the
+    /// snapshot is gone, or the range was never declared): it lands nothing,
+    /// wide or not.
+    #[test]
+    fn copy_back_one_without_a_snapshot_writes_nothing() {
+        let test = "shadow::tests::copy_back_one_without_a_snapshot_writes_nothing";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let total_len = 5 * PAGE;
+        let buf_wide = crate::testgpu::TitleBuffer::new(total_len);
+        let buf_seq = crate::testgpu::TitleBuffer::new(total_len);
+        let pattern = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9) ^ 0x1dea_6612;
+        buf_wide.set_words(pattern);
+        buf_seq.set_words(pattern);
+        let shadow_wide = buf_wide.shadow();
+        let shadow_seq = buf_seq.shadow();
+        let base_wide = buf_wide.address() as usize;
+        let base_seq = buf_seq.address() as usize;
+        assert_eq!(shadow_wide.update(base_wide, total_len), total_len);
+        assert_eq!(shadow_seq.update(base_seq, total_len), total_len);
+        shadow_wide.set_host(base_wide + 0x40, 32, 0x9a);
+        shadow_seq.set_host(base_seq + 0x40, 32, 0x9a);
+
+        let (id_wide, id_seq) = (submission(), submission());
+        assert_eq!(
+            copy_back_one(id_wide, &shadow_wide, base_wide, total_len, true),
+            0
+        );
+        assert_eq!(
+            copy_back_one(id_seq, &shadow_seq, base_seq, total_len, false),
+            0
         );
     }
 
