@@ -5122,7 +5122,9 @@ impl Batch<'_> {
     /// submission up to the value it is given, in order, so a settled
     /// value answers for all below it. A submission's steps ask about the
     /// same ranges hundreds of times; each asked for the span's lock and a
-    /// fence read again before the watermark answered for them.
+    /// fence read again before the watermark answered for them. The wait
+    /// is counted at the step that asked ([`Host::settle`]'s caller).
+    #[track_caller]
     fn settle_up_to(&mut self, value: Option<u64>) {
         let Some(value) = value else {
             return;
