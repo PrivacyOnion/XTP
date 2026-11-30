@@ -496,6 +496,24 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+#[cfg(windows)]
+fn record_title_barriers(list: &crate::host::HostList, barriers: &[Barrier]) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+    const _: () = assert!(align_of::<Barrier>() == align_of::<D3D12_RESOURCE_BARRIER>());
+    if !barriers.is_empty() {
+        // SAFETY: same layout, with borrowed pointers to live resources.
+        let host = unsafe {
+            std::slice::from_raw_parts(
+                barriers.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                barriers.len(),
+            )
+        };
+        // SAFETY: an open list and live resources.
+        unsafe { list.list.ResourceBarrier(host) };
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -504,47 +522,73 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for shader writes since the previous global
-        // UAV flush (or start of the list).
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) && list.take_uav_dirty()
-        {
-            host.push(UAV_BARRIER);
+        let mut host = [UAV_BARRIER; 16];
+        let mut used = 0;
+        let mut buffer_barrier = false;
+        for b in barriers {
+            if b.kind == 2 && b.first.is_null() {
+                list.take_uav_dirty();
+            } else if !buffer_barrier && b.kind != 1 && !b.first.is_null() {
+                // A title buffer can have several host copies. A global
+                // flush covers them when the title names the buffer.
+                buffer_barrier = crate::resource::buffer_bytes(b.first).is_some();
+            }
+            if let Some(translated) = host_barrier(list, b) {
+                host[used] = translated;
+                used += 1;
+                if used == host.len() {
+                    record_title_barriers(list, &host);
+                    used = 0;
+                }
+            }
         }
-        if !host.is_empty() {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+        if buffer_barrier && list.take_uav_dirty() {
+            host[used] = UAV_BARRIER;
+            used += 1;
         }
+        record_title_barriers(list, &host[..used]);
     }
     0
+}
+
+/// The opening UAV barrier of a copy, shared by root views and texture
+/// transfers. A scoped barrier covers that buffer until more UAV work runs.
+#[cfg(windows)]
+pub(crate) fn copy_uav_barrier(
+    list: &crate::host::HostList,
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER> {
+    let due = list.uav_dirty() && !list.uav_barriered(buffer);
+    list.barrier_recorded(due);
+    due.then(|| {
+        list.note_uav_barriered(buffer);
+        crate::host::uav_barrier_for(buffer)
+    })
 }
 
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
-        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+    if let Some(barrier) = texture_transition(list, resource, state) {
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn texture_transition(
+    list: &crate::host::HostList,
+    resource: This,
+    state: u32,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    let (texture, before) = list.transition(resource, state)?;
+    let state = crate::host::legal_state(texture, state);
+    Some(crate::host::transition(
+        texture,
+        State(before as i32),
+        State(state as i32),
+    ))
 }
 
 #[cfg(windows)]
@@ -855,7 +899,7 @@ fn copy_source(
     address: u64,
     bytes: u64,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
-    use crate::host::{transition, uav_barrier_for};
+    use crate::host::transition;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -878,48 +922,35 @@ fn copy_source(
     let b = &copy.buffer;
     // SAFETY: an open list and live buffers (the refresh keeps the host
     // copy until the list is reset, the list its own buffer); the range is
-    // inside both. While shader writes may be pending, a barrier scoped to
-    // the copy orders them for what it reads alone (a global one would
-    // serialize every other resource too); a list with none pending takes
-    // none. Its own state moves by `buffer_to`.
+    // inside both. A scoped UAV barrier orders pending shader work on the
+    // copy. Its own state moves by `buffer_to`.
     unsafe {
+        let mut barriers = std::array::from_fn::<_, 3, _>(|_| Default::default());
+        let mut n = 0;
+        for barrier in [copy_uav_barrier(list, b), list.buffer_to(b, source)]
+            .into_iter()
+            .flatten()
+        {
+            barriers[n] = barrier;
+            n += 1;
+        }
         match through {
             None => {
-                let mut before = Vec::with_capacity(2);
-                if list.uav_dirty() {
-                    before.push(uav_barrier_for(b));
-                    list.barrier_recorded(true);
-                } else {
-                    list.barrier_recorded(false);
-                }
-                if let Some(barrier) = list.buffer_to(b, source) {
-                    before.push(barrier);
-                }
-                if !before.is_empty() {
-                    list.list.ResourceBarrier(&before);
+                if n != 0 {
+                    list.list.ResourceBarrier(&barriers[..n]);
                 }
                 Some((b.clone(), offset))
             }
             Some(through) => {
-                let mut before = Vec::with_capacity(3);
-                if list.uav_dirty() {
-                    before.push(uav_barrier_for(b));
-                    list.barrier_recorded(true);
-                } else {
-                    list.barrier_recorded(false);
-                }
-                if let Some(barrier) = list.buffer_to(b, source) {
-                    before.push(barrier);
-                }
-                before.push(transition(&through, common, dest));
-                list.list.ResourceBarrier(&before);
+                barriers[n] = transition(&through, common, dest);
+                list.list.ResourceBarrier(&barriers[..=n]);
                 list.list.CopyBufferRegion(&through, 0, b, offset, bytes);
-                let mut after = Vec::with_capacity(2);
+                let through_to_source = transition(&through, dest, source);
                 if let Some(barrier) = list.buffer_to(b, common) {
-                    after.push(barrier);
+                    list.list.ResourceBarrier(&[barrier, through_to_source]);
+                } else {
+                    list.list.ResourceBarrier(&[through_to_source]);
                 }
-                after.push(transition(&through, dest, source));
-                list.list.ResourceBarrier(&after);
                 Some((through, 0))
             }
         }
@@ -1121,18 +1152,12 @@ fn read_back(
     // orders them before the copy overwrites it; a list with none pending
     // takes none. Its own state moves by `buffer_to`.
     unsafe {
-        let mut before = Vec::with_capacity(2);
-        if list.uav_dirty() {
-            before.push(crate::host::uav_barrier_for(&copy.buffer));
-            list.barrier_recorded(true);
-        } else {
-            list.barrier_recorded(false);
-        }
-        if let Some(barrier) = list.buffer_to(&copy.buffer, dest) {
-            before.push(barrier);
-        }
-        if !before.is_empty() {
-            list.list.ResourceBarrier(&before);
+        let uav = copy_uav_barrier(list, &copy.buffer);
+        let transition = list.buffer_to(&copy.buffer, dest);
+        match (uav, transition) {
+            (Some(uav), Some(transition)) => list.list.ResourceBarrier(&[uav, transition]),
+            (Some(barrier), None) | (None, Some(barrier)) => list.list.ResourceBarrier(&[barrier]),
+            (None, None) => {}
         }
         list.list.CopyTextureRegion(
             (&raw const to).cast(),
@@ -3923,9 +3948,8 @@ mod tests {
             b.shadow();
             let list = TitleList::new();
             let host = list.host();
-            // A fresh list starts dirty: an earlier list's writes may be
-            // pending, so the first copy of each path takes its barrier,
-            // scoped to the copy (a global one would serialize the rest).
+            // A fresh list can have pending writes from an earlier list.
+            // Both copy paths reuse the first barrier on the same buffer.
             copy_region(
                 &list,
                 &subresource(t, 0),
@@ -3941,11 +3965,20 @@ mod tests {
                 &subresource(t, 0),
                 None,
             );
-            assert_eq!(host.take_barriers(), [1, 0], "the read-back");
+            assert_eq!(host.take_barriers(), [0, 1], "the read-back");
             assert!(
                 host.uav_dirty(),
                 "the scoped barrier leaves other resources' writes pending"
             );
+            host.mark_uav_dirty();
+            copy_region(
+                &list,
+                &subresource(t, 0),
+                [0, 0, 0],
+                &placed(&b, 512, RGBA8, [4, 4, 1], 256),
+                None,
+            );
+            assert_eq!(host.take_barriers(), [1, 0], "a new shader access");
             list.run();
             // A list whose shader writes were flushed already (as one after
             // a global barrier in the list would be): the copies take none.
@@ -4668,6 +4701,30 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(!host.take_uav_dirty());
         assert_eq!(barrier(list.this(), 1, &desc), 0);
         barrier_groups(list.this(), 1, std::ptr::null());
+        list.run();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_global_uav_barrier_covers_following_buffer_barriers() {
+        use crate::testgpu::{TitleBuffer, TitleList, device};
+        let test = "list::tests::explicit_global_uav_barrier_covers_following_buffer_barriers";
+        let Some(_gpu) = device(test) else { return };
+        let buffer = TitleBuffer::new(256);
+        let list = TitleList::new();
+        let host = list.host();
+        let specific = Barrier {
+            first: buffer.resource(),
+            ..UAV_BARRIER
+        };
+        assert!(host.uav_dirty());
+        let barriers = [specific, UAV_BARRIER, specific];
+        assert_eq!(barrier(list.this(), 3, barriers.as_ptr()), 0);
+        assert!(!host.uav_dirty());
+        barrier_groups(list.this(), 1, std::ptr::null());
+        host.mark_uav_dirty();
+        assert_eq!(barrier(list.this(), 1, &specific), 0);
+        assert!(!host.uav_dirty());
         list.run();
     }
 }
