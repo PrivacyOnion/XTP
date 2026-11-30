@@ -26,13 +26,21 @@
 //! heap of its own, made on the asking thread. `XTP_BUFFER_POOL=0` brings
 //! back the committed buffers.
 //!
+//! On a card with GPU upload heaps (the CPU writes the card's memory
+//! through its resizable BAR), the upload pool's heaps are made there
+//! ([`gpu_upload`]): staging, list scratch and uploads stop holding system
+//! memory pinned while resident, and shaders read them without going
+//! through PCIe. The CPU only writes them, write-combined as in upload
+//! heaps. `XTP_GPU_UPLOAD=0` keeps them in system memory; a heap the
+//! driver refuses there brings the pool back to system memory.
+//!
 //! The card's own memory has a pool too ([`Kind::Card`]), for the copies of
 //! big title buffers that live there ([`crate::shadow::cards`]). It is
 //! started only when those are on, so a run without them reserves no
 //! memory on the card.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -301,6 +309,9 @@ pub(crate) struct Pool {
     /// Empty heaps released within the slack while the host was short of
     /// memory ([`Weigh::lean`]), since the start.
     lean_released: AtomicU64,
+    /// The upload pool's heaps are made in the card's memory
+    /// ([`gpu_upload`]); false once the driver refused one there.
+    on_card: AtomicBool,
 }
 
 // SAFETY: D3D12 devices and heaps are free-threaded.
@@ -314,6 +325,63 @@ static POOLS: OnceLock<[Pool; 2]> = OnceLock::new();
 /// The pool of the card's memory, started with the others when copies of
 /// big title buffers go to the card ([`crate::shadow::cards`]).
 static CARDS: OnceLock<Pool> = OnceLock::new();
+
+/// Whether the upload pool's heaps go to the card's memory: with
+/// `setting` (`XTP_GPU_UPLOAD`) not `0`, on a device with GPU upload heaps
+/// (`supported`) whose memory is not the host's (`uma`: there it would
+/// gain nothing).
+fn gpu_upload_for(setting: Option<&str>, supported: bool, uma: bool) -> bool {
+    setting.is_none_or(|v| v.trim() != "0") && supported && !uma
+}
+
+/// Whether `device` has GPU upload heaps (the resizable BAR on, with a
+/// driver and runtime that offer them), and whether it is UMA.
+fn gpu_upload_caps(device: &ID3D12Device) -> (bool, bool) {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: the query writes the structure of the given size.
+    let supported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    }
+    .is_ok()
+        && options.GPUUploadHeapSupported.as_bool();
+    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: as above (node 0).
+    let uma = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE,
+            (&raw mut architecture).cast(),
+            size_of_val(&architecture) as u32,
+        )
+    }
+    .is_ok()
+        && architecture.UMA.as_bool();
+    (supported, uma)
+}
+
+/// Whether the upload pool of `device` makes its heaps in the card's
+/// memory ([`gpu_upload_for`]), said once in the log.
+fn gpu_upload(device: &ID3D12Device) -> bool {
+    let setting = std::env::var("XTP_GPU_UPLOAD").ok();
+    let (supported, uma) = gpu_upload_caps(device);
+    let on = gpu_upload_for(setting.as_deref(), supported, uma);
+    if on {
+        tracing::info!(
+            "upload buffers in the card's memory, written through its resizable BAR \
+             (GPU upload heaps; XTP_GPU_UPLOAD=0 keeps them in system memory)"
+        );
+    } else if !uma {
+        tracing::info!(
+            supported,
+            "upload buffers in system memory (no GPU upload heaps: resizable BAR off, \
+             or XTP_GPU_UPLOAD=0)"
+        );
+    }
+    on
+}
 
 /// Whether buffers come from the pools: unless `XTP_BUFFER_POOL=0`.
 fn enabled() -> bool {
@@ -585,8 +653,13 @@ pub(crate) fn summary() -> Option<String> {
                 0 => String::new(),
                 n => format!(", {n} idle heaps given back short of memory"),
             };
+            let card = if p.on_card.load(Ordering::Relaxed) {
+                " (on the card)"
+            } else {
+                ""
+            };
             format!(
-                "{:?} {heaps} heaps {} MiB, {} MiB used, {waits} waits {:.1} ms{lean}{callers}",
+                "{:?}{card} {heaps} heaps {} MiB, {} MiB used, {waits} waits {:.1} ms{lean}{callers}",
                 p.kind,
                 reserved >> 20,
                 (reserved - free) >> 20,
@@ -607,6 +680,7 @@ impl Pool {
             changed: Condvar::new(),
             waited: Default::default(),
             lean_released: AtomicU64::new(0),
+            on_card: AtomicBool::new(kind == Kind::Upload && gpu_upload(device)),
         }
     }
 
@@ -634,7 +708,11 @@ impl Pool {
                 ..Default::default()
             },
             Kind::Upload => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_UPLOAD,
+                Type: if self.on_card.load(Ordering::Relaxed) {
+                    D3D12_HEAP_TYPE_GPU_UPLOAD
+                } else {
+                    D3D12_HEAP_TYPE_UPLOAD
+                },
                 ..Default::default()
             },
             Kind::Card => D3D12_HEAP_PROPERTIES {
@@ -645,7 +723,21 @@ impl Pool {
     }
 
     /// A new heap of `size` bytes (resident once made: the VidMm wait).
+    /// An upload heap the driver refuses in the card's memory is made in
+    /// system memory, as are the pool's next ones.
     fn make_heap(&self, size: u64) -> Option<ID3D12Heap> {
+        let made = self.make_heap_once(size);
+        if made.is_none() && self.on_card.swap(false, Ordering::Relaxed) {
+            tracing::warn!(
+                mib = size >> 20,
+                "an upload heap refused in the card's memory: upload buffers in system memory"
+            );
+            return self.make_heap_once(size);
+        }
+        made
+    }
+
+    fn make_heap_once(&self, size: u64) -> Option<ID3D12Heap> {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: size,
             Properties: self.heap_properties(),
@@ -1239,6 +1331,7 @@ mod tests {
             changed: Condvar::new(),
             waited: Default::default(),
             lean_released: AtomicU64::new(0),
+            on_card: AtomicBool::new(false),
         }));
         let add = || {
             let heap = pool.make_heap(HEAP).expect("a heap");
@@ -1283,6 +1376,58 @@ mod tests {
         assert_eq!(s.free(), s.reserved(), "everything given back");
     }
 
+    #[test]
+    fn upload_heaps_go_to_the_card_only_where_it_gains() {
+        assert!(gpu_upload_for(None, true, false), "on by default");
+        assert!(gpu_upload_for(Some("1"), true, false));
+        assert!(!gpu_upload_for(Some("0"), true, false), "turned off");
+        assert!(!gpu_upload_for(Some(" 0 "), true, false));
+        assert!(!gpu_upload_for(None, false, false), "no GPU upload heaps");
+        assert!(!gpu_upload_for(None, true, true), "UMA: nothing to gain");
+    }
+
+    /// An upload pool makes its heap in the card's memory where the device
+    /// has GPU upload heaps (WARP has them, UMA), else in system memory;
+    /// either way its buffers take what the CPU writes.
+    #[test]
+    fn an_upload_heap_on_the_card_where_the_device_has_them() {
+        let test = "host::buffers::tests::an_upload_heap_on_the_card_where_the_device_has_them";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let (supported, uma) = gpu_upload_caps(&host.device);
+        eprintln!("{test}: GPU upload heaps {supported}, UMA {uma}");
+        let pool: &'static Pool = Box::leak(Box::new(Pool {
+            kind: Kind::Upload,
+            device: host.device.clone(),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            waited: Default::default(),
+            lean_released: AtomicU64::new(0),
+            on_card: AtomicBool::new(supported),
+        }));
+        let heap = pool.make_heap(HEAP).expect("a heap");
+        assert_eq!(pool.on_card.load(Ordering::Relaxed), supported);
+        // SAFETY: a live heap.
+        let properties = unsafe { heap.GetDesc() }.Properties;
+        let wanted = if supported {
+            D3D12_HEAP_TYPE_GPU_UPLOAD
+        } else {
+            D3D12_HEAP_TYPE_UPLOAD
+        };
+        assert_eq!(properties.Type, wanted);
+        pool.lock().add(heap, HEAP);
+        let (buffer, data) = pool.place(ALIGN).expect("an upload buffer");
+        // SAFETY: the buffer's mapping, ALIGN bytes.
+        let bytes = unsafe {
+            data.write_bytes(0x5a, ALIGN as usize);
+            std::slice::from_raw_parts(data, ALIGN as usize)
+        };
+        assert!(bytes.iter().all(|&b| b == 0x5a));
+        drop(buffer);
+    }
+
     /// A thread waiting for room gets a heap from the reserve thread, and
     /// spare empty heaps are released once the buffers go (a pool and
     /// reserve thread of the test's own).
@@ -1300,6 +1445,7 @@ mod tests {
             changed: Condvar::new(),
             waited: Default::default(),
             lean_released: AtomicU64::new(0),
+            on_card: AtomicBool::new(false),
         }));
         std::thread::spawn(move || pool.reserve());
         // More than the reserve holds: most of them wait for heaps.
