@@ -3169,26 +3169,26 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::meshstat::finished(p.submission, p.recorded.iter().map(|r| &r.meshes));
         let copying = std::time::Instant::now();
+        let mut total_written = 0usize;
         for (shadow, address, len) in &p.copied {
-            let written = shadow.write_back(p.submission, *address, *len);
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            total_written += shadow.write_back(p.submission, *address, *len);
         }
-        let written = crate::shadow::copy_back_all(p.submission, &p.back);
-        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        total_written += crate::shadow::copy_back_all(p.submission, &p.back);
         if crate::workers::wide()
             && p.texture_backs.len() > 1
             && Self::disjoint_texture_backs(&p.texture_backs)
         {
+            let tex_written = std::sync::atomic::AtomicUsize::new(0);
             crate::workers::each_wide(p.texture_backs.len(), &|i| {
-                let written = crate::texback::land(&p.texture_backs[i]);
-                COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                tex_written.fetch_add(crate::texback::land(&p.texture_backs[i]), Ordering::Relaxed);
             });
+            total_written += tex_written.into_inner();
         } else {
             for back in &p.texture_backs {
-                let written = crate::texback::land(back);
-                COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                total_written += crate::texback::land(back);
             }
         }
+        COPY_BACK[1].fetch_add(total_written as u64, Ordering::Relaxed);
         let back = copying.elapsed();
         COPY_BACK[0].fetch_add(back.as_micros() as u64, Ordering::Relaxed);
         for &(at, what, bytes) in &p.writes {
@@ -5360,7 +5360,11 @@ impl Batch<'_> {
                         (from / crate::watch::PAGE, to.div_ceil(crate::watch::PAGE))
                     })
                     .collect();
-                crate::watch::poll_merged(&page_ranges)
+                if page_ranges.is_empty() {
+                    (0, Vec::new())
+                } else {
+                    crate::watch::poll_merged(&page_ranges)
+                }
             } else {
                 (0, Vec::new())
             }
@@ -5399,7 +5403,9 @@ impl Batch<'_> {
                     max_settle = Some(max_settle.map_or(value, |cur| cur.max(value)));
                 }
             }
-            if let Some(value) = max_settle {
+            if let Some(value) = max_settle
+                && value > self.settled
+            {
                 self.settle_up_to(Some(value));
                 (polled_now, unwatched) = poll_ranges(ranges);
             }
