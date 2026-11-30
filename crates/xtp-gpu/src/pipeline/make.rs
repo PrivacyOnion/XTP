@@ -447,14 +447,15 @@ impl Build {
 const HEAVY_BYTES: usize = 48 << 10;
 
 /// Whether making `p` may hold a worker for seconds: one of its shaders is
-/// a large console program ([`HEAVY_BYTES`]) not known to be refused (a
-/// refused translation fails its pipelines at once). It is known before
-/// anything is made; the translated size is not: it comes with the
-/// translation, the slow part, and a refused program has none.
+/// a large console program ([`HEAVY_BYTES`]) not yet translated or known to be
+/// refused (an already-translated shader needs no translation, and a refused
+/// translation fails its pipelines at once). It is known before anything is
+/// made; the translated size is not: it comes with the translation, the slow
+/// part, and a refused program has none.
 fn heavy(p: &Build) -> bool {
     p.shaders
         .iter()
-        .any(|s| s.container.len() >= HEAVY_BYTES && !matches!(s.translated.get(), Some(None)))
+        .any(|s| s.container.len() >= HEAVY_BYTES && s.translated.get().is_none())
 }
 
 /// Why a pipeline has no host pipeline, and which shaders that concerns
@@ -1582,6 +1583,19 @@ mod tests {
             CHEAP,
             "no heavy worker"
         );
+        let (translated_large, _) = compute(HEAVY_WORDS, 0, false);
+        assert!(translated_large.container.len() >= HEAVY_BYTES);
+        assert!(
+            translated_large
+                .translated
+                .get()
+                .is_some_and(Option::is_some)
+        );
+        assert!(
+            !heavy(&pipeline(vec![translated_large.clone()])),
+            "an already-translated large shader needs no heavy worker"
+        );
+        assert_eq!(pool_for(&pipeline(vec![translated_large]), [3, 1]), CHEAP);
         assert_eq!(
             pool_for(&pipeline(Vec::new()), [0, 1]),
             HEAVY,

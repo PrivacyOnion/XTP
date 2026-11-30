@@ -527,7 +527,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let mut buffer_barrier = false;
         for b in barriers {
             if b.kind == 2 && b.first.is_null() {
-                list.take_uav_dirty();
+                if !list.take_uav_dirty() {
+                    continue;
+                }
             } else if !buffer_barrier && b.kind != 1 && !b.first.is_null() {
                 // A title buffer can have several host copies. A global
                 // flush covers them when the title names the buffer.
@@ -4738,6 +4740,23 @@ void main(uint3 id : SV_DispatchThreadID) {
         barrier_groups(list.this(), 1, std::ptr::null());
         host.mark_uav_dirty();
         assert_eq!(barrier(list.this(), 1, &specific), 0);
+        assert!(!host.uav_dirty());
+        list.run();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn redundant_global_uav_barriers_are_elided_when_clean() {
+        use crate::testgpu::{TitleList, device};
+        let test = "list::tests::redundant_global_uav_barriers_are_elided_when_clean";
+        let Some(_gpu) = device(test) else { return };
+        let list = TitleList::new();
+        let host = list.host();
+        assert!(host.uav_dirty());
+        let barriers = [UAV_BARRIER, UAV_BARRIER];
+        assert_eq!(barrier(list.this(), 2, barriers.as_ptr()), 0);
+        assert!(!host.uav_dirty());
+        assert_eq!(barrier(list.this(), 1, &UAV_BARRIER), 0);
         assert!(!host.uav_dirty());
         list.run();
     }
