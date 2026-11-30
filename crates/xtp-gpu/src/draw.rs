@@ -291,8 +291,9 @@ pub(crate) struct State {
     root_srv_slots: std::collections::HashMap<(usize, u64, usize, u64), u32>,
     /// Une vue brute par segment de tampon et par tas pour cet enregistrement.
     root_uav_slots: std::collections::HashMap<(usize, usize, u64, u64), u32>,
-    /// Latest CBV fill for each source buffer and title address.
-    cbv_copies: std::collections::HashMap<(usize, u64), CbvCopy>,
+    /// Latest CBV fill at each address, grouped by buffer and alignment so
+    /// a shifted view can find a covering GPU snapshot.
+    cbv_copies: std::collections::BTreeMap<(usize, u8, u64), CbvCopy>,
     /// A dispatch was dropped since the list's last one that ran: the next
     /// that runs starts with a UAV barrier ([`State::dispatch_dropped`]).
     dropped_dispatch: bool,
@@ -387,6 +388,18 @@ struct CbvCopy {
     bytes: u64,
 }
 
+impl CbvCopy {
+    /// A newer write anywhere inside the requested range invalidates this
+    /// snapshot. A partial final 256 bytes can reuse only the same padding.
+    fn view(&self, offset: u64, len: u64, input: CbvInput) -> Option<u64> {
+        let end = offset + len;
+        (self.input.gpu_source == input.gpu_source
+            && input.writes <= self.input.writes
+            && (end == self.bytes || padding(len) == 0 && end <= self.bytes))
+            .then_some(self.gpu + offset)
+    }
+}
+
 /// The bytes of a root SRV not on 16 bytes of its host copy that are
 /// copied for its view: what was brought up to date for root SRVs before
 /// they were bounded (the view has no size of its own).
@@ -431,6 +444,11 @@ struct Own {
     upload: Vec<Chunk>,
     /// Bytes copied on the GPU since the reset.
     copied: u64,
+    /// Consecutive copies between one source and one scratch chunk can
+    /// share their opening and closing transitions.
+    batch_copies: bool,
+    copy_batch: Option<(ID3D12Resource, usize)>,
+    copy_regions: Vec<CopyRegion>,
     /// What the list's indirect rectangle draws are expanded into.
     rects: Option<crate::rectangles::Scratch>,
     indirect_samples: crate::indirect::Samples,
@@ -439,6 +457,13 @@ struct Own {
     strides: Vec<(usize, crate::descriptor::host::StrideHold)>,
     /// Where [`Own::zeros`] put its zeros: upload chunk and offset.
     zeros: Option<(usize, u64)>,
+}
+
+struct CopyRegion {
+    from: u64,
+    to: u64,
+    len: u64,
+    pad: u64,
 }
 
 struct Chunk {
@@ -534,13 +559,10 @@ impl Own {
         len: u64,
         pad: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        use crate::host::transition;
         debug_assert!(pad < 256);
-        let zeros = if pad > 0 {
-            Some(self.zeros(list)?)
-        } else {
-            None
-        };
+        if pad > 0 {
+            self.zeros(list)?;
+        }
         if self.copied + len > LIST_COPIES {
             counted!(
                 warn,
@@ -551,6 +573,33 @@ impl Own {
         }
         let (i, at) = self.place(true, list, len)?;
         self.copied += len;
+        if self
+            .copy_batch
+            .as_ref()
+            .is_some_and(|(source, chunk)| source.as_raw() != from.as_raw() || *chunk != i)
+        {
+            self.finish_gpu_copies(list);
+        }
+        if self.copy_batch.is_none() {
+            self.copy_batch = Some((from.clone(), i));
+        }
+        self.copy_regions.push(CopyRegion {
+            from: offset,
+            to: at,
+            len,
+            pad,
+        });
+        if !self.batch_copies {
+            self.finish_gpu_copies(list);
+        }
+        Some((self.gpu[i].buffer.clone(), at))
+    }
+
+    fn finish_gpu_copies(&mut self, list: &HostList) {
+        use crate::host::transition;
+        let Some((from, i)) = self.copy_batch.take() else {
+            return;
+        };
         let c = &mut self.gpu[i];
         // Pixel shader resources are a state of direct lists only.
         // SAFETY: an open list.
@@ -565,12 +614,6 @@ impl Own {
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
             D3D12_RESOURCE_STATE_COPY_DEST,
-        );
-        #[cfg(feature = "diagnostics")]
-        list.note_read(
-            || format!("root view copy of {len:#x} bytes on the GPU"),
-            // SAFETY: a live buffer.
-            (unsafe { from.GetGPUVirtualAddress() } + offset, len),
         );
         // SAFETY: an open list; live buffers the list keeps (the host copy
         // through its refresh), ranges inside both. The host copy is taken
@@ -587,28 +630,41 @@ impl Own {
             let mut before: [D3D12_RESOURCE_BARRIER; 3] =
                 std::array::from_fn(|_| Default::default());
             let mut n = 0;
-            if let Some(barrier) = crate::list::copy_uav_barrier(list, from) {
+            if let Some(barrier) = crate::list::copy_uav_barrier(list, &from) {
                 CBV_COPY_FLUSHES.fetch_add(1, Ordering::Relaxed);
                 before[n] = barrier;
                 n += 1;
             }
-            if let Some(b) = list.buffer_to(from, source) {
+            if let Some(b) = list.buffer_to(&from, source) {
                 before[n] = b;
                 n += 1;
             }
             before[n] = transition(&c.buffer, c.state, dest);
             n += 1;
             list.list.ResourceBarrier(&before[..n]);
-            list.list.CopyBufferRegion(&c.buffer, at, from, offset, len);
-            if let Some((zeros, zeros_at)) = &zeros {
-                // Within the 256-byte steps `place` gives.
+            for region in self.copy_regions.drain(..) {
+                #[cfg(feature = "diagnostics")]
+                list.note_read(
+                    || format!("root view copy of {:#x} bytes on the GPU", region.len),
+                    (from.GetGPUVirtualAddress() + region.from, region.len),
+                );
                 list.list
-                    .CopyBufferRegion(&c.buffer, at + len, zeros, *zeros_at, pad);
+                    .CopyBufferRegion(&c.buffer, region.to, &from, region.from, region.len);
+                if region.pad > 0 {
+                    let (chunk, at) = self.zeros.expect("a padded copy reserved its zeros");
+                    list.list.CopyBufferRegion(
+                        &c.buffer,
+                        region.to + region.len,
+                        &self.upload[chunk].buffer,
+                        at,
+                        region.pad,
+                    );
+                }
             }
             let mut after: [D3D12_RESOURCE_BARRIER; 2] =
                 std::array::from_fn(|_| Default::default());
             let mut n = 0;
-            if let Some(b) = list.buffer_to(from, common) {
+            if let Some(b) = list.buffer_to(&from, common) {
                 after[n] = b;
                 n += 1;
             }
@@ -617,7 +673,6 @@ impl Own {
             list.list.ResourceBarrier(&after[..n]);
         }
         c.state = read;
-        Some((c.buffer.clone(), at))
     }
 
     /// Upload memory of the list's own holding `len` bytes of title memory
@@ -638,20 +693,16 @@ impl Own {
 
     /// 256 bytes of zeros in the list's upload memory, to copy from on the
     /// GPU: the buffer and the offset in it. Made once per recording.
-    fn zeros(&mut self, list: &HostList) -> Option<(ID3D12Resource, u64)> {
-        let (i, at) = match self.zeros {
-            Some(place) => place,
-            None => {
-                let (i, at) = self.place(false, list, 256)?;
-                let c = &self.upload[i];
-                // SAFETY: the place just taken in this mapped chunk; the
-                // GPU reads it only after the list's submission.
-                unsafe { ((c.data + at as usize) as *mut u8).write_bytes(0, 256) };
-                self.zeros = Some((i, at));
-                (i, at)
-            }
-        };
-        Some((self.upload[i].buffer.clone(), at))
+    fn zeros(&mut self, list: &HostList) -> Option<()> {
+        if self.zeros.is_none() {
+            let (i, at) = self.place(false, list, 256)?;
+            let c = &self.upload[i];
+            // SAFETY: the place just taken in this mapped chunk; the
+            // GPU reads it only after the list's submission.
+            unsafe { ((c.data + at as usize) as *mut u8).write_bytes(0, 256) };
+            self.zeros = Some((i, at));
+        }
+        Some(())
     }
 }
 
@@ -1757,6 +1808,17 @@ impl State {
         result
     }
 
+    /// Groups root view copies where binding records no intervening GPU work.
+    /// A failed bind can still leave cached snapshots for later commands.
+    fn with_gpu_copy_batch<T>(&mut self, list: &HostList, bind: impl FnOnce(&mut Self) -> T) -> T {
+        debug_assert!(!self.own.batch_copies);
+        self.own.batch_copies = true;
+        let result = bind(self);
+        self.own.finish_gpu_copies(list);
+        self.own.batch_copies = false;
+        result
+    }
+
     fn bind_stages(
         &mut self,
         list: &HostList,
@@ -1774,16 +1836,13 @@ impl State {
             .begin_bind();
         // A trace's empty TLAS, its fallback where no title root view sets
         // it: built (when it must be) before the pipeline's state is bound.
-        let empty_tlas = p
-            .stages
-            .iter()
-            .any(|s| {
-                s.root_srvs
-                    .iter()
-                    .any(|r| xtp_shader::emit::is_tlas_register(r.0))
-            })
-            .then(|| crate::rt::empty_tlas_in(list))
-            .flatten();
+        if p.stages.iter().any(|s| {
+            s.root_srvs
+                .iter()
+                .any(|r| xtp_shader::emit::is_tlas_register(r.0))
+        }) {
+            let _ = crate::rt::empty_tlas_in(list);
+        }
         self.bind_pipeline(list, p, compute);
         let picked = p
             .stages
@@ -1924,61 +1983,56 @@ impl State {
                 }
                 self.host_constants(list, compute, param, values);
             }
-            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &(slot, param) in views {
-                    // Not a title root view: the host TLAS of a spliced walk.
-                    if srv && xtp_shader::emit::is_tlas_register(slot) {
-                        self.bind_tlas(list, stage, slot, param, compute)?;
-                        continue;
-                    }
-                    let tabled = srv && crate::pipeline::host::root_srv_in_table(slot);
-                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+            self.with_gpu_copy_batch(list, |state| {
+                for &(slot, param) in &stage.root_cbvs {
+                    let Some(&Root::View(address)) =
+                        state.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
-                        // An unset table is undefined: a null view instead.
-                        if tabled {
-                            self.root_srv_table(list, None, param, compute)?;
-                        }
-                        // The RayQuery TLAS, a root SRV no title root view
-                        // sets: an empty TLAS, where every ray misses, unless
-                        // the trace binds the host's (a null root SRV removed
-                        // the WARP device).
-                        if srv && xtp_shader::emit::is_tlas_register(slot) {
-                            let gpu = empty_tlas.ok_or("no empty TLAS for a trace")?;
-                            if compute {
-                                self.compute_root(list, param, ComputeRoot::Srv(gpu));
-                            } else {
-                                // The list keeps the structure alive.
-                                self.bind_root(list, false, param, ComputeRoot::Srv(gpu));
-                            }
-                        }
                         continue;
                     };
                     #[cfg(feature = "diagnostics")]
                     crate::meshstat::root_view(address);
-                    if tabled {
-                        self.root_srv_table(list, Some(address), param, compute)?;
-                        continue;
-                    }
-                    let gpu = if srv {
-                        root_srv_direct(list, address)
-                    } else {
-                        Some(self.root_cbv(list, address)?)
-                    };
-                    let Some(gpu) = gpu else {
-                        continue;
-                    };
-                    // The address is in the memory the list keeps alive.
-                    let root = if srv {
-                        ComputeRoot::Srv(gpu)
-                    } else {
-                        ComputeRoot::Cbv(gpu)
-                    };
+                    let root = ComputeRoot::Cbv(state.root_cbv(list, address)?);
                     if compute {
-                        self.compute_root(list, param, root);
+                        state.compute_root(list, param, root);
                     } else {
-                        self.bind_root(list, false, param, root);
+                        state.bind_root(list, false, param, root);
                     }
+                }
+                Ok::<(), &'static str>(())
+            })?;
+            for &(slot, param) in &stage.root_srvs {
+                // Not a title root view: the host TLAS of a spliced walk.
+                if xtp_shader::emit::is_tlas_register(slot) {
+                    self.bind_tlas(list, stage, slot, param, compute)?;
+                    continue;
+                }
+                let tabled = crate::pipeline::host::root_srv_in_table(slot);
+                let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                else {
+                    once!(slot, "a shader reads a root view the title did not set");
+                    // An unset table is undefined: a null view instead.
+                    if tabled {
+                        self.root_srv_table(list, None, param, compute)?;
+                    }
+                    continue;
+                };
+                #[cfg(feature = "diagnostics")]
+                crate::meshstat::root_view(address);
+                if tabled {
+                    self.root_srv_table(list, Some(address), param, compute)?;
+                    continue;
+                }
+                let Some(gpu) = root_srv_direct(list, address) else {
+                    continue;
+                };
+                // The address is in the memory the list keeps alive.
+                let root = ComputeRoot::Srv(gpu);
+                if compute {
+                    self.compute_root(list, param, root);
+                } else {
+                    self.bind_root(list, false, param, root);
                 }
             }
             if let Some(param) = stage.stride_table {
@@ -3010,6 +3064,7 @@ impl State {
         let aligned = gpu.is_multiple_of(256);
         // SAFETY: a live buffer.
         if aligned && s.offset(address) + CBV_SPAN <= unsafe { s.buffer.GetDesc() }.Width {
+            self.own.finish_gpu_copies(list);
             s.refresh(list, address, len);
             list.note_buffer_read(
                 &s.buffer,
@@ -3033,20 +3088,29 @@ impl State {
         len: u64,
         input: CbvInput,
     ) -> Result<u64, &'static str> {
-        let key = (shadow.buffer.as_raw() as usize, address);
-        if let Some(copy) = self.cbv_copies.get(&key)
-            && copy.input.gpu_source == input.gpu_source
-            // A view of whole 256s reads no padding; one with padding must
-            // find zeros there, not the longer copy's next bytes.
-            && (len == copy.bytes || padding(len) == 0 && len <= copy.bytes)
-            // A larger snapshot may also cover a newer write outside the
-            // requested prefix. Every write after that snapshot is newer.
-            && input.writes <= copy.input.writes
-        {
+        let buffer = shadow.buffer.as_raw() as usize;
+        let alignment = (address % 256) as u8;
+        let key = (buffer, alignment, address);
+        let cached = self
+            .cbv_copies
+            .get(&key)
+            .and_then(|copy| copy.view(0, len, input))
+            .or_else(|| {
+                input.gpu_source?;
+                if len == CBV_SPAN {
+                    return None;
+                }
+                let first = (buffer, alignment, address.saturating_sub(CBV_SPAN - len));
+                self.cbv_copies
+                    .range(first..key)
+                    .rev()
+                    .find_map(|(&(_, _, start), copy)| copy.view(address - start, len, input))
+            });
+        if let Some(gpu) = cached {
             if input.gpu_source.is_some() {
                 CBV_COPY_HITS.fetch_add(1, Ordering::Relaxed);
             }
-            return Ok(copy.gpu);
+            return Ok(gpu);
         }
         let gpu = if input.gpu_source.is_some() {
             let Some((buffer, at)) = self.own.gpu_copy(
@@ -3846,44 +3910,49 @@ impl State {
                 .range(list, std::ptr::from_ref(heap) as usize, first, n);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
-            for k in 0..n {
-                let index = first + k;
-                let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
-                    // No address or no bytes: a null constant view (zeros),
-                    // not a view of 0 bytes or of title address 0.
-                    Some(View::Constant(address, size)) if address == 0 || size == 0 => {
-                        host.null_constant(index);
-                    }
-                    Some(View::Constant(address, size)) => {
-                        // At most what a shader can index: the rest is not
-                        // copied, and the host takes no larger view.
-                        let size = crate::descriptor::host::capped_constant(address, size);
-                        let len = u64::from(size);
-                        let shadow = crate::shadow::existing(address, len);
-                        let input = CbvInput::at(list, address, len, shadow.as_ref());
-                        let gpu = match shadow.filter(|_| input.gpu_source.is_some()) {
-                            Some(s) => self.fill_cbv(list, &s, address, len, input)?,
-                            None => scratch_constant(list, address, len)
-                                .ok_or("could not upload a table CBV")?,
-                        };
-                        constants.push((address, len, input));
-                        host.constant_at(index, gpu, size);
-                    }
-                    Some(view) => {
-                        host.make_at(index, &view);
-                        if let Some(u) = used {
-                            readable(list, u, &view);
+            self.with_gpu_copy_batch(list, |state| {
+                for k in 0..n {
+                    let index = first + k;
+                    let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
+                    match crate::descriptor::view(table + u64::from(k) * 32) {
+                        // No address or no bytes: a null constant view (zeros),
+                        // not a view of 0 bytes or of title address 0.
+                        Some(View::Constant(address, size)) if address == 0 || size == 0 => {
+                            host.null_constant(index);
                         }
-                    }
-                    None => {
-                        host.make_null(index);
-                        if used.is_some() {
-                            once!(slot, "a table entry without a view");
+                        Some(View::Constant(address, size)) => {
+                            // At most what a shader can index: the rest is not
+                            // copied, and the host takes no larger view.
+                            let size = crate::descriptor::host::capped_constant(address, size);
+                            let len = u64::from(size);
+                            let shadow = crate::shadow::existing(address, len);
+                            let input = CbvInput::at(list, address, len, shadow.as_ref());
+                            let gpu = match shadow.filter(|_| input.gpu_source.is_some()) {
+                                Some(s) => state.fill_cbv(list, &s, address, len, input)?,
+                                None => scratch_constant(list, address, len)
+                                    .ok_or("could not upload a table CBV")?,
+                            };
+                            constants.push((address, len, input));
+                            host.constant_at(index, gpu, size);
+                        }
+                        Some(view) => {
+                            host.make_at(index, &view);
+                            if let Some(u) = used {
+                                // Preparing a non-CBV may record GPU work.
+                                state.own.finish_gpu_copies(list);
+                                readable(list, u, &view);
+                            }
+                        }
+                        None => {
+                            host.make_null(index);
+                            if used.is_some() {
+                                once!(slot, "a table entry without a view");
+                            }
                         }
                     }
                 }
-            }
+                Ok::<(), &'static str>(())
+            })?;
             self.fresh_tables
                 .insert(key, FreshTable { first, constants });
             self.new_descriptors.push(NewDescriptor::Table(key));
@@ -7260,6 +7329,125 @@ void main(uint3 id : SV_DispatchThreadID) {{
         list.close();
         host.execute(&[&list]);
         host.drain();
+    }
+
+    #[test]
+    fn table_cbvs_copy_together_and_keep_their_padding() {
+        let _serial = crate::host::submissions::serial();
+        let Some(gpu) =
+            crate::testgpu::device("draw::tests::table_cbvs_copy_together_and_keep_their_padding")
+        else {
+            return;
+        };
+        let list = gpu.new_list().unwrap();
+        let src = TitleBuffer::new(4096);
+        src.set_words(pattern);
+        let shadow = src.shadow();
+        shadow.refresh(&list, src.address(), 4096);
+        shadow.gpu_writes(&list, src.address(), 4096);
+        let heap = TestHeap::views(16);
+        let title = crate::descriptor::heap(heap.0);
+        for (index, offset) in [16, 528].into_iter().enumerate() {
+            let address = src.address() + offset;
+            let desc = [address as u32, (address >> 32) as u32, 32, 0];
+            crate::descriptor::create_cbv(std::ptr::null(), &desc, title.start + index as u64 * 32);
+        }
+        let used = [UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            slot: 0,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+        }];
+        let mut state = state(heap.0);
+        heaps(&mut state, &list);
+        state.set_table(true, 0, title.start);
+        let made = state.tables(&list, &used, &[], true).unwrap();
+        assert_eq!(state.own.copied, 64);
+        assert_eq!(list.take_barriers(), [1, 0], "one opening barrier decision");
+        let first = (made[0].1 / 32) & !xtp_shader::emit::REMAPPED_SLOT;
+        let reader = Reader::new(gpu.host(), ReaderView::TableCbv);
+        let bytes = WORDS as u64 * 4;
+        let (out, data) = gpu.shared_buffer(2 * bytes).unwrap();
+        for i in 0..2 {
+            let handle = title.host().unwrap().gpu_handle(first + i);
+            // SAFETY: the mapped output has two disjoint slices for the readers.
+            reader.dispatch(&list, Bind::Table(handle), unsafe {
+                out.GetGPUVirtualAddress() + u64::from(i) * bytes
+            });
+        }
+        list.close();
+        gpu.execute(&[&list]);
+        gpu.drain();
+        // SAFETY: the GPU is done writing both slices.
+        let read = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), 2 * WORDS) };
+        assert_eq!(read[..WORDS], bounded(4, 8));
+        assert_eq!(read[WORDS..], bounded(132, 8));
+    }
+
+    #[test]
+    fn shifted_cbvs_reuse_only_current_snapshots_with_compatible_padding() {
+        let _serial = crate::host::submissions::serial();
+        let Some(gpu) = crate::testgpu::device(
+            "draw::tests::shifted_cbvs_reuse_only_current_snapshots_with_compatible_padding",
+        ) else {
+            return;
+        };
+        let list = gpu.new_list().unwrap();
+        let src = TitleBuffer::new(4096);
+        src.set_words(pattern);
+        let shadow = src.shadow();
+        let at = src.address() + 16;
+        shadow.refresh(&list, at, 1024);
+        shadow.gpu_writes(&list, at, 1024);
+        let mut state = state(std::ptr::null());
+        heaps(&mut state, &list);
+        let fill = |state: &mut State, address, len| {
+            let input = CbvInput::at(&list, address, len, Some(&shadow));
+            state.fill_cbv(&list, &shadow, address, len, input).unwrap()
+        };
+        let wide = fill(&mut state, at, 1024);
+        let shifted = at + 256;
+        let old = fill(&mut state, shifted, 256);
+        assert_eq!(old, wide + 256);
+        assert_eq!(state.own.copied, 1024);
+        assert_ne!(
+            fill(&mut state, shifted, 32),
+            old,
+            "requires zeros after 32 bytes"
+        );
+        assert_ne!(
+            fill(&mut state, shifted + 16, 256),
+            old + 16,
+            "unaligned host view"
+        );
+        assert_eq!(fill(&mut state, shifted, 256), old);
+
+        assert!(crate::shadow::write(&list, shifted, 0x1234, 4));
+        let new = fill(&mut state, shifted, 256);
+        assert_ne!(
+            new, old,
+            "a write inside the shifted view requires a fresh copy"
+        );
+        let reader = Reader::new(gpu.host(), ReaderView::RootCbv);
+        let bytes = WORDS as u64 * 4;
+        let (out, data) = gpu.shared_buffer(2 * bytes).unwrap();
+        for (index, cbv) in [old, new].into_iter().enumerate() {
+            // SAFETY: the mapped output has two disjoint slices for the readers.
+            reader.dispatch(&list, Bind::Cbv(cbv), unsafe {
+                out.GetGPUVirtualAddress() + index as u64 * bytes
+            });
+        }
+        list.close();
+        gpu.execute(&[&list]);
+        gpu.drain();
+        // SAFETY: the GPU is done writing both slices.
+        let read = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), 2 * WORDS) };
+        assert_eq!(read[0], pattern(68));
+        assert_eq!(read[WORDS], 0x1234);
     }
 
     /// A shader dispatch after a copy from a buffer (`mark_uav_dirty`, as
