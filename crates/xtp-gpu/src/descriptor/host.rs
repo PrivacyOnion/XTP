@@ -786,18 +786,50 @@ impl Viewed {
 /// What each title slot of a host heap was made from, with atomic keys and
 /// 512 striped slot locks so threads mirroring different slots do not contend.
 /// Metadata for texture resources, buffer-view spans and the sweep wait queue
-/// lives in [`MadeMeta`], locked only when a slot actually changes or is swept.
+/// lives in [`MadeMeta`] (heaps without slot locks) or [`MetaShard`] (one of
+/// [`Made::METAS`] shards of a heap with them), locked only when a slot
+/// actually changes or is swept.
 struct Made {
     /// The record (view index and generation; 0 when not made).
     keys: Vec<AtomicU64>,
     locks: Box<[Mutex<SlotTextures>]>,
-    meta: Mutex<MadeMeta>,
+    /// The metadata of a heap without slot locks (`parallel == false`):
+    /// every slot's under this one lock.
+    whole: Mutex<MadeMeta>,
+    /// The metadata of a heap with slot locks (`parallel == true`), sharded
+    /// by slot index so threads mirroring different slots do not contend on
+    /// one lock: slot `i`'s in shard `i % METAS` ([`MetaShard`]).
+    shards: Box<[Mutex<MetaShard>]>,
+    /// The listing the slots' buffer views are kept in ([`Listing`]), with
+    /// the sweeps' [`Picked`].
+    listing: Arc<Mutex<Listing>>,
+}
+
+/// How many shards a heap with slot locks keeps its per-slot metadata in
+/// ([`Made::shards`]); slot `i`'s is shard `i % META_SHARDS`, and its
+/// `queued` flag stands at `i / META_SHARDS` of the shard's own run.
+const META_SHARDS: usize = 64;
+
+/// The per-slot metadata of one [`Made`] shard.
+struct MetaShard {
+    /// Title slots whose buffer view waits for a sweep, each once:
+    /// [`HostHeap::picked_spans`] makes them. With `XTP_RUN_TIME_VIEWS=1`
+    /// only ([`run_time_views`]).
+    waiting: Vec<u32>,
+    queued: Vec<bool>,
+    /// The buffer views made in title slots whose bytes a shader reads
+    /// (through the slot, or through the raw view the table names), with
+    /// `XTP_RUN_TIME_VIEWS=1` only: the title memory each reads, as cut to
+    /// its host copy.
+    buffers: HashMap<u32, Read>,
 }
 
 /// For a texture view, the host texture and, for a texture the title
 /// placed itself, the resource made for its memory. Zero means absent.
 type SlotTextures = HashMap<u32, (usize, usize)>;
 
+/// The metadata of a heap without slot locks, all of it under one lock
+/// ([`Made::whole`]); a heap with them keeps [`META_SHARDS`] [`MetaShard`]s.
 struct MadeMeta {
     /// Texture state on the single-lock path.
     textures: SlotTextures,
@@ -811,10 +843,6 @@ struct MadeMeta {
     /// `XTP_RUN_TIME_VIEWS=1` only: the title memory each reads, as cut to
     /// its host copy.
     buffers: HashMap<u32, Read>,
-    /// The same by host copy, for shaders that pick slots at run time, kept
-    /// as the views change (locked after `meta`): shared with the heap's
-    /// [`Picked`].
-    listing: Arc<Mutex<Listing>>,
 }
 
 /// Host resources kept alive per descriptor slot, striped across 512 locks so
@@ -853,35 +881,66 @@ impl KeptSlots {
     }
 }
 
-/// What a buffer view of a title slot reads ([`MadeMeta::buffers`]): its host
-/// copy (by address), the title memory `[from, to)` and whether it is for
-/// unordered access.
-#[derive(Clone, Copy)]
-struct Read {
+/// What a buffer view of a title slot reads ([`MadeMeta::buffers`], a
+/// [`MetaShard`]'s): its host copy (by address), the title memory
+/// `[from, to)` and whether it is for unordered access.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Read {
     copy: usize,
     from: u64,
     to: u64,
     unordered: bool,
 }
 
+/// The texture queue's part of one mirrored slot ([`HostHeap::queue_slot`]),
+/// deferred to the mirror job's end ([`HostHeap::flush_mirror`]).
+struct QueueOp {
+    index: u32,
+    held: Option<(u64, bool)>,
+    frame: u64,
+}
+
+/// What one sync mirror job defers: the texture queue's part of each of its
+/// slots, applied in slot order under one lock at the job's end
+/// ([`HostHeap::flush_mirror`]). A draw's mirror ([`HostHeap::mirror`])
+/// applies it at once, as before.
+#[derive(Default)]
+pub(crate) struct MirrorOps {
+    queue: Vec<QueueOp>,
+}
+
 impl Made {
     const LOCKS: usize = 512;
+
+    /// The metadata shards of a heap with slot locks ([`Made::shards`]):
+    /// slot `i`'s in shard `i % METAS`.
+    const METAS: usize = META_SHARDS;
 
     fn new(count: usize, sampler: bool, listing: Arc<Mutex<Listing>>, parallel: bool) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
+        let queued = if sampler { 0 } else { count };
         Made {
             keys,
             locks: (0..if parallel { Self::LOCKS } else { 0 })
                 .map(|_| Mutex::new(SlotTextures::new()))
                 .collect(),
-            meta: Mutex::new(MadeMeta {
+            whole: Mutex::new(MadeMeta {
                 textures: HashMap::new(),
                 waiting: Vec::new(),
-                queued: vec![false; if sampler { 0 } else { count }],
+                queued: vec![false; queued],
                 buffers: HashMap::new(),
-                listing,
             }),
+            shards: (0..if parallel { Self::METAS } else { 0 })
+                .map(|_| {
+                    Mutex::new(MetaShard {
+                        waiting: Vec::new(),
+                        queued: vec![false; queued.div_ceil(Self::METAS)],
+                        buffers: HashMap::new(),
+                    })
+                })
+                .collect(),
+            listing,
         }
     }
 
@@ -896,7 +955,19 @@ impl Made {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
             made: self,
+            index,
         }
+    }
+
+    /// The shard of slot `index`'s metadata ([`Made::shards`]).
+    fn shard(&self, index: u32) -> std::sync::MutexGuard<'_, MetaShard> {
+        self.shards[index as usize % Self::METAS]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn meta(&self) -> std::sync::MutexGuard<'_, MadeMeta> {
+        self.whole.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -910,16 +981,171 @@ impl Made {
         }
     }
 
-    fn meta(&self) -> std::sync::MutexGuard<'_, MadeMeta> {
-        self.meta.lock().unwrap_or_else(|e| e.into_inner())
+    /// Takes the title slots whose buffer view waits for a sweep, each once,
+    /// and marks them not queued ([`HostHeap::picked_spans`]). With slot
+    /// locks, shard by shard, so a slot waits no matter which shard keeps it.
+    fn drain_waiting(&self) -> Vec<u32> {
+        if self.shards.is_empty() {
+            let mut meta = self.meta();
+            let waiting = std::mem::take(&mut meta.waiting);
+            for &index in &waiting {
+                if let Some(queued) = meta.queued.get_mut(index as usize) {
+                    *queued = false;
+                }
+            }
+            waiting
+        } else {
+            let mut all = Vec::new();
+            for shard in &*self.shards {
+                let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let taken = all.len();
+                all.append(&mut shard.waiting);
+                for &index in &all[taken..] {
+                    if let Some(queued) = shard.queued.get_mut(index as usize / Self::METAS) {
+                        *queued = false;
+                    }
+                }
+            }
+            all
+        }
+    }
+
+    /// How many title slots hold a buffer view whose bytes a shader reads
+    /// (the sweeps' log).
+    fn buffers_len(&self) -> usize {
+        if self.shards.is_empty() {
+            self.meta().buffers.len()
+        } else {
+            self.shards
+                .iter()
+                .map(|shard| {
+                    shard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .buffers
+                        .len()
+                })
+                .sum()
+        }
+    }
+
+    /// How many title slots' buffer view waits for a sweep (tests).
+    #[cfg(test)]
+    fn waiting_len(&self) -> usize {
+        if self.shards.is_empty() {
+            self.meta().waiting.len()
+        } else {
+            self.shards
+                .iter()
+                .map(|shard| {
+                    shard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .waiting
+                        .len()
+                })
+                .sum()
+        }
     }
 }
 
+/// Title slot `index` holds no buffer view whose bytes a shader reads:
+/// removes any previous [`Read`] from `buffers` and `listing`.
+fn unread_slot(buffers: &mut HashMap<u32, Read>, index: u32, listing: &Mutex<Listing>) {
+    if let Some(read) = buffers.remove(&index) {
+        listing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&read);
+    }
+}
+
+/// Title slot `index` now holds `viewed`: skips the `listing` lock if it
+/// already held the identical [`Read`], or updates `listing` under one lock.
+fn read_slot(
+    buffers: &mut HashMap<u32, Read>,
+    index: u32,
+    viewed: &Viewed,
+    listing: &Mutex<Listing>,
+) {
+    let read = Read {
+        copy: Arc::as_ptr(&viewed.copy) as usize,
+        from: viewed.title,
+        to: viewed.title + viewed.len,
+        unordered: viewed.unordered,
+    };
+    if buffers.get(&index) == Some(&read) {
+        return;
+    }
+    let prev = buffers.insert(index, read);
+    let mut list = listing.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = prev {
+        list.remove(&prev);
+    }
+    list.add(&viewed.copy, &read);
+}
+
+/// The metadata a slot's mirror keeps, under the lock its writers take: all
+/// of a heap without slot locks ([`MadeMeta`]), or its shard of one with
+/// them ([`MetaShard`]).
+trait SlotMeta {
+    /// Title slot `index` holds no buffer view whose bytes a shader reads.
+    fn unread(&mut self, index: u32, listing: &Mutex<Listing>);
+    /// Title slot `index` now holds a buffer view whose bytes `viewed` are,
+    /// in place of what it held.
+    fn read(&mut self, index: u32, viewed: &Viewed, listing: &Mutex<Listing>);
+    /// Title slot `index`'s buffer view waits for a sweep, if it does not
+    /// already.
+    fn wait(&mut self, index: u32);
+}
+
+impl SlotMeta for MadeMeta {
+    fn unread(&mut self, index: u32, listing: &Mutex<Listing>) {
+        unread_slot(&mut self.buffers, index, listing);
+    }
+
+    fn read(&mut self, index: u32, viewed: &Viewed, listing: &Mutex<Listing>) {
+        read_slot(&mut self.buffers, index, viewed, listing);
+    }
+
+    fn wait(&mut self, index: u32) {
+        if let Some(queued) = self.queued.get_mut(index as usize)
+            && !*queued
+        {
+            *queued = true;
+            self.waiting.push(index);
+        }
+    }
+}
+
+impl SlotMeta for MetaShard {
+    fn unread(&mut self, index: u32, listing: &Mutex<Listing>) {
+        unread_slot(&mut self.buffers, index, listing);
+    }
+
+    fn read(&mut self, index: u32, viewed: &Viewed, listing: &Mutex<Listing>) {
+        read_slot(&mut self.buffers, index, viewed, listing);
+    }
+
+    fn wait(&mut self, index: u32) {
+        if let Some(queued) = self.queued.get_mut(index as usize / META_SHARDS)
+            && !*queued
+        {
+            *queued = true;
+            self.waiting.push(index);
+        }
+    }
+}
+
+/// A slot's lock, held through its making: the whole metadata of a heap
+/// without slot locks ([`MadeMeta`]), or the slot's [`SlotTextures`] shard
+/// with its [`MetaShard`] taken within ([`SlotLock::with_meta`]).
 enum SlotLock<'a> {
     Whole(std::sync::MutexGuard<'a, MadeMeta>),
     Shard {
         textures: std::sync::MutexGuard<'a, SlotTextures>,
         made: &'a Made,
+        index: u32,
     },
 }
 
@@ -931,48 +1157,13 @@ impl SlotLock<'_> {
         }
     }
 
-    fn with_meta<T>(&mut self, f: impl FnOnce(&mut MadeMeta) -> T) -> T {
+    fn with_meta<T>(&mut self, f: impl FnOnce(&mut dyn SlotMeta) -> T) -> T {
         match self {
-            Self::Whole(meta) => f(meta),
-            Self::Shard { made, .. } => f(&mut made.meta()),
-        }
-    }
-}
-
-impl MadeMeta {
-    /// Title slot `index` now holds a buffer view whose bytes `viewed` are,
-    /// in place of what it held.
-    fn read(&mut self, index: u32, viewed: &Viewed) {
-        self.unread(index);
-        let read = Read {
-            copy: Arc::as_ptr(&viewed.copy) as usize,
-            from: viewed.title,
-            to: viewed.title + viewed.len,
-            unordered: viewed.unordered,
-        };
-        self.listing().add(&viewed.copy, &read);
-        self.buffers.insert(index, read);
-    }
-
-    /// Title slot `index` holds no buffer view whose bytes a shader reads.
-    fn unread(&mut self, index: u32) {
-        if let Some(read) = self.buffers.remove(&index) {
-            self.listing().remove(&read);
-        }
-    }
-
-    fn listing(&self) -> std::sync::MutexGuard<'_, Listing> {
-        self.listing.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Title slot `index`'s buffer view waits for a sweep, if it does not
-    /// already.
-    fn wait(&mut self, index: u32) {
-        if let Some(queued) = self.queued.get_mut(index as usize)
-            && !*queued
-        {
-            *queued = true;
-            self.waiting.push(index);
+            Self::Whole(meta) => f(&mut **meta),
+            Self::Shard { made, index, .. } => {
+                let mut shard = made.shard(*index);
+                f(&mut *shard)
+            }
         }
     }
 }
@@ -980,7 +1171,7 @@ impl MadeMeta {
 /// The title memory the buffer views of a heap's title slots read and
 /// write, by host copy, for shaders that pick slots when they run
 /// ([`HostHeap::picked_spans`]); kept as the views come and go
-/// ([`Made::read`]), with the order the copies changed in, so that what a
+/// ([`SlotMeta::read`]), with the order the copies changed in, so that what a
 /// submission gives to refresh catches up on what changed since it last
 /// looked ([`Due`]): a step per host copy that changed.
 ///
@@ -1751,7 +1942,7 @@ struct Sweeps {
 /// for a sweep, and those made are listed by host copy. Off, nothing is
 /// kept, as before the switch. Tests set it per thread
 /// ([`RUN_TIME_VIEWS_TEST`]).
-fn run_time_views() -> bool {
+pub(crate) fn run_time_views() -> bool {
     #[cfg(test)]
     if let Some(on) = RUN_TIME_VIEWS_TEST.get() {
         return on;
@@ -2754,34 +2945,61 @@ impl HostHeap {
             return Ok(Some(view));
         }
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        self.mirror_view(index, key, view, for_draw, copies, || {
-            header_at(handle) == header
-        })
+        self.mirror_view(
+            index,
+            key,
+            view,
+            for_draw,
+            copies,
+            run_time_views(),
+            || header_at(handle) == header,
+            None,
+        )
     }
 
     /// Mirrors a kernel-read record without dereferencing title memory. Its
     /// note is validated under the slot lock before touching the host slot.
     /// A newer API write either invalidates it or mirrors after this update.
+    /// `pinned` resolves the record's view once per key for the whole mirror
+    /// job, and `ops` takes the slot's texture queue changes to apply under one
+    /// lock at the job's end ([`HostHeap::flush_mirror`]). `swept_lately`:
+    /// whether the sweeps ran lately, and `picking`: whether shaders that
+    /// pick slots at run time read this heap — the same for every slot of
+    /// the round.
+    #[allow(clippy::too_many_arguments)] // the method's own arguments
     pub(crate) fn mirror_copied(
         &self,
         index: u32,
         key: u64,
         note: &AtomicU64,
+        swept_lately: bool,
+        picking: bool,
+        pinned: &mut super::Pinned,
+        ops: &mut MirrorOps,
     ) -> Option<CopiedKind> {
-        let pinned = super::pin_view(key);
-        let view = pinned.as_ref().and_then(|(view, _)| {
+        let view = pinned.resolve(key).and_then(|(view, _)| {
             let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
             (self.sampler == sampler).then(|| view.clone())
         });
         let view = self
-            .mirror_view(index, key, view, false, true, || {
-                let _records = super::records_read();
-                note.load(Ordering::Relaxed) == key
-            })
+            .mirror_view(
+                index,
+                key,
+                view,
+                false,
+                true,
+                picking,
+                || {
+                    let _records = super::records_read();
+                    note.load(Ordering::Relaxed) == key
+                },
+                Some(ops),
+            )
             .ok()?;
-        Some(self.copied_kind(index, view.as_ref()))
+        Some(self.copied_kind(index, view.as_ref(), swept_lately))
     }
 
+    #[allow(clippy::too_many_arguments)] // the method's own arguments
     fn mirror_view(
         &self,
         index: u32,
@@ -2789,9 +3007,11 @@ impl HostHeap {
         view: Option<View>,
         for_draw: bool,
         copies: bool,
+        picking: bool,
         current: impl FnOnce() -> bool,
+        ops: Option<&mut MirrorOps>,
     ) -> Result<Option<View>, Unmade> {
-        if !for_draw && self.made.locks.is_empty() {
+        if !for_draw && ops.is_none() && self.made.locks.is_empty() {
             // The title wrote the slot: what shaders that pick textures by
             // index may find there.
             self.queue_texture(index, view.as_ref().map(|v| (key, v)));
@@ -2853,8 +3073,16 @@ impl HostHeap {
             // Published meanwhile.
             return Err(Unmade::Rewritten);
         }
-        if !for_draw && !self.made.locks.is_empty() {
-            self.queue_texture(index, view.as_ref().map(|v| (key, v)));
+        if !for_draw {
+            // The title wrote the slot: what shaders that pick textures by
+            // index may find there. The sync mirror defers it to the job's
+            // end; a draw on a heap with slot locks queues it at once (one
+            // on a heap without them queued it above).
+            if let Some(ops) = ops {
+                self.queue_mirrored(Some(ops), index, key, view.as_ref());
+            } else if !self.made.locks.is_empty() {
+                self.queue_texture(index, view.as_ref().map(|v| (key, v)));
+            }
         }
         let shown = self.made.get(index).unwrap_or(0);
         let Some(view) = view else {
@@ -2864,7 +3092,9 @@ impl HostHeap {
             if shown != 0 || (!for_draw && !self.made.locks.is_empty()) {
                 self.quick_is(index, 0);
                 slot_lock.textures().remove(&index);
-                slot_lock.with_meta(|meta| meta.unread(index));
+                slot_lock.with_meta(|meta| {
+                    meta.unread(index, &self.made.listing);
+                });
                 if self.sampler {
                     self.null_sampler(index);
                 } else {
@@ -2910,7 +3140,6 @@ impl HostHeap {
             // view of a texture the title placed itself would make a host
             // texture over memory the title may be drawing a target in, and
             // constant buffer views are no buffer a raw read can take.
-            let picking = run_time_views();
             let mut viewed = None;
             let kept = if later || pending {
                 None
@@ -2947,8 +3176,8 @@ impl HostHeap {
                         meta.wait(index);
                     }
                     match read {
-                        Some(v) => meta.read(index, v),
-                        None => meta.unread(index),
+                        Some(v) => meta.read(index, v, &self.made.listing),
+                        None => meta.unread(index, &self.made.listing),
                     }
                 });
             }
@@ -3258,16 +3487,7 @@ impl HostHeap {
             sweeps.began = Some(started);
             sweeps.spent = std::time::Duration::ZERO;
         }
-        let waiting = {
-            let mut meta = self.made.meta();
-            let waiting = std::mem::take(&mut meta.waiting);
-            for &index in &waiting {
-                if let Some(queued) = meta.queued.get_mut(index as usize) {
-                    *queued = false;
-                }
-            }
-            waiting
-        };
+        let waiting = self.made.drain_waiting();
         // Those whose host copy is there first, then those that need one,
         // in the order the title wrote them: every one.
         let mut left = Vec::new();
@@ -3293,7 +3513,7 @@ impl HostHeap {
             0
         };
         if passes.is_power_of_two() || overs.is_power_of_two() {
-            let views = self.made.meta().buffers.len();
+            let views = self.made.buffers_len();
             let (copies, runs, bytes, hull, written) = self.listed.listing().census();
             let [refreshes, refreshed, declared] =
                 PICKS.each_ref().map(|n| n.load(Ordering::Relaxed));
@@ -3342,7 +3562,7 @@ impl HostHeap {
     /// Title slots whose buffer view waits for a sweep (tests).
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
-        self.made.meta().waiting.len()
+        self.made.waiting_len()
     }
 
     /// Starts the frame's time for [`HostHeap::picked_spans`] afresh, as a
@@ -4186,12 +4406,80 @@ impl HostHeap {
         self.queue_slot(index, held, pass_frame());
     }
 
+    /// [`HostHeap::queue_texture`] for a slot mirrored from a record copied
+    /// in as bytes: with `ops`, deferred into it ([`HostHeap::flush_mirror`]
+    /// applies it at the mirror job's end, in slot order, one lock); without,
+    /// at once, as a draw's.
+    fn queue_mirrored(
+        &self,
+        ops: Option<&mut MirrorOps>,
+        index: u32,
+        key: u64,
+        view: Option<&View>,
+    ) {
+        if self.sampler || self.tabled.is_empty() {
+            return;
+        }
+        let held = view
+            .filter(|v| fills_texture(v))
+            .map(|v| (key, matches!(v, View::Placed(..))));
+        if let Some(ops) = ops {
+            ops.queue.push(QueueOp {
+                index,
+                held,
+                frame: pass_frame(),
+            });
+        } else {
+            self.queue_slot(index, held, pass_frame());
+        }
+    }
+
+    /// Applies what one sync mirror job deferred ([`MirrorOps`]), in slot
+    /// order, under one texture-queue lock (`self.textures`). The job's slots
+    /// were mirrored in index order, so the queue ends as one change a slot
+    /// does. A round's jobs all flush before the look that started them
+    /// returns, and the submission waits for it ([`super::SyncedHeaps`]), so
+    /// what a shader reads is up to date by the list that may use it; a pass
+    /// running meanwhile sees the slots as before its job, and serves them
+    /// next pass (the queue's entries are the pass's to check,
+    /// [`TextureQueue::same`]).
+    pub(crate) fn flush_mirror(&self, ops: &mut MirrorOps) {
+        if ops.queue.is_empty() {
+            return;
+        }
+        let mut q = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for op in ops.queue.drain(..) {
+            let frame = self.clock(op.frame);
+            let lately = self.tabled_within(op.index, frame, TABLED_FRAMES);
+            Self::queue_into(&mut q, op.index, op.held, frame, lately);
+        }
+    }
+
     /// The queue's clock at the title's frame `frame`: that frame, and one
     /// more for each pass taken in a frame that had one already (where
     /// frames do not advance, [`PASS_AGAIN`] after the last pass), so that
     /// waits counted in frames end there too.
     fn clock(&self, frame: u64) -> u64 {
         frame + self.passes_on.load(Ordering::Relaxed)
+    }
+
+    /// Applies one slot's write to the already-locked [`TextureQueue`].
+    fn queue_into(
+        q: &mut TextureQueue,
+        index: u32,
+        held: Option<(u64, bool)>,
+        frame: u64,
+        lately: bool,
+    ) {
+        match held {
+            Some((key, placed)) => {
+                let due = if lately { frame + TABLED_GRACE } else { frame };
+                if q.written(index, key, placed, frame, due) && lately {
+                    TABLED_WRITES[0].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => q.remove(index),
+        }
     }
 
     /// [`HostHeap::queue_texture`] in the title's frame `frame`, for a slot
@@ -4202,15 +4490,7 @@ impl HostHeap {
         let frame = self.clock(frame);
         let lately = self.tabled_within(index, frame, TABLED_FRAMES);
         let mut q = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        match held {
-            Some((key, placed)) => {
-                let due = if lately { frame + TABLED_GRACE } else { frame };
-                if q.written(index, key, placed, frame, due) && lately {
-                    TABLED_WRITES[0].fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            None => q.remove(index),
-        }
+        Self::queue_into(&mut q, index, held, frame, lately);
     }
 
     /// A draw read title slot `index` through a table, and brings what it
@@ -4289,8 +4569,15 @@ impl HostHeap {
 
     /// What title slot `index`, which the title copied a record into as
     /// bytes (`super::sync_heaps`), holds for the shaders that may read it:
-    /// `view` (`None`: no view of ours).
-    pub(crate) fn copied_kind(&self, index: u32, view: Option<&View>) -> CopiedKind {
+    /// `view` (`None`: no view of ours). `swept_lately`: whether shaders
+    /// that pick buffers at run time read this heap, the same for every
+    /// slot of the mirror round ([`HostHeap::swept_lately`], asked once).
+    pub(crate) fn copied_kind(
+        &self,
+        index: u32,
+        view: Option<&View>,
+        swept_lately: bool,
+    ) -> CopiedKind {
         if self.sampler {
             return CopiedKind::Sampler;
         }
@@ -4305,7 +4592,7 @@ impl HostHeap {
         }
         if buffer_range(view).is_some() {
             return CopiedKind::Buffer {
-                picked: self.swept_lately(),
+                picked: swept_lately,
             };
         }
         CopiedKind::Other
@@ -4313,7 +4600,9 @@ impl HostHeap {
 
     /// Whether shaders that pick buffers at run time read this heap in this
     /// frame or the one before (its sweeps ran: [`HostHeap::picked_spans`]).
-    fn swept_lately(&self) -> bool {
+    /// The same for every slot of a mirror round: asked once, not once a
+    /// slot (the sweeps' lock was the sync mirror's to hold a slot's turn).
+    pub(crate) fn swept_lately(&self) -> bool {
         let sweeps = self.picked.lock().unwrap_or_else(|e| e.into_inner());
         sweeps.began.is_some() && crate::frame::current().saturating_sub(sweeps.frame) <= 1
     }
@@ -7600,7 +7889,137 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(heap.waiting(), 0);
         assert!(heap.picked_spans(handle).is_none());
         heap.mirror(0, handle, true);
-        assert!(heap.made.meta().buffers.is_empty());
+        assert!(heap.made.buffers_len() == 0);
+        RUN_TIME_VIEWS_TEST.set(None);
+    }
+
+    /// The sync mirror defers a slot's texture queue change to its job's
+    /// end ([`HostHeap::flush_mirror`]): a copied texture's slot waits for
+    /// its first upload only once the job has flushed, and a record with no
+    /// view of ours copied over it takes it out at the flush too.
+    #[test]
+    fn a_copied_texture_waits_only_once_its_job_flushes() {
+        use crate::resource::tests_support::{committed, sampled};
+        let test = "descriptor::host::tests::a_copied_texture_waits_only_once_its_job_flushes";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let heap = HostHeap::new_with(false, 8, true).expect("a host view heap");
+        let texture = committed(&sampled(16, 16, 28));
+        let mut record = [0u64; 4];
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            texture,
+            &[28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0],
+            record.as_mut_ptr() as u64,
+        );
+        let key = crate::descriptor::record_key(crate::descriptor::header(record.as_ptr() as u64));
+        let note = AtomicU64::new(key);
+        let mut pinned = crate::descriptor::Pinned::default();
+        let mut ops = MirrorOps::default();
+        let kind = heap
+            .mirror_copied(3, key, &note, false, true, &mut pinned, &mut ops)
+            .expect("a texture the title fills");
+        assert!(matches!(kind, CopiedKind::Texture { tabled: false }));
+        assert!(
+            !heap
+                .textures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .waiting
+                .contains_key(&3),
+            "deferred, the queue knows nothing yet"
+        );
+        heap.flush_mirror(&mut ops);
+        assert!(
+            heap.textures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .waiting
+                .contains_key(&3),
+            "queued at the flush"
+        );
+        // A record with no view of ours: out of the queue at the flush.
+        let note = AtomicU64::new(0);
+        heap.mirror_copied(3, 0, &note, false, true, &mut pinned, &mut ops)
+            .expect("no view of ours");
+        assert!(
+            heap.textures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .waiting
+                .contains_key(&3),
+            "still queued before the flush"
+        );
+        heap.flush_mirror(&mut ops);
+        assert!(
+            !heap
+                .textures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .waiting
+                .contains_key(&3),
+            "out at the flush"
+        );
+        crate::resource::resource_release(texture);
+    }
+
+    /// Two slots in different metadata shards (0 and 65) whose records read
+    /// the same window of a host copy keep it listed when one of them is
+    /// copied over with a record that holds no view of ours
+    /// ([`Listing::remove`] counts the window's views, and the last one
+    /// keeps the runs).
+    #[test]
+    fn a_window_another_slot_still_reads_stays_listed_when_one_goes() {
+        use crate::testgpu::TitleBuffer;
+        let test =
+            "descriptor::host::tests::a_window_another_slot_still_reads_stays_listed_when_one_goes";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        RUN_TIME_VIEWS_TEST.set(Some(true));
+        let heap = HostHeap::new_with(false, 128, true).expect("a host view heap");
+        let buffer = TitleBuffer::new(1 << 12);
+        let slots = vec![0u64; 128 * 4];
+        let View::Shader(r, Some(words)) = buffer_view(false, &buffer, structured(12), (0, 4))
+        else {
+            unreachable!()
+        };
+        let at = |i: u64| slots.as_ptr() as u64 + 32 * i;
+        // Two slots of different metadata shards (0 and 65), the same view.
+        for i in [0usize, 65] {
+            crate::descriptor::create_srv(
+                std::ptr::null(),
+                r as crate::object::This,
+                &words,
+                at(i as u64),
+            );
+            heap.mirror(i as u32, at(i as u64), false);
+        }
+        assert_eq!(heap.waiting(), 2, "both wait for a sweep");
+        let listed = |reads: Vec<Span>| {
+            reads
+                .iter()
+                .map(|&(_, a, b)| (a, b))
+                .collect::<Vec<(u64, u64)>>()
+        };
+        let picked = heap.picked_spans(slots.as_ptr() as u64).expect("a listing");
+        assert_eq!(heap.waiting(), 0, "the sweep made them");
+        let reads = listed(picked.reads());
+        assert_eq!(reads, [(buffer.address(), buffer.address() + 48)]);
+        // The title copies a record with no view of ours into one of them.
+        let note = AtomicU64::new(0);
+        let mut pinned = crate::descriptor::Pinned::default();
+        let mut ops = MirrorOps::default();
+        assert!(matches!(
+            heap.mirror_copied(0, 0, &note, false, true, &mut pinned, &mut ops),
+            Some(CopiedKind::None)
+        ));
+        heap.flush_mirror(&mut ops);
+        // The other still reads the window: it stays listed.
+        let picked = heap.picked_spans(slots.as_ptr() as u64).expect("a listing");
+        assert_eq!(listed(picked.reads()), reads);
+        assert_eq!(heap.made.buffers_len(), 1);
         RUN_TIME_VIEWS_TEST.set(None);
     }
 

@@ -1195,15 +1195,30 @@ impl Heap {
             changed = pending.into_iter().collect();
         }
         let has_changes = !changed.is_empty();
+        // Whether the sweeps ran lately, and whether shaders that pick
+        // slots at run time read this heap: the same for every slot of the
+        // round, so asked once, not once a slot (a worker thread's toggle
+        // is the run's).
+        let swept = host.swept_lately();
+        let picking = host::run_time_views();
         let jobs = mirror_jobs(&changed, sync_chunk(changed.len(), SYNC_AT_A_TIME));
         let mirror_parts: Vec<std::sync::Mutex<Copies>> =
             jobs.iter().map(|_| Default::default()).collect();
         each_sync(jobs.len(), &|n| {
             let mut local = Copies::default();
+            let mut pinned = Pinned::default();
+            let mut ops = host::MirrorOps::default();
             for &(index, key) in &changed[jobs[n].clone()] {
                 let made = host.made_key(index);
-                let Some(kind) = host.mirror_copied(index, key, &watch.noted[index as usize])
-                else {
+                let Some(kind) = host.mirror_copied(
+                    index,
+                    key,
+                    &watch.noted[index as usize],
+                    swept,
+                    picking,
+                    &mut pinned,
+                    &mut ops,
+                ) else {
                     // Superseded by a newer API write before mirroring ran.
                     continue;
                 };
@@ -1223,6 +1238,9 @@ impl Heap {
                 }
                 local.add_slot(kind, key != 0 && made == key);
             }
+            // The job's deferred texture queue changes, in slot order, one
+            // lock, before the look returns.
+            host.flush_mirror(&mut ops);
             *mirror_parts[n].lock().unwrap_or_else(|e| e.into_inner()) = local;
         });
         for part in mirror_parts {
@@ -2021,6 +2039,41 @@ fn pin_view(key: u64) -> Option<(View, ViewPins)> {
         }
     }
     Some((view.clone(), pins))
+}
+
+/// What one sync mirror job ([`Heap::look_for_copies`]) keeps of the views
+/// its records resolve to: each key once ([`pin_view`]), its pins held
+/// until the job is done. The title's copies name the same view from many
+/// slots (its tables, copied again each frame), and a record's view does
+/// not change while its key stands ([`view_at`]), so a job reads [`VIEWS`]
+/// and pins its resources once per key, not once per slot. A record with
+/// no view of ours is resolved again for each slot (a failed pin, the
+/// resource going, may succeed by the next slot's turn).
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct Pinned {
+    /// Where each resolved key's view and pins stand in `held`.
+    views: std::collections::HashMap<u64, usize>,
+    held: Vec<(View, ViewPins)>,
+}
+
+#[cfg(windows)]
+impl Pinned {
+    /// The view of record `key`, resolved once per job; the pins keep its
+    /// resources alive until this is dropped.
+    fn resolve(&mut self, key: u64) -> Option<&(View, ViewPins)> {
+        if key == 0 {
+            // Not a view of ours ([`record_key`]): none to resolve.
+            return None;
+        }
+        if let Some(&at) = self.views.get(&key) {
+            return self.held.get(at);
+        }
+        let pinned = pin_view(key)?;
+        self.held.push(pinned);
+        self.views.insert(key, self.held.len() - 1);
+        self.held.last()
+    }
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -3115,6 +3168,63 @@ mod tests {
         type Release = extern "system" fn(This) -> u32;
         slot::<Release>(texture, 0x10)(texture);
         drop(memory);
+    }
+
+    /// The same record copied as bytes into slots of different metadata
+    /// shards (0, 65, 130 of [`host::META_SHARDS`]): one look resolves its
+    /// view once for the job ([`Pinned`]), all three slots wait for a sweep,
+    /// and the sweep makes them all from it.
+    #[cfg(windows)]
+    #[test]
+    fn one_look_mirrors_one_record_into_slots_across_the_meta_shards() {
+        use crate::testgpu::TitleBuffer;
+        use windows::Win32::Graphics::Direct3D12::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        let test =
+            "descriptor::tests::one_look_mirrors_one_record_into_slots_across_the_meta_shards";
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        host::RUN_TIME_VIEWS_TEST.set(Some(true));
+        let memory = TitlePages::new(1, 0);
+        let h = placed_views(memory.at as u64, 256);
+        let title = heap(h);
+        let host = title.host().expect("a host heap");
+        let buffer = TitleBuffer::new(1 << 12);
+        // A structured view of 4 twelve-byte elements from the copy's start.
+        let mut words = [0u32; 10];
+        (words[0], words[1], words[2]) = (0, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        (words[4], words[6], words[7], words[8]) = (0, 4, 12, 0);
+        let mut record = [0u64; 4];
+        create_srv(
+            std::ptr::null(),
+            buffer.resource(),
+            &words,
+            record.as_mut_ptr() as u64,
+        );
+        let key = record_key(header(record.as_ptr() as u64));
+        assert_ne!(key, 0);
+        for slot in [0u32, 65, 130] {
+            store_record(title, &record, slot);
+        }
+        let found = look(title);
+        assert_eq!(found.copied, 3, "{found:?}");
+        assert_eq!(found.buffers, 3, "{found:?}");
+        // Each metadata shard keeps its own waiting slot; the sweep drains
+        // them all, and makes every slot from the one record.
+        assert_eq!(host.waiting(), 3);
+        let picked = host.picked_spans(title.start).expect("a listing");
+        assert_eq!(host.waiting(), 0);
+        assert_eq!(host.made_keys(&[0, 65, 130]), [key, key, key]);
+        assert_eq!(
+            picked
+                .reads()
+                .iter()
+                .map(|&(_, a, b)| (a, b))
+                .collect::<Vec<_>>(),
+            [(buffer.address(), buffer.address() + 48)]
+        );
+        release_placed(h);
+        host::RUN_TIME_VIEWS_TEST.set(None);
     }
 
     /// The write watch decides for a range by its first block (`watch.rs`
