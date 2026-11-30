@@ -2559,6 +2559,26 @@ fn rt_quantized_vertices_build_their_positions() {
     }
 }
 
+#[test]
+fn rt_nonindexed_quantized_vertices_build_without_index_fixup() {
+    let test = "rt_nonindexed_quantized_vertices_build_without_index_fixup";
+    let Some((gpu, rays)) = dxr(test) else {
+        return;
+    };
+    if !rays {
+        return;
+    }
+    let program = compiled("ray_console.hlsl", &[]);
+    let (_vertices, first) = quantized_mesh(2, 0, 0);
+    let mut geometry = mesh_geometry(
+        (first, DXGI_FORMAT_R32G32_FLOAT, 8),
+        (0, DXGI_FORMAT_UNKNOWN),
+    );
+    geometry.Anonymous.Triangles.IndexCount = 0;
+    let read = console_rays(&gpu, &program, &geometry, Made::Built, |_| {});
+    assert_rays("nonindexed quantized vertices", &read, &MESH_READ);
+}
+
 /// A title-like geometry: quantized vertices 8 bytes apart and
 /// meshlet-packed indices, the stride's bit 15 set or not, as the title's
 /// (0x8008 and 8), built and rehydrated alike: [`MESH`]'s triangles, the

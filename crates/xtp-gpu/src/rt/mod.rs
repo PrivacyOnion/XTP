@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::host::{Host, HostList, uav_barrier};
+use crate::host::{Host, HostList, uav_barrier, uav_barrier_for};
 use crate::object::Object;
 
 type Inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS;
@@ -206,6 +206,36 @@ impl<'a> Recorder<'a> {
         evicting(|| ResultBuffer::new(self, bytes, update))
     }
 
+    /// Publishes acceleration structures to later reads and orders scratch
+    /// reuse. Results on one page share a barrier. Large batches keep the
+    /// single global barrier instead of emitting a barrier for every page.
+    fn finish_builds<'r>(
+        &self,
+        results: impl IntoIterator<Item = &'r ID3D12Resource>,
+        scratch: Option<&'r ID3D12Resource>,
+    ) {
+        let mut unique = [None; 4];
+        let mut len = 0;
+        for resource in results.into_iter().chain(scratch) {
+            if unique[..len].contains(&Some(resource)) {
+                continue;
+            }
+            if len == unique.len() {
+                // SAFETY: an open list and a global UAV barrier.
+                unsafe { self.commands.ResourceBarrier(&[uav_barrier()]) };
+                return;
+            }
+            unique[len] = Some(resource);
+            len += 1;
+        }
+        let mut barriers = std::array::from_fn::<_, 4, _>(|_| Default::default());
+        for (barrier, resource) in barriers.iter_mut().zip(unique.into_iter().flatten()) {
+            *barrier = uav_barrier_for(resource);
+        }
+        // SAFETY: an open list and live UAV-capable result and scratch buffers.
+        unsafe { self.commands.ResourceBarrier(&barriers[..len]) };
+    }
+
     /// Records the build of `inputs` into a result of its own, reusing one
     /// retired at title address `at` when it can. `source` is the result a
     /// `PERFORM_UPDATE` build updates ([`refit`]), or 0 for a full build.
@@ -274,10 +304,8 @@ impl<'a> Recorder<'a> {
                 result.gpu(),
             )
         });
-        // SAFETY: all GPU ranges are owned by this recording. The global barrier orders prior
-        // geometry writers, scratch reuse on the host queue and subsequent reads of the result,
-        // and is recorded only when unflushed shader writes are pending (#131): with none, it
-        // orders nothing the queue's own ordering does not.
+        // SAFETY: all GPU ranges are owned by this recording. The opening
+        // barrier orders prior geometry writers when they may be pending (#131).
         unsafe {
             if !ordered && self.list.take_uav_dirty() {
                 self.commands.ResourceBarrier(&[uav_barrier()]);
@@ -293,8 +321,8 @@ impl<'a> Recorder<'a> {
                     .as_ref()
                     .map(|(desc, _)| std::slice::from_ref(desc)),
             );
-            self.commands.ResourceBarrier(&[uav_barrier()]);
         }
+        self.finish_builds([result.resource()], scratch.as_ref().filter(|_| bytes != 0));
         Some(Structure {
             producer: Producer::recorded(self.list),
             result,
@@ -345,7 +373,8 @@ impl<'a> Recorder<'a> {
                 source.result.gpu(),
                 mode,
             );
-            self.commands.ResourceBarrier(&[uav_barrier()]);
+            self.commands
+                .ResourceBarrier(&[uav_barrier_for(dest.resource())]);
         }
         Some(Structure {
             producer: Producer::recorded(self.list),
@@ -1199,7 +1228,7 @@ fn flush_blas_chunk(
             total_scratch += v.prepared.scratch_bytes.next_multiple_of(SCRATCH_ALIGN);
         }
     }
-    let mut scratch_base = 0u64;
+    let mut scratch_buffer = None;
     if total_scratch != 0 {
         let mut scratch = list.rt_scratch.lock().unwrap_or_else(|e| e.into_inner());
         if scratch.as_ref().is_none_or(|b| width(b) < total_scratch) {
@@ -1219,9 +1248,12 @@ fn flush_blas_chunk(
             return (false, registered);
         };
         list.keep(current);
-        // SAFETY: `current` is a live UAV buffer at least `total_scratch` bytes wide.
-        scratch_base = unsafe { current.GetGPUVirtualAddress() };
+        scratch_buffer = Some(current.clone());
     }
+    // SAFETY: a live UAV buffer at least `total_scratch` bytes wide.
+    let scratch_base = scratch_buffer
+        .as_ref()
+        .map_or(0, |buffer| unsafe { buffer.GetGPUVirtualAddress() });
     let producer = Producer::recorded(list);
     let mut built_structures = Vec::with_capacity(valid.len());
     // SAFETY: all GPU ranges are owned by this recording; each entry's scratch slice
@@ -1286,8 +1318,11 @@ fn flush_blas_chunk(
                 flags: inputs.Flags,
             });
         }
-        recorder.commands.ResourceBarrier(&[uav_barrier()]);
     }
+    recorder.finish_builds(
+        valid.iter().map(|v| v.result.resource()),
+        scratch_buffer.as_ref(),
+    );
     for (v, mut structure) in valid.into_iter().zip(built_structures) {
         structure.identity = v.prepared.identity.map(Arc::new);
         // Its slot update is deferred: a TLAS of this recording must not
