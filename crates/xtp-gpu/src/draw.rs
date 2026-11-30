@@ -3560,7 +3560,7 @@ impl State {
     /// and root views hold it now, to be cleared to "every ray missed". A
     /// clear binds XTP's own view heap: the next draw or dispatch binds the
     /// title's.
-    fn rt_dropped(&mut self, list: &HostList, work: crate::rt_standin::Work) {
+    fn rt_dropped(&mut self, list: &HostList, work: crate::rt_standin::Work<'_>) {
         let Some(program) = crate::rt_standin::program(self.pipeline as This) else {
             return;
         };
@@ -4456,16 +4456,15 @@ impl State {
             if kind == DISPATCH {
                 // Le substitut de ray tracing utilise le nombre réel de commandes
                 // comme prédicat GPU. Lui seul a besoin du bridage en cas de rejet.
-                let commands = if crate::rt_standin::active()
-                    && crate::rt_standin::program(pipeline as This).is_some()
-                {
+                let mut dispatched = false;
+                let mut commands = || {
                     args.refresh(list, arguments, len);
                     let count = counter.as_ref().map(|(s, at)| {
                         s.refresh(list, *at, 4);
                         (&s.buffer, s.offset(*at))
                     });
                     let writes = list.indirect_writes(&args.buffer, count.map(|(b, _)| b));
-                    crate::indirect::bound(
+                    let out = crate::indirect::bound(
                         list,
                         (&args.buffer, args.offset(arguments)),
                         (kind, stride, max),
@@ -4473,18 +4472,15 @@ impl State {
                         None,
                         writes,
                         crate::indirect::Output::Uav,
-                    )
-                    .map(|out| {
-                        if out.dispatched {
-                            self.host_pipeline = 0;
-                            self.host_roots[1] = 0;
-                        }
-                        (out.buffer, out.offset)
-                    })
-                } else {
-                    None
+                    )?;
+                    dispatched = out.dispatched;
+                    Some((out.buffer, out.offset))
                 };
-                self.rt_dropped(list, crate::rt_standin::Work::Commands(commands));
+                self.rt_dropped(list, crate::rt_standin::Work::Commands(&mut commands));
+                if dispatched {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
             }
             return fail(Unready::NoPipeline);
         };
@@ -4494,7 +4490,7 @@ impl State {
         use crate::indirect::Output;
         let dispatch = matches!(kind, DISPATCH | MESH);
         let output = if dispatch {
-            Output::dispatch(p.group_base().is_some())
+            Output::dispatch(p.group_base().is_some(), max)
         } else {
             Output::Draw
         };
