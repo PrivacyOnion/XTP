@@ -46,10 +46,10 @@ pub(crate) fn active() -> bool {
 }
 
 impl Phase {
-    fn switch(self) -> Option<Self> {
+    fn switch(self, waited: u64) -> Option<Self> {
         CLOCK.with_borrow_mut(|clock| {
             let clock = clock.as_mut()?;
-            clock.advance(Instant::now(), super::waited_here());
+            clock.advance(Instant::now(), waited);
             Some(std::mem::replace(&mut clock.phase, self))
         })
     }
@@ -57,8 +57,10 @@ impl Phase {
     pub(crate) fn enter(self) -> Region {
         // A copy-back inside a wait can ask the write watch too. Its
         // entire wait is already taken off the enclosing region.
-        Region(if super::WAITING.get().0 == 0 {
-            self.switch()
+        // One read of the thread's wait depth and time serves both.
+        let (depth, waited) = super::WAITING.get();
+        Region(if depth == 0 {
+            self.switch(waited)
         } else {
             None
         })
@@ -71,7 +73,8 @@ pub(crate) struct Region(Option<Phase>);
 impl Drop for Region {
     fn drop(&mut self) {
         if let Some(previous) = self.0 {
-            previous.switch();
+            let (_, waited) = super::WAITING.get();
+            previous.switch(waited);
         }
     }
 }
