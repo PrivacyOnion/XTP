@@ -211,6 +211,9 @@ pub(crate) struct Timeline<W> {
     bits: OnceLock<Box<Summary>>,
     /// Entries with queued CBV reads (for [`Timeline::refresh_conflict`]).
     cbv: AtomicUsize,
+    /// Entries naming texture staging buffers (for
+    /// [`Timeline::staging_conflict`]).
+    staging: AtomicUsize,
 }
 
 impl<W> Timeline<W> {
@@ -221,6 +224,7 @@ impl<W> Timeline<W> {
             finishing: Mutex::new(()),
             bits: OnceLock::new(),
             cbv: AtomicUsize::new(0),
+            staging: AtomicUsize::new(0),
         }
     }
 
@@ -250,6 +254,9 @@ impl<W> Timeline<W> {
     fn unmark(&self, done: &Entry<W>, remaining: &VecDeque<Entry<W>>) {
         if !done.cbv_reads.is_empty() {
             self.cbv.fetch_sub(1, Ordering::Release);
+        }
+        if !done.staging.is_empty() {
+            self.staging.fetch_sub(1, Ordering::Release);
         }
         if done.writes.0.is_empty() && done.reads.0.is_empty() {
             return;
@@ -328,6 +335,9 @@ impl<W> Timeline<W> {
             let mut entries = self.entries();
             if !entry.cbv_reads.is_empty() {
                 self.cbv.fetch_add(1, Ordering::Release);
+            }
+            if !entry.staging.is_empty() {
+                self.staging.fetch_add(1, Ordering::Release);
             }
             self.mark(&entry);
             entries.push_back(entry);
@@ -468,8 +478,13 @@ impl<W> Timeline<W> {
     }
 
     /// The newest submission not finished yet whose GPU copies read the
-    /// texture staging buffer `staging` (by address).
+    /// texture staging buffer `staging` (by address). Settled without the
+    /// entries lock while no entry in flight names one (the counter only
+    /// says yes, never no, as the page summaries do).
     pub(crate) fn staging_conflict(&self, staging: usize) -> Option<u64> {
+        if self.staging.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.entries()
             .iter()
             .rev()
@@ -928,6 +943,25 @@ mod tests {
         assert_eq!(t.remap_conflict(&pages(&[0, 1, 2, 3])), (Some(3), Some(3)));
         t.finish(3, |()| {});
         assert_eq!(t.remap_conflict(&pages(&[1, 2, 3, 4])), (None, None));
+    }
+
+    /// A staging question is settled by the gate while no entry in flight
+    /// names one, and answered while one does, until it finishes.
+    #[test]
+    fn a_staging_conflict_is_gated_on_whether_any_entry_names_one() {
+        let t: Timeline<()> = Timeline::new();
+        assert_eq!(t.staging_conflict(0x1000), None);
+        // An entry without staging buffers leaves the gate closed.
+        t.push(1, Touches::default(), ());
+        assert_eq!(t.staging_conflict(0x1000), None);
+        let mut names = Touches::default();
+        names.staging.insert(0x1000);
+        t.push(2, names, ());
+        assert_eq!(t.staging_conflict(0x1000), Some(2));
+        t.finish(1, |()| {});
+        assert_eq!(t.staging_conflict(0x1000), Some(2));
+        t.finish(2, |()| {});
+        assert_eq!(t.staging_conflict(0x1000), None);
     }
 
     /// A thread that needs a submission finished waits for the one
