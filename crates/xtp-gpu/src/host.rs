@@ -124,6 +124,11 @@ pub(crate) struct Host {
     pub(crate) depth_bounds: bool,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
+    /// The value of the last submission copied back ([`Host::complete`]),
+    /// signalled from the CPU: card passes that would overwrite what an
+    /// earlier submission's copy-back reads wait for it on the GPU
+    /// ([`Batch::gpu_write`]).
+    backed: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<(u64, BatchScratch)>,
     /// The value the last submission handed to the queue signals, stored
@@ -136,6 +141,9 @@ pub(crate) struct Host {
     timeline: Timeline<Pending>,
     /// Whether the completion thread runs.
     finisher: std::sync::Once,
+    /// Whether it was started: a GPU wait for a copy-back
+    /// ([`Host::card_gates`]) needs a thread that copies back on its own.
+    finisher_up: std::sync::atomic::AtomicBool,
     /// When the GPU was last seen done with a submission (for the time
     /// the next one ran), behind the timeline's finishing.
     seen_done: Mutex<Option<std::time::Instant>>,
@@ -165,6 +173,24 @@ unsafe impl Sync for Host {}
 /// and of that waiting, the part at frame ends (flip waits and presents:
 /// [`Host::at_frame_end`]).
 static SUBMISSION_US: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Card passes that waited on the GPU for a copy-back (tests).
+#[cfg(test)]
+pub(crate) static GATED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a GPU write through a copy in the card's memory leaves the
+/// earlier submissions writing the same pieces of it in flight, its card
+/// passes waiting for their copy-back on the GPU ([`Batch::gpu_write`]):
+/// unless `XTP_CARD_GATE=0`.
+fn card_gates_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| card_gates_for(std::env::var("XTP_CARD_GATE").ok().as_deref()))
+}
+
+/// [`card_gates_on`] for `XTP_CARD_GATE`'s value: on unless `0`.
+fn card_gates_for(setting: Option<&str>) -> bool {
+    setting.is_none_or(|v| v.trim() != "0")
+}
 
 /// The parts of [`SUBMISSION_US`].
 const GPU_US: usize = 0;
@@ -584,6 +610,7 @@ fn create(software: bool) -> windows::core::Result<Host> {
                 Ok,
             )?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let backed: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let rtvs: ID3D12DescriptorHeap =
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -612,11 +639,13 @@ fn create(software: bool) -> windows::core::Result<Host> {
             depth_bounds,
             queue,
             fence,
+            backed,
             submitted: Mutex::default(),
             executing: AtomicU64::new(0),
             presented: AtomicU64::new(0),
             timeline: Timeline::new(),
             finisher: std::sync::Once::new(),
+            finisher_up: std::sync::atomic::AtomicBool::new(false),
             seen_done: Mutex::new(None),
             rtvs,
             rtv_size,
@@ -1804,6 +1833,14 @@ mod tests {
         assert!(sync_asked(Some(OsStr::new("yes"))));
     }
 
+    #[test]
+    fn card_gates_follow_their_variable() {
+        assert!(card_gates_for(None));
+        assert!(card_gates_for(Some("1")));
+        assert!(!card_gates_for(Some("0")));
+        assert!(!card_gates_for(Some(" 0 ")));
+    }
+
     /// GPU copy destinations go back to title memory merged per host copy:
     /// overlapping and touching ranges as one, gaps left alone.
     #[test]
@@ -2482,6 +2519,8 @@ struct Pending {
     /// For a title submission or a part of one: how the frame-rate line
     /// counts it.
     title: Option<Title>,
+    /// The host fence value it signals (0 in tests that push by hand).
+    fence: u64,
 }
 
 impl Pending {
@@ -2573,6 +2612,7 @@ impl Pending {
             submitted: std::time::Instant::now(),
             preparing: std::time::Duration::ZERO,
             title: None,
+            fence: 0,
         };
         (pending, touches)
     }
@@ -2805,8 +2845,12 @@ impl Host {
                 let spawned = std::thread::Builder::new()
                     .name("xtp-gpu-finisher".into())
                     .spawn(|| made().into_iter().for_each(Host::finish_loop));
-                if let Err(e) = spawned {
-                    tracing::warn!(error = %e, "no completion thread; submissions finish when needed");
+                match spawned {
+                    Ok(_) => self.finisher_up.store(true, Ordering::Release),
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "no completion thread; submissions finish when needed"
+                    ),
                 }
             });
         }
@@ -2935,6 +2979,7 @@ impl Host {
             let _copy = crate::shadow::cards().then(|| Phase::Copies.enter());
             crate::shadow::cards_around(batch.submission)
         };
+        let gate = batch.gate;
         let (mut pending, touches) = Pending::of(runs, batch.submission);
         // Wait for the background descriptor heap sync before sending the
         // command lists to the GPU (counted in preparing if it was not
@@ -2989,6 +3034,13 @@ impl Host {
                     self.queue.ExecuteCommandLists(group);
                 }
                 if last_group && let Some(last) = cards.last.take() {
+                    // The compare overwrites `Card::after`, which an earlier
+                    // submission's copy-back may still read (`Batch::gpu_write`).
+                    if gate != 0 && self.backed.GetCompletedValue() < gate {
+                        #[cfg(test)]
+                        GATED.fetch_add(1, Ordering::Relaxed);
+                        let _ = self.queue.Wait(&self.backed, gate);
+                    }
                     self.queue.ExecuteCommandLists(&[Some(last)]);
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -3045,6 +3097,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         runs.iter()
             .for_each(|list| list.twins_submitted(*submitted));
+        pending.fence = *submitted;
         self.timeline.push(*submitted, touches, pending);
         crate::timestamps::submitted(&self.queue, runs, *submitted, is_title);
         // `XTP_SYNC_SUBMIT`, and timed lists: finished before returning,
@@ -3118,6 +3171,15 @@ impl Host {
                 self.finish_reached();
             });
         }
+    }
+
+    /// Whether a GPU write through a copy in the card's memory may leave
+    /// the earlier submissions writing the same pieces in flight
+    /// ([`Batch::gpu_write`]): [`card_gates_on`], the completion thread runs
+    /// (a wait for the GPU must not need its caller to copy back), and
+    /// copy-backs do not go through the read map.
+    fn card_gates(&self) -> bool {
+        card_gates_on() && self.finisher_up.load(Ordering::Acquire) && !crate::readmap::enabled()
     }
 
     /// Finishes every submission made so far.
@@ -3389,6 +3451,12 @@ impl Host {
         COPY_BACK[1].fetch_add(total_written as u64, Ordering::Relaxed);
         let back = copying.elapsed();
         COPY_BACK[0].fetch_add(back.as_micros() as u64, Ordering::Relaxed);
+        // Copied back: card passes held for it on the GPU may run
+        // (`Batch::gpu_write`). Submissions finish in order.
+        if p.fence != 0 {
+            // SAFETY: a plain signal of our fence from the CPU.
+            let _ = unsafe { self.backed.Signal(p.fence) };
+        }
         for &(at, what, bytes) in &p.writes {
             what.write(at as *mut u8, bytes);
         }
@@ -4933,8 +5001,7 @@ impl HostList {
                         batch.refresh_textures_with(&mut texture_decisions);
                         for (shadow, from, to) in &writes {
                             let (address, len) = (*from as usize, (to - from) as usize);
-                            batch.settle(address, len, false);
-                            batch.settle_card_piece(shadow, address, len);
+                            batch.gpu_write(shadow, address, len);
                         }
                         batch.flush_before_writes(&writes);
                         for (shadow, from, to) in &writes {
@@ -5071,6 +5138,9 @@ struct Batch<'a> {
     submission: u64,
     /// The newest submission this one has settled ([`Batch::settle_up_to`]).
     settled: u64,
+    /// The newest submission whose copy-back this one's card passes wait
+    /// for on the GPU ([`Batch::gpu_write`]); 0: none.
+    gate: u64,
     /// Number of non-empty [`Batch::refresh_textures_with`] flushes (tests).
     #[cfg(test)]
     texture_batches: usize,
@@ -5193,6 +5263,49 @@ impl Batch<'_> {
             host.timeline.copy_piece_conflict(copy, from, to)
         });
         self.settle_up_to(value);
+    }
+
+    /// Before shaders of this submission write `[address, address + len)`
+    /// of `shadow`: earlier submissions writing it are finished first
+    /// ([`Batch::settle`], [`Batch::settle_card_piece`]), but for a copy in
+    /// the card's memory with [`Host::card_gates`], those writing the same
+    /// pieces of it: they stay in flight, and this submission's card passes
+    /// wait on the GPU for their copy-back ([`Host::complete`] signals
+    /// `backed`). The passes write `Card::after`, which the copy-back
+    /// reads; the copy's shaders run in queue order on the card, and the
+    /// copy-back of the earlier one leaves the CPU side as the card has it
+    /// where this one declares writes (`Shadow::card_put_back`). In a world
+    /// session these waits took 3 to 98 ms a frame, the second longest of
+    /// the submissions' waits.
+    #[track_caller]
+    fn gpu_write(
+        &mut self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        if !(shadow.carded() && len != 0 && self.host.is_some_and(Host::card_gates)) {
+            self.settle(address, len, false);
+            self.settle_card_piece(shadow, address, len);
+            return;
+        }
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let end = address.saturating_add(len);
+        // Bottom-of-pipe writes and other copies' are copied back into
+        // title memory, which the refresh before this write reads.
+        let foreign = self
+            .host
+            .and_then(|host| host.timeline.foreign_conflict(copy, address, end));
+        self.settle_up_to(foreign);
+        let from = address & !(crate::watch::PAGE - 1);
+        let to = end.saturating_add(crate::watch::PAGE - 1) & !(crate::watch::PAGE - 1);
+        let key = Question::piece(from, to, copy);
+        let value = self.answer(key, |host| {
+            host.timeline.copy_piece_conflict(copy, from, to)
+        });
+        if let Some(value) = value.filter(|&v| v > self.settled) {
+            self.gate = self.gate.max(value);
+        }
     }
 
     /// Before a GPU write to `[address, address + len)` of `shadow`: an
@@ -5326,8 +5439,7 @@ impl Batch<'_> {
         if self.scratch.gpu_writes.len() == 1 {
             let (shadow, from, to, writer) = self.scratch.gpu_writes.pop().expect("nonempty");
             let len = to - from;
-            self.settle(from, len, false);
-            self.settle_card_piece(&shadow, from, len);
+            self.gpu_write(&shadow, from, len);
             self.flush_before_copy(&shadow, from, len);
             let _snapshot = (!shadow.carded()).then(|| Phase::Snapshots.enter());
             shadow.writing_by(self.submission, from, len, writer);
@@ -5359,8 +5471,7 @@ impl Batch<'_> {
         let mut any_non_carded = false;
         for (shadow, from, to, _) in &writes {
             let len = *to - *from;
-            self.settle(*from, len, false);
-            self.settle_card_piece(shadow, *from, len);
+            self.gpu_write(shadow, *from, len);
             if !shadow.carded() {
                 any_non_carded = true;
             }
@@ -7587,6 +7698,7 @@ mod batch {
                 submitted: std::time::Instant::now(),
                 preparing: std::time::Duration::ZERO,
                 title: None,
+                fence: 0,
             },
         );
         let mut batch = Batch {
@@ -7646,6 +7758,7 @@ mod batch {
                 submitted: std::time::Instant::now(),
                 preparing: std::time::Duration::ZERO,
                 title: None,
+                fence: 0,
             },
         );
         let mut batch = Batch {

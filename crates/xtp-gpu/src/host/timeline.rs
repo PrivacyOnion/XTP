@@ -465,6 +465,26 @@ impl<W> Timeline<W> {
             .map(|e| e.value)
     }
 
+    /// The newest submission not finished yet writing `[from, to)` other
+    /// than through the host copy `copy`: by bottom-of-pipe labels, or
+    /// through another copy (`Batch::gpu_write`).
+    pub(crate) fn foreign_conflict(&self, copy: usize, from: usize, to: usize) -> Option<u64> {
+        if from >= to || !self.bits.get()?.writes.any(from, to) {
+            return None;
+        }
+        self.entries()
+            .iter()
+            .rev()
+            .find(|e| {
+                e.labels.overlaps(from, to)
+                    || e.shaders
+                        .iter()
+                        .chain(&e.copies)
+                        .any(|&(c, a, b)| c != copy && a < to && from < b)
+            })
+            .map(|e| e.value)
+    }
+
     /// The newest submission not finished yet whose shaders or GPU copies
     /// write `[from, to)` through the host copy `copy`: card-backed copies
     /// share `Card::after` across submissions at 64 KiB piece granularity.

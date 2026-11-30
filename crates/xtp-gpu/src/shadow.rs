@@ -5432,6 +5432,23 @@ impl Shadow {
                 }
             }
             if !dirty.is_empty() {
+                // Where a later submission in flight declares writes (its
+                // card passes wait for this copy-back, `Batch::gpu_write`),
+                // the card side its shaders and compare ran over lacks
+                // these: the CPU side keeps the card's bytes, its merge's
+                // "before", and the title's stay in title memory (their
+                // pages are not current; a later refresh takes them).
+                let start = self.start as usize;
+                let busy = self.busy();
+                dirty.retain(|&(a, b)| {
+                    let later = busy.iter().any(|l| {
+                        l.submission > submission && l.from < start + b && start + a < l.to
+                    });
+                    if later {
+                        old[a - from..b - from].copy_from_slice(&gpu[a - from..b - from]);
+                    }
+                    !later
+                });
                 lock(&card.dirty).extend(dirty);
             }
             written
@@ -5648,70 +5665,7 @@ const MARKS: usize = 1 << 14;
 /// word, so a change of one word always changes the thread's result; the
 /// group's results are joined by xor, which keeps that. Changes of several
 /// words could cancel out with odds of about 2^-128.
-const CARD_PASS: &str = r#"
-#define RS "RootConstants(num32BitConstants=3, b0), UAV(u0), UAV(u1), UAV(u2)"
-cbuffer Way : register(b0) {
-    uint mode;
-    uint first;  // the dispatch's first record (mode 3: the mark's word)
-    uint size;   // the copy's bytes on the card (mode 3: the ticket)
-};
-RWByteAddressBuffer card : register(u0);
-RWByteAddressBuffer after : register(u1);
-RWByteAddressBuffer records : register(u2);
-groupshared uint4 lanes[256];
-groupshared uint changed;
-
-uint4 mix(uint4 s) {
-    s *= uint4(0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du, 0x27D4EB2Fu);
-    s ^= s >> 15;
-    s.x += s.w;
-    s.y += s.x;
-    s.z += s.y;
-    s.w += s.z;
-    return s;
-}
-
-[RootSignature(RS)]
-[numthreads(256, 1, 1)]
-void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
-    if (mode == 3u) {
-        if (group.x == 0u && t == 0u) after.Store(first * 4u, size);
-        return;
-    }
-    uint at = (first + group.x) * 32u;
-    uint lo = records.Load(at) & ~15u;
-    uint hi = min((records.Load(at + 4u) + 15u) & ~15u, size);
-    if (mode != 2u) {
-        uint4 h = uint4(t, t ^ 0x6A09E667u, 0xBB67AE85u - t, 0x3C6EF372u);
-        for (uint b = lo + t * 16u; b < hi; b += 4096u) {
-            h = mix(h ^ card.Load4(b));
-        }
-        lanes[t] = mix(h);
-        GroupMemoryBarrierWithGroupSync();
-        [unroll]
-        for (uint n = 128u; n > 0u; n >>= 1u) {
-            if (t < n) {
-                lanes[t] ^= lanes[t + n];
-            }
-            GroupMemoryBarrierWithGroupSync();
-        }
-        uint4 sum = lanes[0];
-        if (mode == 0u) {
-            if (t == 0u) records.Store4(at + 16u, sum);
-            return;
-        }
-        if (t == 0u) {
-            changed = any(sum != records.Load4(at + 16u)) ? 1u : 0u;
-            records.Store(at + 8u, changed);
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (changed == 0u) return;
-    }
-    for (uint c = lo + t * 16u; c < hi; c += 4096u) {
-        after.Store4(c, card.Load4(c));
-    }
-}
-"#;
+const CARD_PASS: &str = include_str!("shadow_card.hlsl");
 
 /// The ways of [`CARD_PASS`].
 const HASH: u32 = 0;
@@ -5737,23 +5691,7 @@ fn scatter_run(a: usize, b: usize) -> bool {
 
 /// Scatters short aligned dirty word runs straight into a card buffer UAV in
 /// one compute pass per card buffer instead of issuing many tiny copies.
-const SCATTER_PASS: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
-cbuffer Head : register(b0) {
-    uint first;
-    uint count;
-};
-ByteAddressBuffer pairs : register(t0);
-RWByteAddressBuffer card : register(u0);
-
-[RootSignature(RS)]
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= count) return;
-    uint2 p = pairs.Load2((first + id.x) * 8u);
-    card.Store(p.x, p.y);
-}
-"#;
+const SCATTER_PASS: &str = include_str!("shadow_scatter.hlsl");
 
 /// Compiles a compute shader containing an embedded root signature into a
 /// `(ID3D12RootSignature, ID3D12PipelineState)` pair.
@@ -7323,6 +7261,9 @@ mod tests {
     fn at(c: &[u64; 15], k: census::K) -> u64 {
         c[k as usize]
     }
+
+    #[path = "../../shadow_gate_tests.rs"]
+    mod gate;
 
     /// Runs `body` in a process of its own: the test binary again, with
     /// this test alone. Guarded blocks and the order of the vectored
