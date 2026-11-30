@@ -1118,6 +1118,130 @@ mod tests {
         );
     }
 
+    /// A flushed group the copy already holds whole is dropped
+    /// ([`group_held`]), and one it does not hold refreshes as before:
+    /// whatever the write watch serves, the bytes the copy keeps stay the
+    /// title memory's, over serial and wide flushes alike.
+    #[test]
+    fn flushed_groups_refresh_only_what_the_copy_does_not_hold() {
+        let Some(_gpu) = crate::testgpu::device(
+            "host::tests::flushed_groups_refresh_only_what_the_copy_does_not_hold",
+        ) else {
+            return;
+        };
+        let page = crate::watch::PAGE;
+        let buffer = crate::testgpu::TitleBuffer::new(2 * page);
+        let base = buffer.address() as usize;
+        let shadow = buffer.shadow();
+        let words =
+            |tag: u32| move |w: usize| tag.wrapping_add((w as u32).wrapping_mul(0x9e37_79b9));
+        buffer.set_words(words(1));
+        let ranges = [(8usize, 512usize), (page + 8, 512)];
+        let title = |at: usize, len: usize| {
+            // SAFETY: `buffer` owns its committed title memory.
+            unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }
+        };
+        let mut batch = Batch::default();
+        for wide in [false, true] {
+            // The first flush of the ranges: the copy takes what it lacks.
+            batch.add(&shadow, base + 8, 512);
+            batch.add(&shadow, base + page + 8, 512);
+            batch.flush_all(wide);
+            for &(at, len) in &ranges {
+                assert_eq!(
+                    shadow.host_bytes(base + at, len),
+                    title(at, len),
+                    "first refresh at {at:#x} (wide={wide})"
+                );
+            }
+            // Flushed again with nothing written, the bytes keep: a held
+            // group is dropped, an unheld one finds no page written.
+            batch.add(&shadow, base + 8, 512);
+            batch.add(&shadow, base + page + 8, 512);
+            batch.flush_all(wide);
+            for &(at, len) in &ranges {
+                assert_eq!(
+                    shadow.host_bytes(base + at, len),
+                    title(at, len),
+                    "unchanged flush at {at:#x} (wide={wide})"
+                );
+            }
+            // The title writes the ranges: the next flush lands the bytes.
+            buffer.set_words(words(7));
+            batch.add(&shadow, base + 8, 512);
+            batch.add(&shadow, base + page + 8, 512);
+            batch.flush_all(wide);
+            for &(at, len) in &ranges {
+                assert_eq!(
+                    shadow.host_bytes(base + at, len),
+                    title(at, len),
+                    "written flush at {at:#x} (wide={wide})"
+                );
+            }
+            buffer.set_words(words(1));
+        }
+    }
+
+    /// [`group_held`]: a group the flush's poll did not cover never skips;
+    /// a covered one skips exactly when the copy holds its runs as title
+    /// memory has them, and a copy nothing has refreshed yet holds nothing.
+    #[test]
+    fn a_group_the_poll_covered_holds_exactly_what_its_copy_holds() {
+        let Some(gpu) = crate::testgpu::device(
+            "host::tests::a_group_the_poll_covered_holds_exactly_what_its_copy_holds",
+        ) else {
+            return;
+        };
+        let host = gpu.host();
+        let page = crate::watch::PAGE;
+        let buffer = crate::testgpu::TitleBuffer::new(2 * page);
+        let base = buffer.address() as usize;
+        let shadow = buffer.shadow();
+        buffer.set_words(|w| 0x2200_0000u32.wrapping_add(w as u32));
+        let group = |shadow: &std::sync::Arc<crate::shadow::Shadow>| {
+            [
+                (shadow.clone(), base + 8, base + 264),
+                (shadow.clone(), base + page + 8, base + page + 264),
+            ]
+        };
+        let pages = [(base / page, (base + 2 * page).div_ceil(page))];
+        let runs =
+            |group: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]| -> Vec<(u64, u64)> {
+                group
+                    .iter()
+                    .map(|(_, from, to)| (*from as u64, *to as u64))
+                    .collect()
+            };
+        // No poll: never held, whatever the copy holds.
+        assert!(!group_held(&group(&shadow), 0, &[]));
+        // The poll answered for nothing (`unwatched` covers the pages):
+        // never held.
+        assert!(!group_held(&group(&shadow), 1, &pages));
+        // A copy nothing has refreshed holds nothing: not held even under
+        // a poll that covers the pages (`holds_runs` is false for it in
+        // any state of the watch).
+        assert!(!group_held(&group(&shadow), 1, &[]));
+        assert!(!shadow.holds_runs(runs(&group(&shadow))));
+        let mut batch = Batch {
+            host: Some(host),
+            ..Batch::default()
+        };
+        for (s, from, to) in group(&shadow) {
+            batch.add(&s, from, to - from);
+        }
+        batch.flush_all(true);
+        // Under a poll that covers the pages, the flush skips the group
+        // exactly when the copy holds it: the same question
+        // [`crate::shadow::Shadow::update`] would ask per range.
+        let (now, unwatched) = crate::watch::poll_merged(&pages);
+        let g = group(&shadow);
+        assert_eq!(
+            group_held(&g, now, &unwatched),
+            shadow.holds_runs(runs(&g)),
+            "held under the poll must be holds_runs of the same runs"
+        );
+    }
+
     #[test]
     fn wide_fills_finish_before_a_host_callback_and_keep_overlapping_fill_order() {
         let Some(gpu) = crate::testgpu::device("wide_fills_finish_before_a_host_callback") else {
@@ -4794,6 +4918,52 @@ fn rounded(from: usize, to: usize) -> (usize, usize) {
     (from & !(page - 1), to.div_ceil(page).saturating_mul(page))
 }
 
+/// Whether the batch write-watch poll number `polled_now` answered for the
+/// pages of `[from, to)` of `shadow`: the poll ran over the range and
+/// found the watch able to serve it (`unwatched`: the page ranges of the
+/// same poll it could not). A range it covers may check its staleness off
+/// the stamps the poll published ([`crate::shadow::Shadow::stale_polled`],
+/// [`crate::shadow::Shadow::holds_runs`]); a range it does not cover asks
+/// the watch for itself.
+fn is_polled(
+    shadow: &crate::shadow::Shadow,
+    from: usize,
+    to: usize,
+    polled_now: u64,
+    unwatched: &[(usize, usize)],
+) -> bool {
+    if polled_now == 0 || from >= to || !shadow.can_batch_poll() {
+        return false;
+    }
+    let first = from / crate::watch::PAGE;
+    let last = to.div_ceil(crate::watch::PAGE);
+    let i = unwatched.partition_point(|&(_, e)| e <= first);
+    unwatched.get(i).is_none_or(|&(a, _)| a >= last)
+}
+
+/// Whether the copy holds every range of one shadow's group (title
+/// addresses, ordered) as title memory has it: the flush's poll covered
+/// all of them ([`is_polled`], which the stamps' freshness needs), and
+/// [`crate::shadow::Shadow::holds_runs`] — one staleness pass for the
+/// whole group — found no page written since the copy took it. Nothing
+/// for [`crate::shadow::Shadow::update`] to copy there; the group's
+/// refreshes are dropped.
+fn group_held(
+    ranges: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+    polled_now: u64,
+    unwatched: &[(usize, usize)],
+) -> bool {
+    polled_now != 0
+        && ranges
+            .iter()
+            .all(|(shadow, from, to)| is_polled(shadow, *from, *to, polled_now, unwatched))
+        && ranges.first().expect("nonempty").0.holds_runs(
+            ranges
+                .iter()
+                .map(|(_, from, to)| (*from as u64, *to as u64)),
+        )
+}
+
 /// A submission's pending refreshes, sorted by copy and address. Overlapping
 /// and adjacent ranges merge. Done before a step that writes title memory or
 /// gives a range to shaders, and before the lists run.
@@ -5395,19 +5565,6 @@ impl Batch<'_> {
                     (0, Vec::new())
                 }
             };
-        let is_polled = |shadow: &crate::shadow::Shadow,
-                         from: usize,
-                         to: usize,
-                         polled_now: u64,
-                         unwatched: &[(usize, usize)]| {
-            if polled_now == 0 || from >= to || !shadow.can_batch_poll() {
-                return false;
-            }
-            let first = from / crate::watch::PAGE;
-            let last = to.div_ceil(crate::watch::PAGE);
-            let i = unwatched.partition_point(|&(_, e)| e <= first);
-            unwatched.get(i).is_none_or(|&(a, _)| a >= last)
-        };
         let (mut polled_now, mut unwatched) = poll_ranges(ranges);
         if let Some(host) = self.host {
             let completed = host.completed();
@@ -5450,20 +5607,13 @@ impl Batch<'_> {
                 Self::refresh_inner(shadow, from, to)
             }
         };
-        let one_shadow = std::sync::Arc::ptr_eq(
-            &ranges.first().expect("nonempty").0,
-            &ranges.last().expect("nonempty").0,
-        );
-        if !wide || one_shadow {
-            let _copy = Phase::Copies.enter();
-            for (shadow, from, to) in ranges {
-                self.work.copy_bytes += refresh(shadow, *from, *to) as u64;
-            }
-            return;
-        }
-        let _copy = Phase::Copies.enter();
         // `ranges` is sorted by `(Arc::as_ptr(shadow), from)`, so each
-        // contiguous run belongs to one shadow.
+        // contiguous run belongs to one shadow. A run the flush's poll
+        // covered and the copy already holds whole, as title memory has it
+        // ([`crate::shadow::Shadow::holds_runs`], one staleness pass for
+        // all its ranges), has nothing for `Shadow::update` to copy: it is
+        // dropped here, with its per-range busy, gap and page walks, and
+        // the runs left refresh as before — across the workers when `wide`.
         let groups = &mut self.scratch.groups;
         groups.clear();
         let mut start = 0;
@@ -5472,8 +5622,20 @@ impl Batch<'_> {
             while end < ranges.len() && std::sync::Arc::ptr_eq(&ranges[start].0, &ranges[end].0) {
                 end += 1;
             }
-            groups.push(start..end);
+            let held = group_held(&ranges[start..end], polled_now, &unwatched);
+            if !held {
+                groups.push(start..end);
+            }
             start = end;
+        }
+        let _copy = Phase::Copies.enter();
+        if !wide || groups.len() < 2 {
+            for group in groups.iter() {
+                for (shadow, from, to) in &ranges[group.clone()] {
+                    self.work.copy_bytes += refresh(shadow, *from, *to) as u64;
+                }
+            }
+            return;
         }
         let copied = std::sync::atomic::AtomicUsize::new(0);
         crate::workers::each_wide(groups.len(), &|g| {
