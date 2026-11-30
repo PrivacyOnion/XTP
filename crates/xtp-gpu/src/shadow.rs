@@ -617,8 +617,13 @@ fn cold_frames() -> u64 {
 /// The least a set `XTP_SHADOW_COLD_SECS` may ask, for the same reason.
 const MIN_COLD_SECS: u64 = 5;
 
+/// Seconds a copy must go untouched before warm spare-mirror trimming
+/// may drop its spare mirrors: copies in active use keep theirs even
+/// when [`mirror_budget`] is exceeded.
+const WARM_GRACE_SECS: u64 = 5;
+
 /// The seconds a copy is left unused before the sweeps may drop it, once
-/// per process: `XTP_SHADOW_COLD_SECS` or 30; `0` turns the time test off.
+/// per process: `XTP_SHADOW_COLD_SECS` or 20; `0` turns the time test off.
 /// Submissions alone stretch with a low frame rate (600 of them are ten
 /// seconds at 60 fps, three minutes at 3): a title that streams its world
 /// keeps every window it ever asked for until then, and the paging that
@@ -629,7 +634,7 @@ fn cold_secs() -> u64 {
         std::env::var("XTP_SHADOW_COLD_SECS")
             .ok()
             .and_then(|asked| asked.parse::<u64>().ok())
-            .map_or(30, |cold| {
+            .map_or(20, |cold| {
                 if cold == 0 {
                     0
                 } else {
@@ -640,7 +645,7 @@ fn cold_secs() -> u64 {
 }
 
 /// The most bytes the loose windows may hold at once, once per process:
-/// `XTP_LOOSE_BUDGET_MB` or 512; `0` turns the budget off. Past it, the
+/// `XTP_LOOSE_BUDGET_MB` or 896; `0` turns the budget off. Past it, the
 /// sweeps and every window made drop the least recently touched lone
 /// windows however warm they are ([`trim_loose_locked`]): a world's
 /// lookups wander, and windows left behind push a 16 GiB host into paging
@@ -655,7 +660,7 @@ fn loose_budget() -> u64 {
         std::env::var("XTP_LOOSE_BUDGET_MB")
             .ok()
             .and_then(|asked| asked.parse::<u64>().ok())
-            .unwrap_or(512)
+            .unwrap_or(896)
             << 20
     })
 }
@@ -755,16 +760,19 @@ fn trim_loose_locked(
 /// The spare snapshot mirrors of the cold windows that stay (pinned ones,
 /// which [`trim_loose_locked`] cannot drop) go too: a window nobody writes
 /// through is far from snapshotting, and a mirror made again costs only
-/// its first taking's page faults ([`Shadow::trim_spare_mirrors`]).
+/// its first taking's page faults ([`Shadow::trim_spare_mirrors`]). Past
+/// [`mirror_budget`], the coldest non-recent windows' spare mirrors go as
+/// well ([`trim_spare_mirrors_to_budget`]).
 ///
 /// Past [`loose_budget`]'s memory, the least recently touched lone windows
 /// go too, however warm ([`trim_loose_locked`]).
 fn evict_cold(now: u64) {
-    if !any_sweep_on() {
+    if !any_sweep_on() && mirror_budget() == 0 {
         return;
     }
     let secs = now_secs();
-    let (dropped, cold) = {
+    let over_mirrors = mirror_budget() != 0 && MIRRORS.load(Ordering::Relaxed) > mirror_budget();
+    let (dropped, cold, all) = {
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         let dropped = trim_loose_locked(&mut map, now, secs);
         // Cloned with the map's lock held, their mirrors trimmed with it
@@ -774,7 +782,12 @@ fn evict_cold(now: u64) {
             .filter(|shadow| is_cold(shadow, now, secs))
             .cloned()
             .collect();
-        (dropped, cold)
+        let all: Vec<Arc<Shadow>> = if over_mirrors {
+            map.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        (dropped, cold, all)
     };
     if !dropped.is_empty() {
         tracing::debug!(
@@ -785,24 +798,81 @@ fn evict_cold(now: u64) {
     }
     // Dropped with the lock released: a `Shadow` frees a GPU resource.
     drop(dropped);
-    for shadow in cold {
+    for shadow in &cold {
+        shadow.trim_spare_mirrors();
+    }
+    trim_spare_mirrors_to_budget(&all, secs);
+}
+
+/// Whether `shadow` was touched within [`WARM_GRACE_SECS`]: such copies
+/// keep their spare snapshot mirrors even when [`mirror_budget`] is
+/// exceeded, so active snapshots never thrash.
+fn recently_touched(shadow: &Shadow, secs: u64) -> bool {
+    let cold = cold_secs();
+    if cold == 0 {
+        return false;
+    }
+    let touched = shadow.cold_at.load(Ordering::Relaxed).saturating_sub(cold);
+    secs < touched.saturating_add(WARM_GRACE_SECS)
+}
+
+/// The most bytes all snapshot mirrors may hold together, once per
+/// process: `XTP_MIRROR_BUDGET_MB` or 512; `0` turns the budget off. Past
+/// it, the sweeps drop the spare mirrors of the coldest non-recent copies
+/// ([`trim_spare_mirrors_to_budget`]): live snapshots and recently
+/// touched copies always keep theirs.
+fn mirror_budget() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("XTP_MIRROR_BUDGET_MB")
+            .ok()
+            .and_then(|asked| asked.parse::<u64>().ok())
+            .unwrap_or(512)
+            << 20
+    })
+}
+
+/// Drops the spare snapshot mirrors of the coldest non-recent copies in
+/// `shadows` while [`MIRRORS`] holds past `budget` (live snapshots keep
+/// theirs).
+fn trim_spare_mirrors_past(shadows: &[Arc<Shadow>], budget: u64, secs: u64) {
+    if MIRRORS.load(Ordering::Relaxed) <= budget {
+        return;
+    }
+    let mut coldest: Vec<&Arc<Shadow>> = shadows
+        .iter()
+        .filter(|shadow| !recently_touched(shadow, secs))
+        .collect();
+    coldest.sort_by_key(|shadow| shadow.cold_at.load(Ordering::Relaxed));
+    for shadow in coldest {
+        if MIRRORS.load(Ordering::Relaxed) <= budget {
+            return;
+        }
         shadow.trim_spare_mirrors();
     }
 }
 
+fn trim_spare_mirrors_to_budget(shadows: &[Arc<Shadow>], secs: u64) {
+    let budget = mirror_budget();
+    if budget == 0 || shadows.is_empty() {
+        return;
+    }
+    trim_spare_mirrors_past(shadows, budget, secs);
+}
+
 /// The most bytes the copies of registered buffers ([`find`]) may hold at
-/// once, once per process: `XTP_BUFFER_BUDGET_MB` or 0, which leaves their
-/// eviction to the cold tests alone. Past it, the sweeps and every copy
-/// made drop the least recently touched lone copies however warm they are,
-/// as [`trim_loose_locked`] drops windows: a title that streams its buffers
-/// holds the copies of every one it ever saw otherwise.
+/// once, once per process: `XTP_BUFFER_BUDGET_MB` or 896; `0` turns the
+/// budget off, leaving their eviction to the cold tests alone. Past it,
+/// the sweeps and every copy made drop the least recently touched lone
+/// copies however warm they are, bounded per call as
+/// [`trim_loose_locked`] bounds warm trim.
 fn buffer_budget() -> u64 {
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
         std::env::var("XTP_BUFFER_BUDGET_MB")
             .ok()
             .and_then(|asked| asked.parse::<u64>().ok())
-            .unwrap_or(0)
+            .unwrap_or(896)
             << 20
     })
 }
@@ -810,9 +880,10 @@ fn buffer_budget() -> u64 {
 /// [`trim_loose_locked`] for the copies of registered buffers
 /// ([`buffers`]): the cold lone ones ([`is_cold`]) first, then the least
 /// recently touched warm ones while the bytes of the lone copies alone are
-/// past [`buffer_budget`]; the cold tests alone when no budget is set.
-/// Returns the dropped copies, for the caller to release with the table's
-/// lock let go (a `Shadow` frees a GPU resource).
+/// past [`buffer_budget`] (up to a fourth of the budget per call); the
+/// cold tests alone when no budget is set. Returns the dropped copies,
+/// for the caller to release with the table's lock let go (a `Shadow`
+/// frees a GPU resource).
 fn trim_buffers_locked(
     entries: &mut BTreeMap<(u64, usize), Entry>,
     now: u64,
@@ -839,14 +910,19 @@ fn trim_buffers_locked(
     lone.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut held: u64 = lone.iter().map(|&(.., len)| len).sum();
     let mut out = Vec::new();
+    let warm_cap = budget / 4;
+    let mut warm = 0;
     for (is_cold, _, key, len) in lone {
-        if !is_cold && (budget == 0 || held <= budget) {
+        if !is_cold && (budget == 0 || held <= budget || warm >= warm_cap) {
             break;
         }
         if let Some(entry) = entries.get_mut(&key)
             && let Some(shadow) = entry.shadow.take()
         {
             held -= len;
+            if !is_cold {
+                warm += len;
+            }
             out.push(shadow);
         }
     }
@@ -861,12 +937,32 @@ fn trim_buffers_locked(
 /// memory (and a carded copy's budget, [`CARD_BYTES`]) for nothing. A copy
 /// asked for again is made again, as on first use. Past
 /// [`buffer_budget`]'s memory, the least recently touched lone copies go
-/// too, however warm they are.
+/// too, however warm they are. Cold pinned copies also drop their spare
+/// snapshot mirrors, and past [`mirror_budget`] the coldest non-recent
+/// copies drop theirs.
 fn evict_cold_buffers(now: u64) {
     let secs = now_secs();
-    let dropped: Vec<Arc<Shadow>> = {
+    let over_mirrors = mirror_budget() != 0 && MIRRORS.load(Ordering::Relaxed) > mirror_budget();
+    let (dropped, cold, all) = {
         let mut map = buffers();
-        trim_buffers_locked(&mut map.entries, now, secs)
+        let dropped = trim_buffers_locked(&mut map.entries, now, secs);
+        let cold: Vec<Arc<Shadow>> = map
+            .entries
+            .values()
+            .filter_map(|e| e.shadow.as_ref())
+            .filter(|shadow| is_cold(shadow, now, secs))
+            .cloned()
+            .collect();
+        let all: Vec<Arc<Shadow>> = if over_mirrors {
+            map.entries
+                .values()
+                .filter_map(|e| e.shadow.as_ref())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (dropped, cold, all)
     };
     if !dropped.is_empty() {
         tracing::debug!(
@@ -877,6 +973,10 @@ fn evict_cold_buffers(now: u64) {
     }
     // Dropped with the lock released: a `Shadow` frees a GPU resource.
     drop(dropped);
+    for shadow in &cold {
+        shadow.trim_spare_mirrors();
+    }
+    trim_spare_mirrors_to_budget(&all, secs);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -7891,6 +7991,101 @@ mod tests {
                     .values()
                     .any(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &first))),
                 "kept while looked up recently"
+            );
+        });
+    }
+
+    #[test]
+    fn default_budgets_and_cold_secs_stay_generous() {
+        let test = "shadow::tests::default_budgets_and_cold_secs_stay_generous";
+        alone(test, || {
+            assert_eq!(loose_budget(), 896 << 20);
+            assert_eq!(buffer_budget(), 896 << 20);
+            assert_eq!(mirror_budget(), 512 << 20);
+            assert_eq!(cold_secs(), 20);
+        });
+    }
+
+    #[test]
+    fn mirror_budget_spares_recently_touched_copies_and_trims_coldest_first() {
+        let test =
+            "shadow::tests::mirror_budget_spares_recently_touched_copies_and_trims_coldest_first";
+        alone_with(test, &[("XTP_MIRROR_BUDGET_MB", "1")], || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let mib = 1 << 20;
+            let bases: Vec<u64> = (0..3).map(|_| watched(4 * PAGE) as u64).collect();
+            for &base in &bases {
+                register(base as usize, base, mib as u64);
+            }
+            let now = submission();
+            let older = find(bases[0], mib as u64).expect("older buffer copy");
+            let recent = find(bases[1], mib as u64).expect("recent buffer copy");
+            for (shadow, base) in [(&older, bases[0]), (&recent, bases[1])] {
+                shadow.update(base as usize, PAGE);
+                shadow.writing(now, base as usize, PAGE);
+                shadow.copy_back(now, base as usize, PAGE);
+            }
+            assert_eq!(MIRRORS.load(Ordering::Relaxed), 2 * mib as u64);
+            let secs = now_secs().saturating_add(WARM_GRACE_SECS + 1);
+            // `older` was touched `WARM_GRACE_SECS + 1` seconds before `secs`;
+            // `recent` was touched at `secs` (within `WARM_GRACE_SECS`).
+            older.cold_at.store(cold_secs(), Ordering::Relaxed);
+            recent.cold_at.store(secs + cold_secs(), Ordering::Relaxed);
+            trim_spare_mirrors_to_budget(&[older.clone(), recent.clone()], secs);
+            assert_eq!(
+                MIRRORS.load(Ordering::Relaxed),
+                mib as u64,
+                "only the non-recent copy's spare mirror is trimmed down to the 1 MiB budget"
+            );
+            assert_eq!(older.before.read().unwrap().spare.len(), 0);
+            assert_eq!(recent.before.read().unwrap().spare.len(), 1);
+            // Even when `recent` is still over the budget on its own, its
+            // spare mirror is spared while within `WARM_GRACE_SECS`.
+            let third = find(bases[2], mib as u64).expect("third buffer copy");
+            third.update(bases[2] as usize, PAGE);
+            third.writing(now, bases[2] as usize, PAGE);
+            third.copy_back(now, bases[2] as usize, PAGE);
+            third.cold_at.store(secs + cold_secs(), Ordering::Relaxed);
+            assert_eq!(MIRRORS.load(Ordering::Relaxed), 2 * mib as u64);
+            trim_spare_mirrors_to_budget(&[recent.clone(), third.clone()], secs);
+            assert_eq!(
+                MIRRORS.load(Ordering::Relaxed),
+                2 * mib as u64,
+                "recently touched copies never lose their spare mirrors"
+            );
+        });
+    }
+
+    #[test]
+    fn cold_pinned_buffer_copies_drop_spare_mirrors() {
+        let test = "shadow::tests::cold_pinned_buffer_copies_drop_spare_mirrors";
+        alone_with(test, &[("XTP_MIRROR_BUDGET_MB", "0")], || {
+            let Some(_gpu) = crate::testgpu::device(test) else {
+                return;
+            };
+            let base = watched(4 * PAGE) as u64;
+            register(base as usize, base, (4 * PAGE) as u64);
+            let now = submission();
+            let pinned = find(base, (4 * PAGE) as u64).expect("pinned buffer copy");
+            pinned.update(base as usize, PAGE);
+            pinned.writing(now, base as usize, PAGE);
+            pinned.copy_back(now, base as usize, PAGE);
+            assert_eq!(pinned.before.read().unwrap().spare.len(), 1);
+            pinned.cold_at.store(0, Ordering::Relaxed);
+            evict_cold_buffers(now);
+            assert_eq!(
+                pinned.before.read().unwrap().spare.len(),
+                0,
+                "cold pinned buffer copy drops its spare mirror"
+            );
+            assert!(
+                buffers()
+                    .entries
+                    .values()
+                    .any(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &pinned))),
+                "pinned buffer copy itself remains in the table"
             );
         });
     }
