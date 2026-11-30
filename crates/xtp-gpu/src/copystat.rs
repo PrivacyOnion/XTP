@@ -103,6 +103,12 @@ pub(crate) enum C {
     CardCompared,
     CardChanged,
     CardBackUs,
+    /// Submissions whose card passes waited on the GPU for an earlier
+    /// copy-back (`Batch::gpu_write`), and refreshes over a range in
+    /// flight that a closer look let go without waiting
+    /// (`Shadow::card_holds`).
+    CardGated,
+    CardHeld,
     /// `XTP_FULL_REFRESH=<n>`: host copies taken whole before a
     /// submission, their bytes and time in microseconds.
     FullRefreshes,
@@ -295,7 +301,8 @@ pub(crate) fn log(frames: f64) {
             "copies on the card per frame ({cards}): {:.0} ranges declared, no snapshot; {:.1} \
              plans in {:.2} ms; up {:.1} MB in {:.0} ranges; {:.0} pieces hashed before and \
              after; fetched {:.2} MB; at copy-back compared {:.1} MB on the card, {:.2} MB \
-             changed, merged in {:.2} ms",
+             changed, merged in {:.2} ms; {:.1} submissions waited on the GPU for a copy-back, \
+             {:.1} refreshes over writes in flight went on",
             c[C::CardDeclared as usize],
             c[C::CardPlans as usize],
             ms(c[C::CardPlanUs as usize]),
@@ -306,6 +313,8 @@ pub(crate) fn log(frames: f64) {
             mb(c[C::CardCompared as usize]),
             mb(c[C::CardChanged as usize]),
             ms(c[C::CardBackUs as usize]),
+            c[C::CardGated as usize],
+            c[C::CardHeld as usize],
         );
     }
     // With `XTP_COPYBACK_CENSUS`: what the CPU touches of what came back.

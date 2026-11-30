@@ -3039,6 +3039,8 @@ impl Host {
                     if gate != 0 && self.backed.GetCompletedValue() < gate {
                         #[cfg(test)]
                         GATED.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::CardGated, 1);
                         let _ = self.queue.Wait(&self.backed, gate);
                     }
                     self.queue.ExecuteCommandLists(&[Some(last)]);
@@ -5814,6 +5816,10 @@ impl Batch<'_> {
                     host.timeline
                         .refresh_conflict_above(copy, *from, *to, above, is_stale)
                 } else {
+                    #[cfg(feature = "diagnostics")]
+                    if held.get() {
+                        crate::copystat::add(crate::copystat::C::CardHeld, 1);
+                    }
                     value
                 };
                 if let Some(value) = value {
