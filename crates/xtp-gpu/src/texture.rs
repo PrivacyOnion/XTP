@@ -1867,15 +1867,22 @@ fn net_budget() -> u64 {
 }
 
 /// What the safety net may still hash: a budget a frame, or a second where
-/// frames do not advance (a title that does not wait for them).
+/// frames do not advance (a title that does not wait for them), and the
+/// microseconds its walks spent of their time cap ([`net_cap`]) since.
 #[derive(Debug, Default)]
 struct Allowance {
     left: u64,
     frame: u64,
     given: Option<Instant>,
+    spent_us: u64,
 }
 
 impl Allowance {
+    /// What is left of a time cap of `cap_us` for the walks of this budget.
+    fn room_us(&self, cap_us: u64) -> u64 {
+        cap_us.saturating_sub(self.spent_us)
+    }
+
     /// A new budget once the frame changed or a second went by since the
     /// last one; what was left of that one is not carried over.
     fn renew(&mut self, budget: u64, frame: u64, now: Instant) {
@@ -1887,6 +1894,7 @@ impl Allowance {
                 left: budget,
                 frame,
                 given: Some(now),
+                spent_us: 0,
             };
         }
     }
@@ -1902,12 +1910,14 @@ const NET_SLICE: usize = 256 << 10;
 /// memory than the bytes.
 const NET_SLICE_MIN: usize = 4 << 10;
 
-/// The safety net's time cap a walk ([`net_walk`]), 2 ms
+/// The safety net's time cap a frame ([`net_walk`]), 2 ms
 /// (`XTP_TEXTURE_NET_MS`): the budget bounded its bytes, not its time, and
 /// a walk reading cold, paged-out title memory paid hundreds of hard faults
 /// in one `textures` phase, every texture step of the frame waiting behind
-/// it on `NET`'s lock. `0`, `off` or `false`: uncapped, the bytes alone
-/// bound it.
+/// it on `NET`'s lock. It was a walk's, and a world frame walks at each of
+/// its texture batches: with little free host RAM the net took 9 to 26 ms
+/// a frame to hash 0.06 to 0.07 MB. `0`, `off` or `false`: uncapped, the
+/// bytes alone bound it.
 fn net_cap_of(value: Option<&str>) -> Option<Duration> {
     const DEFAULT_MS: u64 = 2;
     match value.map(str::trim) {
@@ -2082,9 +2092,11 @@ fn net_walk_within(cap: Option<Duration>) {
     }
     allowance.renew(budget, frame, now);
     let cap_us = cap.map_or(u64::MAX, |c| c.as_micros() as u64);
+    // The frame's walks before this one spent part of the cap.
+    let (walk, room_us) = (Instant::now(), allowance.room_us(cap_us));
     let mut hashed = 0;
     while allowance.left > 0 {
-        if started.elapsed().as_micros() as u64 >= cap_us {
+        if walk.elapsed().as_micros() as u64 >= room_us {
             // Capped: the rest of this frame's budget is forfeited (the
             // next frame's renews), the hashing carried over.
             allowance.left = 0;
@@ -2141,6 +2153,7 @@ fn net_walk_within(cap: Option<Duration>) {
             done.finish();
         }
     }
+    allowance.spent_us += walk.elapsed().as_micros() as u64;
     NET_SEEN[0].fetch_add(hashed, Ordering::Relaxed);
     NET_SEEN[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
@@ -4462,6 +4475,25 @@ pub(crate) mod tests {
         }
         crate::watch::title_memory_remapped(view, 3 * MIB);
         let _ = other;
+    }
+
+    /// The time cap is a frame's: the walks of one budget share it, and the
+    /// next frame's budget brings it back whole.
+    #[test]
+    fn the_net_time_cap_is_shared_by_a_frames_walks() {
+        let now = Instant::now();
+        let mut allowance = Allowance::default();
+        allowance.renew(1 << 20, 7, now);
+        assert_eq!(allowance.room_us(2_000), 2_000);
+        allowance.spent_us += 1_500;
+        assert_eq!(allowance.room_us(2_000), 500);
+        allowance.spent_us += 1_000;
+        assert_eq!(allowance.room_us(2_000), 0, "spent past it");
+        assert_eq!(allowance.room_us(u64::MAX), u64::MAX - 2_500, "uncapped");
+        allowance.renew(1 << 20, 7, now);
+        assert_eq!(allowance.room_us(2_000), 0, "the same frame");
+        allowance.renew(1 << 20, 8, now);
+        assert_eq!(allowance.room_us(2_000), 2_000, "the next frame");
     }
 
     #[test]
