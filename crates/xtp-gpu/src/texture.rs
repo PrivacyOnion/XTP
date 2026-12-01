@@ -1874,6 +1874,7 @@ struct Allowance {
     left: u64,
     frame: u64,
     given: Option<Instant>,
+    given_ms: u64,
     spent_us: u64,
 }
 
@@ -1894,6 +1895,7 @@ impl Allowance {
                 left: budget,
                 frame,
                 given: Some(now),
+                given_ms: crate::host::now_ms(),
                 spent_us: 0,
             };
         }
@@ -1903,6 +1905,12 @@ impl Allowance {
 /// What the safety net reads and hashes at a time: a texture bigger than
 /// what is left of a budget is hashed over several.
 const NET_SLICE: usize = 256 << 10;
+
+/// Ceiling on the safety net's read slice while host RAM is short
+/// (`host::pressure::ram_short`): 16 KiB (4 pages) so a cold texture read
+/// cannot pay 64 hard page faults in a single slice and overshoot the
+/// frame time cap by tens of milliseconds.
+const NET_SLICE_SHORT: usize = 16 << 10;
 
 /// The least bytes a slice reads ([`net_slice_after`]): small enough that a
 /// read of cold, paged-out memory overshoots a walk's time cap by a few ms,
@@ -1942,23 +1950,30 @@ fn net_cap() -> Option<Duration> {
 }
 
 /// The size of the slice the net reads next, after one of `slice` bytes
-/// took `us` µs against a cap of `cap_us` (`u64::MAX`: uncapped): one that
-/// paid more than half the cap read cold, paged-out memory, and the next
-/// reads half as much, [`NET_SLICE_MIN`] at the least, so a walk overshoots
-/// its cap by a slice, not by its whole budget; one that paid less than a
-/// quarter of it grows back towards [`NET_SLICE`] fourfold. Uncapped, the
-/// full slice. Pure, so tests.
-fn net_slice_after(slice: usize, us: u64, cap_us: u64) -> usize {
+/// took `us` µs against a cap of `cap_us` (`u64::MAX`: uncapped), capped at
+/// `max`: one that paid more than half the cap read cold, paged-out memory,
+/// and the next reads half as much, [`NET_SLICE_MIN`] at the least, so a
+/// walk overshoots its cap by a slice, not by its whole budget; one that
+/// paid less than a quarter of it grows back towards `max` fourfold.
+/// Uncapped, `max`. Pure, so tests.
+fn net_slice_after_max(slice: usize, us: u64, cap_us: u64, max: usize) -> usize {
+    let max = max.max(NET_SLICE_MIN);
     if cap_us == u64::MAX {
-        return NET_SLICE;
+        return max;
     }
     if us * 2 > cap_us {
-        (slice / 2).max(NET_SLICE_MIN)
-    } else if us * 4 < cap_us && slice < NET_SLICE {
-        (slice * 4).min(NET_SLICE)
+        (slice / 2).clamp(NET_SLICE_MIN, max)
+    } else if us * 4 < cap_us && slice < max {
+        (slice * 4).min(max)
     } else {
-        slice
+        slice.min(max)
     }
+}
+
+/// [`net_slice_after_max`] with the full [`NET_SLICE`] ceiling.
+#[cfg(test)]
+fn net_slice_after(slice: usize, us: u64, cap_us: u64) -> usize {
+    net_slice_after_max(slice, us, cap_us, NET_SLICE)
 }
 
 /// Reads `read` bytes of title memory at `at` for the net's hashing: plain
@@ -2064,8 +2079,23 @@ static NET_LATER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// maps a frame at tens of submissions of serial texture steps. The walk
 /// stops at its time cap too ([`net_cap`]): the rest of the frame's budget
 /// waits for the next walk, its hashing state carried over mid-texture.
+/// Frame whose safety-net budget or time cap is already exhausted, and the
+/// monotonic ms deadline until the 1-second stalled-frame renewal. Avoids
+/// taking [`NET`]'s lock on the remaining ~29 texture batches of the same
+/// frame once the cap is spent.
+static NET_DONE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static NET_DONE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn net_walk() {
-    net_walk_within(net_cap());
+    let cap = net_cap();
+    if !cfg!(test)
+        && cap.is_some()
+        && NET_DONE_FRAME.load(Ordering::Relaxed) == crate::frame::current()
+        && crate::host::now_ms() < NET_DONE_UNTIL_MS.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    net_walk_within(cap);
 }
 
 /// [`net_walk`] within the time cap `cap` (`None`: uncapped). Tests pass a
@@ -2087,8 +2117,13 @@ fn net_walk_within(cap: Option<Duration>) {
         read,
         slice,
     } = net.get_or_insert_with(Net::default);
-    if *slice == 0 {
-        *slice = NET_SLICE;
+    let max_slice = if crate::host::pressure::ram_short() {
+        NET_SLICE_SHORT
+    } else {
+        NET_SLICE
+    };
+    if *slice == 0 || *slice > max_slice {
+        *slice = max_slice;
     }
     allowance.renew(budget, frame, now);
     let cap_us = cap.map_or(u64::MAX, |c| c.as_micros() as u64);
@@ -2136,7 +2171,12 @@ fn net_walk_within(cap: Option<Duration>) {
             let ok = net_read_slice(h.staging.memory.wrapping_add(h.at), &mut read[..n]);
             // A slice that paid too much read cold, paged-out memory: read
             // less next, so the cap is not overshot by the whole budget.
-            *slice = net_slice_after(*slice, slice_at.elapsed().as_micros() as u64, cap_us);
+            *slice = net_slice_after_max(
+                *slice,
+                slice_at.elapsed().as_micros() as u64,
+                cap_us,
+                max_slice,
+            );
             if !ok {
                 // Not all mapped: its check sees to it.
                 *hashing = None;
@@ -2154,6 +2194,10 @@ fn net_walk_within(cap: Option<Duration>) {
         }
     }
     allowance.spent_us += walk.elapsed().as_micros() as u64;
+    if cap.is_some() && allowance.left == 0 {
+        NET_DONE_UNTIL_MS.store(allowance.given_ms.saturating_add(1_000), Ordering::Relaxed);
+        NET_DONE_FRAME.store(allowance.frame, Ordering::Release);
+    }
     NET_SEEN[0].fetch_add(hashed, Ordering::Relaxed);
     NET_SEEN[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
@@ -2960,7 +3004,7 @@ impl Staging {
                 self.seen.clean.fetch_add(1, Ordering::Relaxed);
                 if !suspect && !verify_guards() {
                     // Answered by the guards: the safety net's to hash.
-                    self.sampled.store(true, Ordering::Relaxed);
+                    sampled_set(&self.sampled, &SAMPLED);
                     return 0;
                 }
                 unseen = true;
@@ -3183,7 +3227,7 @@ impl Staging {
     /// [`Staging::detile_plain`] with explicit worker-pool selection (`wide`).
     fn detile_plain_with(&self, tiled: &[u8], data: *mut u8, wide: bool) {
         #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        if tracing::enabled!(tracing::Level::DEBUG) && tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,
@@ -4520,6 +4564,67 @@ pub(crate) mod tests {
         assert_eq!(net_slice_after(NET_SLICE / 2, 500, 2_000), NET_SLICE / 2);
         assert_eq!(net_slice_after(NET_SLICE, 3_000, u64::MAX), NET_SLICE);
         assert_eq!(net_slice_after(NET_SLICE / 16, 3_000, u64::MAX), NET_SLICE);
+
+        // Under short host RAM, the slice stays within `NET_SLICE_SHORT`.
+        assert_eq!(
+            net_slice_after_max(NET_SLICE_MIN, 100, 2_000, NET_SLICE_SHORT),
+            NET_SLICE_SHORT
+        );
+        assert_eq!(
+            net_slice_after_max(NET_SLICE, 500, 2_000, NET_SLICE_SHORT),
+            NET_SLICE_SHORT
+        );
+        assert_eq!(
+            net_slice_after_max(NET_SLICE_SHORT, 3_000, 2_000, NET_SLICE_SHORT),
+            NET_SLICE_SHORT / 2
+        );
+        assert_eq!(
+            net_slice_after_max(NET_SLICE_SHORT, 3_000, u64::MAX, NET_SLICE_SHORT),
+            NET_SLICE_SHORT
+        );
+    }
+
+    /// A clean guarded check inside `Staging::check` increments `SAMPLED` via
+    /// `sampled_set`, so the later `sampled_take` (on write, gather or drop)
+    /// returns `SAMPLED` to its prior value instead of underflowing it to
+    /// `u64::MAX`.
+    #[test]
+    fn clean_guard_check_accounts_for_sampled_counter() {
+        let test = "texture::tests::clean_guard_check_accounts_for_sampled_counter";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let _host = gpu.host();
+        if !guards() || verify_guards() {
+            return;
+        }
+        let _serial = crate::watch::tests::serial();
+        const LEN: usize = 64 << 10;
+        let (view, other) = section_views(LEN);
+        let (resource, texture) = square_texture_in(view, 16);
+        let state = staging(resource, texture).unwrap();
+        let before = SAMPLED.load(Ordering::Relaxed);
+
+        // First refresh detiles and arms the guards; not marked sampled.
+        assert!(state.refresh_no_net(|| ()) > 0);
+        assert!(!state.sampled.load(Ordering::Relaxed));
+        assert_eq!(SAMPLED.load(Ordering::Relaxed), before);
+
+        // Second refresh finds the guards clean inside `Staging::check`:
+        // marks `sampled` and increments `SAMPLED` by one.
+        assert_eq!(state.refresh_no_net(|| ()), 0);
+        assert!(state.sampled.load(Ordering::Relaxed));
+        assert_eq!(SAMPLED.load(Ordering::Relaxed), before + 1);
+
+        // Taking the mark returns `SAMPLED` to `before` without underflow.
+        assert!(sampled_take(&state.sampled, &SAMPLED));
+        assert_eq!(SAMPLED.load(Ordering::Relaxed), before);
+
+        drop(state);
+        type Release = extern "system" fn(This) -> u32;
+        assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
+        crate::watch::title_memory_remapped(view, LEN);
+        let _ = other;
     }
 
     /// A walk stops at its time cap: a cap of none hashes nothing, and no
