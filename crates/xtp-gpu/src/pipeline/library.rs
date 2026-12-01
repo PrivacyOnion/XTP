@@ -1023,6 +1023,7 @@ struct Settled {
 fn settle(dir: &Path, id: &str, kept: usize, budget: u64) -> std::io::Result<Settled> {
     let _one = GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(dir)?;
+    sweep_orphans(dir);
     let mut list = read_generations(dir);
     let mut found: Vec<String> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -1060,6 +1061,68 @@ fn settle(dir: &Path, id: &str, kept: usize, budget: u64) -> std::io::Result<Set
         evicted,
         new,
     })
+}
+
+/// Removes the library files a process left half written in `dir`
+/// (`host-pipelines-<id>.<pid>.tmp`, [`write_library`]) when that process
+/// is gone: one ended while it wrote leaves one, of the library's size
+/// (1.5 GB in a world session), at each session.
+fn sweep_orphans(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let (mut files, mut bytes) = (0, 0);
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(orphan_pid) else {
+            continue;
+        };
+        if pid == std::process::id() || alive(pid) {
+            continue;
+        }
+        let size = entry.metadata().map_or(0, |m| m.len());
+        if std::fs::remove_file(entry.path()).is_ok() {
+            files += 1;
+            bytes += size;
+        }
+    }
+    if files > 0 {
+        tracing::info!(
+            files,
+            mib = bytes >> 20,
+            "host pipeline library: files left half written by ended processes removed"
+        );
+    }
+}
+
+/// The process of a half-written library file's name, if it is one.
+fn orphan_pid(name: &str) -> Option<u32> {
+    let (stem, pid) = name
+        .strip_prefix("host-pipelines-")?
+        .strip_suffix(".tmp")?
+        .rsplit_once('.')?;
+    is_id(stem).then_some(())?;
+    pid.parse().ok()
+}
+
+/// Whether process `pid` still runs (unknown counts as running).
+fn alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: a query-only handle to another process, closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        // SAFETY: a plain read of this thread's last error.
+        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+    }
+    let mut code = 0;
+    // SAFETY: the handle opened above, into our own variable.
+    let read = unsafe { GetExitCodeProcess(process, &mut code) };
+    // SAFETY: the handle opened above, closed once.
+    unsafe { CloseHandle(process) };
+    read == 0 || code == STILL_ACTIVE
 }
 
 /// Starts generation `place` as the most recently opened one of `list`
@@ -1933,6 +1996,35 @@ mod tests {
     /// Generation [`ID`]'s files in `dir`.
     fn place(dir: &Path) -> Place {
         Place::of(dir, ID)
+    }
+
+    /// Half-written library files of ended processes go; this process's,
+    /// a running one's and the others stay.
+    #[test]
+    fn half_written_files_of_ended_processes_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        // Process ids are multiples of 4: an odd one never runs. 4 is the
+        // system's, which runs.
+        let ended = format!("host-pipelines-{ID}.4294967293.tmp");
+        let ours = format!("host-pipelines-{ID}.{}.tmp", std::process::id());
+        let running = format!("host-pipelines-{ID}.4.tmp");
+        let kept = [
+            ours.as_str(),
+            running.as_str(),
+            "host-pipelines-0123456789abcdef.bin",
+            "host-pipelines.tmp",
+            "other.4294967293.tmp",
+        ];
+        for name in kept.iter().chain([&ended.as_str()]) {
+            std::fs::write(dir.path().join(name), b"bytes").unwrap();
+        }
+        assert_eq!(orphan_pid(&ended), Some(4_294_967_293));
+        assert_eq!(orphan_pid("host-pipelines-xyz.12.tmp"), None);
+        sweep_orphans(dir.path());
+        assert!(!dir.path().join(&ended).exists());
+        for name in kept {
+            assert!(dir.path().join(name).exists(), "{name}");
+        }
     }
 
     #[test]
