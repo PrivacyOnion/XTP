@@ -47,6 +47,83 @@ pub(super) struct Map {
     /// The biggest private allocations not write-combined: committed bytes
     /// and base, biggest first.
     pub(super) largest: Vec<(u64, usize)>,
+    /// The host's paging since the last walk ([`paging`]), if its counters
+    /// answered.
+    pub(super) paging: Option<[u64; PAGING.len()]>,
+}
+
+/// The host's paging counters ([`paging`]): rates a second, then bytes.
+/// The memory line counted 270,000 page faults in 5 s of a world session
+/// with 2 GiB of RAM available; whether those read the disk (hard faults),
+/// take pages back from the standby or modified lists (transition faults,
+/// pages trimmed from the working set), or give fresh pages (demand zero)
+/// tells what trimming RAM would buy.
+const PAGING: [&str; 7] = [
+    "\\Memory\\Page Reads/sec",
+    "\\Memory\\Pages Input/sec",
+    "\\Memory\\Pages Output/sec",
+    "\\Memory\\Transition Faults/sec",
+    "\\Memory\\Demand Zero Faults/sec",
+    "\\Memory\\Modified Page List Bytes",
+    "\\Memory\\Standby Cache Normal Priority Bytes",
+];
+
+/// [`PAGING`] now, rates over the time since the last call, from a PDH
+/// query opened at the first call (which gives no rates yet: `None`). The
+/// counters are named in English, whatever the host's language.
+fn paging() -> Option<[u64; PAGING.len()]> {
+    use windows_sys::Win32::System::Performance::{
+        PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCollectQueryData,
+        PdhGetFormattedCounterValue, PdhOpenQueryW,
+    };
+    /// A query and its counters, as addresses (PDH handles are pointers).
+    type Query = (usize, Vec<usize>);
+    /// The query, once opened (`Some(None)`: it could not be).
+    static QUERY: std::sync::Mutex<Option<Option<Query>>> = std::sync::Mutex::new(None);
+    let mut query = QUERY.lock().unwrap_or_else(|e| e.into_inner());
+    let first = query.is_none();
+    let opened = query.get_or_insert_with(|| {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: a new query into our own variable.
+        if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut handle) } != 0 {
+            return None;
+        }
+        let mut counters = Vec::with_capacity(PAGING.len());
+        for path in PAGING {
+            let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            let mut counter = std::ptr::null_mut();
+            // SAFETY: the query just opened, a NUL-terminated path.
+            if unsafe { PdhAddEnglishCounterW(handle, wide.as_ptr(), 0, &mut counter) } != 0 {
+                return None;
+            }
+            counters.push(counter as usize);
+        }
+        Some((handle as usize, counters))
+    });
+    let (handle, counters) = opened.as_ref()?;
+    // SAFETY: the query opened above, kept open for the process's life.
+    if unsafe { PdhCollectQueryData(*handle as *mut _) } != 0 || first {
+        return None;
+    }
+    let mut values = [0; PAGING.len()];
+    for (value, &counter) in values.iter_mut().zip(counters) {
+        let mut out = PDH_FMT_COUNTERVALUE::default();
+        // SAFETY: a counter of the query, into our own variable.
+        let failed = unsafe {
+            PdhGetFormattedCounterValue(
+                counter as *mut _,
+                PDH_FMT_DOUBLE,
+                std::ptr::null_mut(),
+                &mut out,
+            )
+        } != 0;
+        if failed {
+            return None;
+        }
+        // SAFETY: asked as a double.
+        *value = unsafe { out.Anonymous.doubleValue }.max(0.0) as u64;
+    }
+    Some(values)
 }
 
 /// Which of [`Map::bands`] an address falls in.
@@ -133,6 +210,7 @@ pub(super) fn walk() -> Map {
     }
     map.largest = biggest(by_allocation, 6);
     map.host = host_memory();
+    map.paging = paging();
     map
 }
 
@@ -166,11 +244,23 @@ fn line(map: &Map, took: Duration) -> String {
         .iter()
         .map(|&(bytes, at)| format!("{} MiB at {at:#x}", mib(bytes)))
         .collect();
+    let paging = map.paging.map_or_else(
+        || "not known yet".to_owned(),
+        |[reads, input, output, transition, zero, modified, standby]| {
+            format!(
+                "{reads} hard fault reads a second ({input} pages in), {output} pages out, \
+                 {transition} transition faults, {zero} demand-zero faults; modified list {} \
+                 MiB, standby {} MiB",
+                mib(modified),
+                mib(standby)
+            )
+        },
+    );
     format!(
         "memory map: committed private {} MiB (write-combined {}; below 4 GiB {}, below 1 TiB {}, \
          above {}), mapped {} MiB, images {} MiB, write-combined {} MiB, in {} regions; host RAM \
-         available {} of {} MiB, committed {} of {} MiB; biggest private not write-combined: {}; \
-         walked in {} ms",
+         available {} of {} MiB, committed {} of {} MiB; host paging: {paging}; biggest private \
+         not write-combined: {}; walked in {} ms",
         mib(map.private),
         mib(map.private_combined),
         mib(map.bands[0]),
@@ -259,5 +349,21 @@ mod tests {
         assert!(!map.largest.is_empty());
         assert!(map.host[1] > 0 && map.host[0] <= map.host[1], "{map:?}");
         assert!(line(&map, Duration::ZERO).starts_with("memory map: committed private"));
+    }
+
+    #[test]
+    fn the_hosts_paging_counters_answer_from_the_second_look() {
+        let _ = paging();
+        std::thread::sleep(Duration::from_millis(1100));
+        let counted = paging().expect("the paging counters answer");
+        let map = Map {
+            paging: Some(counted),
+            ..Map::default()
+        };
+        assert!(
+            line(&map, Duration::ZERO).contains(" MiB, standby "),
+            "{}",
+            line(&map, Duration::ZERO)
+        );
     }
 }
