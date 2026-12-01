@@ -5186,21 +5186,25 @@ pub(crate) fn card_summary() -> Option<String> {
 
 /// Whether copies in the card's memory keep their CPU side in plain host
 /// heap memory ([`CardCpu::Cpu`]) instead of a D3D12 system-memory buffer
-/// (ported from vix0e0e/VIctory-LITE, GPL-3.0, `card_cpu_heap_ok`): only
-/// with `XTP_CARD_CPU_HEAP=1`. A heap stays out of WDDM's shared memory
-/// ([`crate::host::pressure`]), but a host short of RAM trims its pages,
-/// and refreshes fault on them: world sessions refreshed at 0.3 to 0.7
-/// GB/s into heap CPU sides, about 3 GB/s into D3D12 buffers (resident
-/// while the GPU may use them), with the shared segment at 36 %.
+/// (ported from vix0e0e/VIctory-LITE, GPL-3.0, `card_cpu_heap_ok`): unless
+/// `XTP_CARD_CPU_HEAP=0` (under test, only with `1`). A heap stays out of
+/// WDDM's shared memory, which stays in RAM while the GPU may use it: on a
+/// 16 GiB host short of RAM, a world session ran at 2.1 fps median against
+/// 1.3 with D3D12 buffers, its worst frame 3.4 s against 28 s, refreshing
+/// into the heaps at about 1 GB/s.
 fn card_cpu_heap_ok() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| card_cpu_heap_for(std::env::var_os("XTP_CARD_CPU_HEAP").as_deref()))
 }
 
-/// [`card_cpu_heap_ok`] for `XTP_CARD_CPU_HEAP`'s value: on only when it
-/// says `1`.
+/// [`card_cpu_heap_ok`] for `XTP_CARD_CPU_HEAP`'s value: `1` on, `0` off,
+/// else on (off under test).
 fn card_cpu_heap_for(text: Option<&std::ffi::OsStr>) -> bool {
-    text.is_some_and(|v| v == "1")
+    match text.and_then(std::ffi::OsStr::to_str) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !cfg!(test),
+    }
 }
 
 /// The card side of a copy of `size` bytes, its CPU side's bytes' pointer,
