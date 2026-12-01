@@ -5220,7 +5220,7 @@ fn is_polled(
 /// setting keeping the single-threaded paths. The pool itself still runs a
 /// lone item or a nested call on the calling thread
 /// ([`crate::workers::each_wide`]), so a parallel default cannot nest.
-fn prepared_wide() -> bool {
+pub(crate) fn prepared_wide() -> bool {
     static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WIDE.get_or_init(|| prepared_wide_enabled(std::env::var("XTP_WIDE").ok().as_deref()))
 }
@@ -5643,18 +5643,41 @@ impl Batch<'_> {
         }
         let _texture = Phase::Textures.enter();
         crate::texture::net_walk();
-        if self.scratch.texture_runs.len() == 1 {
-            self.work.texture_bytes += self.scratch.texture_runs[0].refresh_no_net(|| ()) as u64;
-            self.scratch.texture_runs.clear();
-            drop(_texture);
-            for decide in decisions.drain(..) {
-                decide();
+        let polled = if crate::texture::guards_enabled() {
+            let poll_pages = &mut self.scratch.poll_pages;
+            poll_pages.clear();
+            poll_pages.extend(
+                self.scratch
+                    .texture_runs
+                    .iter()
+                    .filter(|s| !s.is_host_owned())
+                    .map(|s| {
+                        let (from, to) = s.range();
+                        (from / crate::watch::PAGE, to.div_ceil(crate::watch::PAGE))
+                    }),
+            );
+            if poll_pages.is_empty() {
+                None
+            } else {
+                Some(crate::watch::poll_merged_classified(poll_pages))
             }
-            return;
-        }
+        } else {
+            None
+        };
+        let classify = |staging: &crate::texture::Staging| match &polled {
+            Some(p) => {
+                let (from, to) = staging.range();
+                p.classify(from, to)
+            }
+            None => crate::watch::PollKind::Fallback,
+        };
         let dirty = &mut self.scratch.texture_runs;
-        dirty.retain(|staging| !staging.try_finish_clean());
-        if !dirty.is_empty() {
+        dirty.retain(|staging| !staging.try_finish_clean_polled(classify(staging)));
+        if dirty.len() == 1 {
+            let kind = classify(&dirty[0]);
+            self.work.texture_bytes += dirty[0].refresh_polled(kind, || ()) as u64;
+            dirty.clear();
+        } else if !dirty.is_empty() {
             if dirty.len() > 2 {
                 dirty.sort_unstable_by_key(|a| std::cmp::Reverse(a.layout_size()));
             }
@@ -5662,7 +5685,8 @@ impl Batch<'_> {
             crate::workers::each_wide(dirty.len(), &|i| {
                 // Submission is serialized. The earlier staging users and
                 // writers were ruled out before this run was queued.
-                bytes.fetch_add(dirty[i].refresh_no_net(|| ()), Ordering::Relaxed);
+                let kind = classify(&dirty[i]);
+                bytes.fetch_add(dirty[i].refresh_polled(kind, || ()), Ordering::Relaxed);
             });
             self.work.texture_bytes += bytes.into_inner() as u64;
             dirty.clear();

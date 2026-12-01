@@ -3951,7 +3951,7 @@ fn read_title(dst: *mut u8, src: usize, len: usize) -> usize {
 /// which case all of `dst` is initialized; returns `false` if any page could
 /// not be read or user-mode plain reads are disabled (`!plain()`).
 pub(crate) fn read_title_all(dst: &mut [std::mem::MaybeUninit<u8>], src: usize) -> bool {
-    read_title_all_with(dst, src, crate::workers::wide())
+    read_title_all_with(dst, src, crate::host::prepared_wide())
 }
 
 /// [`read_title_all`] with explicit worker-pool selection (`wide`). When

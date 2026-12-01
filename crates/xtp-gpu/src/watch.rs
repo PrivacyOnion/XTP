@@ -264,6 +264,63 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<u64> {
     with_writes(start, end, guarded, |now| now)
 }
 
+/// Classification of a `[start, end)` title memory range from a batched
+/// [`poll_merged_classified`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PollKind {
+    /// Every page in the range was polled via `GetWriteWatch` at stamp `now`.
+    Watched(u64),
+    /// Every page in the range was polled via section guards at stamp `now`.
+    Guarded(u64),
+    /// The range was unwatched, mixed across watched/guarded, or not polled.
+    Fallback,
+}
+
+/// Result of [`poll_merged_classified`]: stamp `now`, plus sorted, coalesced
+/// page ranges partitioned into write-watched, guarded-view, and unwatched.
+#[derive(Default)]
+pub(crate) struct PolledPages {
+    pub(crate) now: u64,
+    watched: Vec<(usize, usize)>,
+    guarded: Vec<(usize, usize)>,
+    pub(crate) unwatched: Vec<(usize, usize)>,
+}
+
+impl PolledPages {
+    /// Returns how `[start, end)` was polled in this batch.
+    pub(crate) fn classify(&self, start: usize, end: usize) -> PollKind {
+        if self.now == 0 || start >= end {
+            return PollKind::Fallback;
+        }
+        let first = start / PAGE;
+        let last = end.div_ceil(PAGE);
+        if covers_pages(&self.watched, first, last) {
+            PollKind::Watched(self.now)
+        } else if covers_pages(&self.guarded, first, last) {
+            PollKind::Guarded(self.now)
+        } else {
+            PollKind::Fallback
+        }
+    }
+}
+
+fn covers_pages(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let i = ranges.partition_point(|&(_, e)| e <= first);
+    ranges.get(i).is_some_and(|&(a, b)| a <= first && last <= b)
+}
+
+fn coalesce_pages(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next.0 <= prev.1 {
+            prev.1 = prev.1.max(next.1);
+            true
+        } else {
+            false
+        }
+    });
+}
+
 /// Polls write-watching and section guards across `ranges` (each a half-open
 /// `PAGE`-indexed range `(first_page, last_page)`) under a single `JOURNAL`
 /// lock after sorting and coalescing overlapping or adjacent ranges.
@@ -273,21 +330,24 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<u64> {
 /// holds sorted, coalesced page ranges that neither `GetWriteWatch` nor
 /// `guard` could answer for (caller should fall back to `Shadow::update`).
 pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)>) {
+    let polled = poll_merged_classified(ranges);
+    (polled.now, polled.unwatched)
+}
+
+/// Like [`poll_merged`], also retaining which coalesced page spans were
+/// answered by `GetWriteWatch` (`watched`) versus section guards (`guarded`)
+/// so callers such as texture batches can skip per-resource `watch::writes`
+/// calls.
+pub(crate) fn poll_merged_classified(ranges: &[(usize, usize)]) -> PolledPages {
     let mut todo: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
     if todo.is_empty() {
-        return (0, Vec::new());
+        return PolledPages::default();
     }
     let _watch = crate::host::preparation::Phase::Watch.enter();
-    todo.sort_unstable();
-    todo.dedup_by(|next, prev| {
-        if next.0 <= prev.1 {
-            prev.1 = prev.1.max(next.1);
-            true
-        } else {
-            false
-        }
-    });
+    coalesce_pages(&mut todo);
 
+    let mut watched = Vec::new();
+    let mut guarded = Vec::new();
     let (now, mut unwatched) = {
         let mut guard_lock = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
         let j = &mut *guard_lock;
@@ -320,13 +380,16 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                 if k < b {
                     stack.push((k, b));
                 }
-                if !ask_guard(a, k, &mut runs) {
+                if ask_guard(a, k, &mut runs) {
+                    guarded.push((a, k));
+                } else {
                     unwatched.push((a, k));
                 }
                 continue;
             }
             if let Some(count) = j.poll(a..b) {
                 j.dirty.extend(j.found[..count].iter().map(|&at| at / PAGE));
+                watched.push((a, b));
                 continue;
             }
             let Some(info) = query_region(a) else {
@@ -358,7 +421,9 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                 if seg_end < b {
                     stack.push((seg_end, b));
                 }
-                if !ask_guard(a, seg_end, &mut runs) {
+                if ask_guard(a, seg_end, &mut runs) {
+                    guarded.push((a, seg_end));
+                } else {
                     unwatched.push((a, seg_end));
                 }
             } else if info.mem_type == MEM_PRIVATE && info.alloc_base != 0 {
@@ -382,6 +447,7 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
                         && let Some(count) = j.poll(a..alloc_end)
                     {
                         j.dirty.extend(j.found[..count].iter().map(|&at| at / PAGE));
+                        watched.push((a, alloc_end));
                     } else {
                         unwatched.push((a, alloc_end));
                     }
@@ -420,16 +486,15 @@ pub(crate) fn poll_merged(ranges: &[(usize, usize)]) -> (u64, Vec<(usize, usize)
         (now, unwatched_out)
     };
 
-    unwatched.sort_unstable();
-    unwatched.dedup_by(|next, prev| {
-        if next.0 <= prev.1 {
-            prev.1 = prev.1.max(next.1);
-            true
-        } else {
-            false
-        }
-    });
-    (now, unwatched)
+    coalesce_pages(&mut watched);
+    coalesce_pages(&mut guarded);
+    coalesce_pages(&mut unwatched);
+    PolledPages {
+        now,
+        watched,
+        guarded,
+        unwatched,
+    }
 }
 
 fn with_writes<T>(
@@ -4683,6 +4748,66 @@ pub(crate) mod tests {
                 Value: at as *mut _,
             });
             windows_sys::Win32::Foundation::CloseHandle(sec);
+        }
+    }
+
+    /// `poll_merged_classified` separates write-watched, guarded section-view,
+    /// and plain private ranges in one batch poll.
+    #[test]
+    fn poll_merged_classified_distinguishes_watched_guarded_and_plain() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+            UnmapViewOfFile, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let _serial = serial();
+        let sec = section(2);
+        let view = view_of(sec, 2);
+        // SAFETY: private test allocations owned by this test.
+        let watched = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        // SAFETY: plain private allocation without write-watch.
+        let plain = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert!(watched != 0 && plain != 0);
+
+        let polled = poll_merged_classified(&[
+            (watched / PAGE, watched / PAGE + 2),
+            (view / PAGE, view / PAGE + 2),
+            (plain / PAGE, plain / PAGE + 1),
+        ]);
+        assert!(polled.now > 0);
+        assert_eq!(
+            polled.classify(watched, watched + 2 * PAGE),
+            PollKind::Watched(polled.now)
+        );
+        assert_eq!(
+            polled.classify(view, view + 2 * PAGE),
+            PollKind::Guarded(polled.now)
+        );
+        assert_eq!(polled.classify(plain, plain + PAGE), PollKind::Fallback);
+
+        title_memory_remapped(view, 2 * BLOCK);
+        // SAFETY: allocations owned by this test.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: view as *mut _,
+            });
+            windows_sys::Win32::Foundation::CloseHandle(sec);
+            VirtualFree(watched as *mut _, 0, MEM_RELEASE);
+            VirtualFree(plain as *mut _, 0, MEM_RELEASE);
         }
     }
 }

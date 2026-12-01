@@ -199,6 +199,9 @@ pub(crate) struct Staging {
     incomplete: AtomicBool,
     /// Its tiles were given back and not mapped again since.
     evicted: AtomicBool,
+    /// Every unit of `tiles` was committed and mapped at the last `map_units`:
+    /// a clean guarded check skips `committed_parts` (`VirtualQuery`).
+    all_units_filled: AtomicBool,
     /// [`SWEEPS`] and [`ASKS`] when a pass last asked about it
     /// ([`memory_change`]): a texture a shader may pick by index is asked
     /// about once a lap of the pass's checks.
@@ -1823,6 +1826,13 @@ fn guards() -> bool {
     guard_mode() != GuardMode::Off
 }
 
+/// Exposed for submission-time batched polling (`host.rs`): when texture
+/// guards are disabled (`XTP_TEXTURE_GUARDS=0`), texture batches must not
+/// install section guards through `watch::poll_merged_classified`.
+pub(crate) fn guards_enabled() -> bool {
+    guards()
+}
+
 /// Whether every check the guards find clean is hashed too
 /// (`XTP_TEXTURE_GUARDS=verify`, diagnostics).
 fn verify_guards() -> bool {
@@ -2625,6 +2635,7 @@ impl Staging {
         // memory fills.
         *self.copied.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.incomplete.store(true, Ordering::Release);
+        self.all_units_filled.store(false, Ordering::Release);
         self.evicted.store(true, Ordering::Relaxed);
         self.force.store(true, Ordering::Release);
         Some(bytes)
@@ -2654,13 +2665,18 @@ impl Staging {
     /// left: the texture is incomplete until they are mapped. Before,
     /// every host copy held memory for its whole mip chain: xcl #258 found
     /// 1.3 GB of title memory behind 22,000 host textures of 7.9 GB.
-    fn map_units(&self) {
+    fn map_units(&self, pre_parts: Option<&[(usize, usize)]>) {
         let (Some(tiles), Some(host)) = (self.tiles(), host()) else {
             return;
         };
-        let wanted = self.filled_units(&tiles);
+        let wanted = match pre_parts {
+            Some(parts) => self.units_in(&tiles, parts),
+            None => self.filled_units(&tiles),
+        };
         let done = tiles.map(host, &wanted);
+        let all_filled = done.short == 0 && !wanted.is_empty() && wanted.iter().all(|&w| w);
         self.incomplete.store(done.short > 0, Ordering::Release);
+        self.all_units_filled.store(all_filled, Ordering::Release);
         if done.added > 0 && self.evicted.swap(false, Ordering::Relaxed) {
             EVICTED[2].fetch_add(1, Ordering::Relaxed);
         }
@@ -2730,18 +2746,19 @@ impl Staging {
         }
         let asked = self.last.lock().unwrap_or_else(|e| e.into_inner()).asked;
         let (start, end) = self.range();
-        let since = || {
-            if self.written_since(asked) {
+        let since = |guarded: bool| {
+            let mut parts = None;
+            if self.written_since_with(asked, guarded, &mut parts) {
                 Change::Yes
             } else {
                 Change::No
             }
         };
         if crate::watch::writes(start, end, false).is_some() {
-            return since();
+            return since(false);
         }
         if guards() && crate::watch::writes(start, end, true).is_some() {
-            let change = since();
+            let change = since(true);
             if change == Change::Yes {
                 return change;
             }
@@ -2765,24 +2782,39 @@ impl Staging {
     /// fills counts as a write (its check maps or unmaps them); memory with
     /// nothing committed tells none (its check has nothing to read). Any
     /// other texture waits for all of its memory, as its check does.
-    fn written_since(&self, asked: u64) -> bool {
+    ///
+    /// When `guarded` is true and every unit was filled at the last mapping
+    /// (`all_units_filled`), a clean guard stamp (`!watch::changed_since`)
+    /// proves every block remained committed and untouched in `g.clean`,
+    /// avoiding a `VirtualQuery` walk on clean steady-state checks. Otherwise
+    /// `committed_parts` is cached in `parts` for reuse by `snapshot` and
+    /// `map_units`.
+    fn written_since_with(
+        &self,
+        asked: u64,
+        guarded: bool,
+        parts: &mut Option<Vec<(usize, usize)>>,
+    ) -> bool {
         let (start, end) = self.range();
         let whole = || crate::watch::changed_since(start, end, asked);
         let Some(tiles) = self.tiles() else {
             return whole();
         };
-        let parts = committed_parts(self.memory, end - start);
-        if parts.as_slice() == [(0, end - start)] {
-            return whole();
-        }
-        if parts.is_empty() {
+        if guarded && self.all_units_filled.load(Ordering::Acquire) && !whole() {
             return false;
         }
-        let filled = self.units_in(&tiles, &parts);
+        let committed = parts.get_or_insert_with(|| committed_parts(self.memory, end - start));
+        if committed.as_slice() == [(0, end - start)] {
+            return whole();
+        }
+        if committed.is_empty() {
+            return false;
+        }
+        let filled = self.units_in(&tiles, committed);
         if *self.wanted.lock().unwrap_or_else(|e| e.into_inner()) != filled {
             return true;
         }
-        parts
+        committed
             .iter()
             .any(|&(a, b)| crate::watch::changed_since(start + a, start + b, asked))
     }
@@ -2853,11 +2885,27 @@ impl Staging {
     /// [`Staging::refresh`] when the caller has already run [`net_walk`]
     /// for the current batch.
     pub(crate) fn refresh_no_net(&self, before_write: impl FnOnce()) -> usize {
+        self.refresh_polled(crate::watch::PollKind::Fallback, before_write)
+    }
+
+    /// [`Staging::refresh_no_net`] reusing a batched [`crate::watch::PollKind`]
+    /// from `watch::poll_merged_classified` so worker threads do not repeat
+    /// `watch::writes` calls or contend on `JOURNAL`/`GUARDS`.
+    pub(crate) fn refresh_polled(
+        &self,
+        poll: crate::watch::PollKind,
+        before_write: impl FnOnce(),
+    ) -> usize {
         if self.host_owned.load(Ordering::Relaxed) {
             0
         } else {
-            self.refresh_now(before_write)
+            self.refresh_now_polled(poll, before_write)
         }
+    }
+
+    /// Whether a GPU write into its texture was submitted.
+    pub(crate) fn is_host_owned(&self) -> bool {
+        self.host_owned.load(Ordering::Relaxed)
     }
 
     /// Title layout bytes read when refreshing this texture.
@@ -2866,8 +2914,10 @@ impl Staging {
     }
 
     /// Finishes `self` early if it is host-owned or already clean under the
-    /// write watch or guards (without taking a snapshot or hashing).
-    pub(crate) fn try_finish_clean(&self) -> bool {
+    /// write watch or guards (without taking a snapshot or hashing), using a
+    /// batched [`crate::watch::PollKind`] from `watch::poll_merged_classified`
+    /// when available.
+    pub(crate) fn try_finish_clean_polled(&self, poll: crate::watch::PollKind) -> bool {
         if self.host_owned.load(Ordering::Relaxed) {
             return true;
         }
@@ -2880,8 +2930,34 @@ impl Staging {
         }
         let size = self.layout.size as usize;
         let start = self.memory as usize;
+        let mut parts = None;
+        match poll {
+            crate::watch::PollKind::Watched(_) => {
+                if !self.written_since_with(last.asked, false, &mut parts) {
+                    self.note_check(&mut last);
+                    return true;
+                }
+                return false;
+            }
+            crate::watch::PollKind::Guarded(now) => {
+                if guards()
+                    && !verify_guards()
+                    && !self.suspect.load(Ordering::Relaxed)
+                    && !self.written_since_with(last.asked, true, &mut parts)
+                {
+                    last.asked = now;
+                    sampled_set(&self.sampled, &SAMPLED);
+                    self.note_check(&mut last);
+                    #[cfg(feature = "diagnostics")]
+                    self.seen.clean.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                return false;
+            }
+            crate::watch::PollKind::Fallback => {}
+        }
         if crate::watch::writes(start, start + size, false).is_some() {
-            if !self.written_since(last.asked) {
+            if !self.written_since_with(last.asked, false, &mut parts) {
                 self.note_check(&mut last);
                 return true;
             }
@@ -2891,7 +2967,7 @@ impl Staging {
             && !verify_guards()
             && !self.suspect.load(Ordering::Relaxed)
             && let Some(now) = crate::watch::writes(start, start + size, true)
-            && !self.written_since(last.asked)
+            && !self.written_since_with(last.asked, true, &mut parts)
         {
             last.asked = now;
             sampled_set(&self.sampled, &SAMPLED);
@@ -2916,12 +2992,16 @@ impl Staging {
     }
 
     /// Returns the bytes of title memory read.
-    fn refresh_now(&self, before_write: impl FnOnce()) -> usize {
+    fn refresh_now_polled(
+        &self,
+        poll: crate::watch::PollKind,
+        before_write: impl FnOnce(),
+    ) -> usize {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         // A blank buffer a copy is due from (`upload`): detiled whatever the
         // memory's checks say, as at its first check.
         let forced = self.force.swap(false, Ordering::AcqRel);
-        self.check(&mut last, forced, before_write)
+        self.check_polled(&mut last, forced, poll, before_write)
     }
 
     /// When a copy no predicate decides is recorded ([`upload`]): detiles
@@ -2940,25 +3020,40 @@ impl Staging {
         if self.host_owned.load(Ordering::Relaxed) {
             return false;
         }
-        self.check(&mut last, true, || ());
+        self.check_polled(&mut last, true, crate::watch::PollKind::Fallback, || ());
         !self.blank.load(Ordering::Acquire)
     }
 
-    /// [`Staging::refresh_now`] under the lock of `last`; `forced`: the
+    /// [`Staging::refresh_now_polled`] under the lock of `last`; `forced`: the
     /// memory is detiled whatever the write watch, the guards or the hash
     /// say, if it can be read. What tells a change is left as it was when
     /// nothing is detiled: the memory not mapped, or no staging buffer to be
     /// had. Before, a forced check forgot it, and the next one read the
     /// memory whatever it said.
-    fn check(&self, last: &mut Last, forced: bool, before_write: impl FnOnce()) -> usize {
+    fn check_polled(
+        &self,
+        last: &mut Last,
+        forced: bool,
+        poll: crate::watch::PollKind,
+        before_write: impl FnOnce(),
+    ) -> usize {
         let size = self.layout.size as usize;
         let start = self.memory as usize;
         self.note_check(last);
-        if let Some(now) = crate::watch::writes(start, start + size, false) {
-            if !forced && last.asked != 0 && !self.written_since(last.asked) {
+        let mut cached_parts: Option<Vec<(usize, usize)>> = None;
+        let watched_now = match poll {
+            crate::watch::PollKind::Watched(now) => Some(now),
+            crate::watch::PollKind::Guarded(_) => None,
+            crate::watch::PollKind::Fallback => crate::watch::writes(start, start + size, false),
+        };
+        if let Some(now) = watched_now {
+            if !forced
+                && last.asked != 0
+                && !self.written_since_with(last.asked, false, &mut cached_parts)
+            {
                 return 0;
             }
-            let Some(read) = self.snapshot(size) else {
+            let Some((read, parts)) = self.snapshot_with_parts(size, cached_parts) else {
                 // Not mapped (streamed out): nothing to detile, the host
                 // copy keeps its texels until a write tells new bytes.
                 // Before, the write watch, which answers for a reservation
@@ -2974,7 +3069,7 @@ impl Staging {
             }
             last.asked = now;
             self.before_write(before_write);
-            self.detile(&read);
+            self.detile_with_parts(&read, parts.as_deref());
             #[cfg(feature = "diagnostics")]
             census::detiled(&mut last.detiled, blake3::hash(&read));
             give_room(read);
@@ -2992,10 +3087,19 @@ impl Staging {
         // changed), or found the memory clean though the safety net suspects
         // it or `verify` asks (a change is then one they missed).
         let (mut reported, mut unseen) = (false, false);
-        if guards()
-            && let Some(now) = crate::watch::writes(start, start + size, true)
-        {
-            let clean = !forced && last.asked != 0 && !self.written_since(last.asked);
+        let guarded_now = if guards() {
+            match poll {
+                crate::watch::PollKind::Guarded(now) => Some(now),
+                crate::watch::PollKind::Watched(_) => None,
+                crate::watch::PollKind::Fallback => crate::watch::writes(start, start + size, true),
+            }
+        } else {
+            None
+        };
+        if let Some(now) = guarded_now {
+            let clean = !forced
+                && last.asked != 0
+                && !self.written_since_with(last.asked, true, &mut cached_parts);
             last.asked = now;
             // A write they report is hashed below anyway.
             let suspect = self.suspect.swap(false, Ordering::Relaxed);
@@ -3016,9 +3120,16 @@ impl Staging {
         }
         // A reserved host copy takes the units whose memory is committed
         // (`map_units`): a texture streaming in shows the mips it has. Any
-        // other waits for all of it.
-        let whole = committed(self.memory, size);
-        if !whole && !(self.tiles.is_some() && any_committed(self.memory, size)) {
+        // other waits for all of it. Reuse `committed_parts` across the check,
+        // snapshot and `map_units` instead of repeating `VirtualQuery` walks.
+        let (whole, any) = if self.tiles.is_some() {
+            let parts = cached_parts.get_or_insert_with(|| committed_parts(self.memory, size));
+            (parts.as_slice() == [(0, size)], !parts.is_empty())
+        } else {
+            let w = committed(self.memory, size);
+            (w, w)
+        };
+        if !whole && !(self.tiles.is_some() && any) {
             #[cfg(feature = "diagnostics")]
             tracing::debug!(
                 memory = ?self.memory,
@@ -3041,7 +3152,7 @@ impl Staging {
         // Hashed and detiled from one snapshot (module doc), taken through
         // the kernel, which tells pages unmapped since the check above. The
         // room is shared, and not held during the wait.
-        let Some(snapshot) = self.snapshot(size) else {
+        let Some((snapshot, parts)) = self.snapshot_with_parts(size, cached_parts) else {
             return 0;
         };
         let hash = self.hash(&snapshot);
@@ -3051,7 +3162,7 @@ impl Staging {
                 self.missed(size);
             }
             self.before_write(before_write);
-            self.detile(&snapshot);
+            self.detile_with_parts(&snapshot, parts.as_deref());
             self.written.fetch_add(1, Ordering::Release);
             #[cfg(feature = "diagnostics")]
             {
@@ -3066,7 +3177,7 @@ impl Staging {
 
     /// The texture's memory, `size` bytes of it, read into this thread's
     /// snapshot room ([`take_room`]): first via fast user-mode reads
-    /// (`shadow::read_title_all`), falling back to the kernel's copy
+    /// (`shadow::read_title_all_with`), falling back to the kernel's copy
     /// (`host::read_into_uninit`, which pins pending copy-backs when
     /// `readmap` is enabled), and finally to a zero-filled sparse read for a
     /// reserved host copy when at least one unit of its tiles is completely
@@ -3083,10 +3194,16 @@ impl Staging {
     // Attribution: addresses sparse hole read digest preservation from
     // TaynanGT/Vice-Tay commit 26aeded1 (GPL-3.0-or-later) using committed
     // range/unit coverage rather than zero-content filtering.
-    fn snapshot(&self, size: usize) -> Option<Vec<u8>> {
+    fn snapshot_with_parts(
+        &self,
+        size: usize,
+        pre_parts: Option<Parts>,
+    ) -> Option<(Vec<u8>, Option<Parts>)> {
         let mut room = take_room(size);
         let tiles = self.tiles();
-        let committed = tiles.as_ref().map(|_| committed_parts(self.memory, size));
+        let committed = tiles
+            .as_ref()
+            .map(|_| pre_parts.unwrap_or_else(|| committed_parts(self.memory, size)));
         let whole = committed
             .as_ref()
             .is_none_or(|parts| parts.as_slice() == [(0, size)]);
@@ -3102,13 +3219,13 @@ impl Staging {
             // SAFETY: `read_title_all` returned `true`, so every byte of
             // `dst[..size]` was written cleanly.
             unsafe { room.set_len(size) };
-            return Some(room);
+            return Some((room, committed));
         }
         if whole && crate::host::read_into_uninit(self.memory, dst) {
             // SAFETY: `read_into_uninit` returned `true`, so all `size` bytes
             // of `dst[..size]` were transferred cleanly.
             unsafe { room.set_len(size) };
-            return Some(room);
+            return Some((room, committed));
         }
         if let (Some(tiles), Some(committed)) = (tiles, committed)
             && !committed.is_empty()
@@ -3127,7 +3244,7 @@ impl Staging {
                 parts.extend(read.into_iter().map(|(a, b)| (start + a, start + b)));
             }
             if !parts.is_empty() && self.units_in(&tiles, &parts).into_iter().any(|u| u) {
-                return Some(room);
+                return Some((room, Some(committed)));
             }
         }
         // Nothing was read: the memory is not resident (streamed out)
@@ -3135,6 +3252,11 @@ impl Staging {
         // the room sized for it is dropped rather than kept (#177).
         drop(room);
         None
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self, size: usize) -> Option<Vec<u8>> {
+        self.snapshot_with_parts(size, None).map(|(room, _)| room)
     }
 
     /// Before a detiling: its staging buffer, made again if it was released
@@ -3202,15 +3324,20 @@ impl Staging {
         due
     }
 
+    #[cfg(test)]
+    fn detile(&self, tiled: &[u8]) {
+        self.detile_with_parts(tiled, None);
+    }
+
     /// Detiles `tiled` (the texture's memory) into the staging buffer, which
     /// is not blank from then on (a subresource that could not be detiled
     /// stays as it was, as before buffers were released).
-    fn detile(&self, tiled: &[u8]) {
+    fn detile_with_parts(&self, tiled: &[u8], pre_parts: Option<&[(usize, usize)]>) {
         // A list holding this state holds the buffer: there is one.
         let Some(data) = self.mapped() else {
             return;
         };
-        self.map_units();
+        self.map_units(pre_parts);
         match self.convert {
             Some(convert) => self.detile_converted(tiled, convert, data),
             None => self.detile_plain(tiled, data),
@@ -3221,7 +3348,8 @@ impl Staging {
     /// [`Staging::detile`] into `data`, the mapped staging buffer, in the
     /// host format.
     fn detile_plain(&self, tiled: &[u8], data: *mut u8) {
-        self.detile_plain_with(tiled, data, crate::workers::wide());
+        let wide = crate::host::prepared_wide() && !crate::workers::in_wide();
+        self.detile_plain_with(tiled, data, wide);
     }
 
     /// [`Staging::detile_plain`] with explicit worker-pool selection (`wide`).
@@ -3421,7 +3549,8 @@ impl Staging {
     /// detiled into host RAM, converted row by row into cached host RAM, and
     /// copied sequentially into `data`, the mapped staging buffer.
     fn detile_converted(&self, tiled: &[u8], convert: Convert, data: *mut u8) {
-        self.detile_converted_with(tiled, convert, data, crate::workers::wide());
+        let wide = crate::host::prepared_wide() && !crate::workers::in_wide();
+        self.detile_converted_with(tiled, convert, data, wide);
     }
 
     /// [`Staging::detile_converted`] with explicit worker-pool selection (`wide`).
@@ -3465,9 +3594,12 @@ impl Staging {
     }
 }
 
+/// Committed `(start, end)` byte offset ranges within a texture's memory.
+type Parts = Vec<(usize, usize)>;
+
 /// The committed parts of `[at, at + len)`, as offsets from `at` (start,
 /// end), neighbours merged.
-fn committed_parts(at: *const u8, len: usize) -> Vec<(usize, usize)> {
+fn committed_parts(at: *const u8, len: usize) -> Parts {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let base = at as usize;
     let end = base.saturating_add(len);
@@ -3695,6 +3827,7 @@ fn staging_within(
         wanted: Mutex::new(Vec::new()),
         incomplete: AtomicBool::new(false),
         evicted: AtomicBool::new(false),
+        all_units_filled: AtomicBool::new(false),
         asked: AtomicU64::new(SWEEPS.load(Ordering::Relaxed)),
         asked_at: AtomicU64::new(ASKS.load(Ordering::Relaxed)),
         looked: AtomicBool::new(false),
@@ -4624,6 +4757,78 @@ pub(crate) mod tests {
         type Release = extern "system" fn(This) -> u32;
         assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
         crate::watch::title_memory_remapped(view, LEN);
+        let _ = other;
+    }
+
+    /// Batched `watch::poll_merged_classified` feeds `try_finish_clean_polled`
+    /// and `refresh_polled` so unchanged guarded textures finish without
+    /// hashing and modified ones re-detile cleanly.
+    #[test]
+    fn batched_polled_refresh_skips_clean_and_updates_dirty_guarded_textures() {
+        let test =
+            "texture::tests::batched_polled_refresh_skips_clean_and_updates_dirty_guarded_textures";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let _host = gpu.host();
+        if !guards() || verify_guards() {
+            return;
+        }
+        let _serial = crate::watch::tests::serial();
+        const BLOCK: usize = crate::watch::PAGE;
+        let (view, other) = section_views(2 * BLOCK);
+        let (r0, t0) = square_texture_in(view, 16);
+        let (r1, t1) = square_texture_in(view + BLOCK, 16);
+        let s0 = staging(r0, t0).unwrap();
+        let s1 = staging(r1, t1).unwrap();
+        // SAFETY: both blocks lie in the section view owned by this test.
+        unsafe {
+            (view as *mut u8).write_bytes(0x11, s0.layout.size as usize);
+            ((view + BLOCK) as *mut u8).write_bytes(0x22, s1.layout.size as usize);
+        }
+        let poll_both = || {
+            let r = [s0.range(), s1.range()];
+            let pages = [
+                (r[0].0 / BLOCK, r[0].1.div_ceil(BLOCK)),
+                (r[1].0 / BLOCK, r[1].1.div_ceil(BLOCK)),
+            ];
+            crate::watch::poll_merged_classified(&pages)
+        };
+
+        // First batch poll: both new, both detile once.
+        let p = poll_both();
+        let k0 = p.classify(s0.range().0, s0.range().1);
+        let k1 = p.classify(s1.range().0, s1.range().1);
+        assert!(matches!(k0, crate::watch::PollKind::Guarded(_)));
+        assert!(matches!(k1, crate::watch::PollKind::Guarded(_)));
+        assert!(!s0.try_finish_clean_polled(k0));
+        assert!(!s1.try_finish_clean_polled(k1));
+        assert!(s0.refresh_polled(k0, || ()) > 0);
+        assert!(s1.refresh_polled(k1, || ()) > 0);
+        assert_eq!((hashes(&s0), hashes(&s1)), (1, 1));
+
+        // Second batch poll with no writes: both finish clean, zero hashes.
+        let p = poll_both();
+        assert!(s0.try_finish_clean_polled(p.classify(s0.range().0, s0.range().1)));
+        assert!(s1.try_finish_clean_polled(p.classify(s1.range().0, s1.range().1)));
+        assert_eq!((hashes(&s0), hashes(&s1)), (1, 1));
+
+        // Write only texture 1: texture 0 finishes clean, texture 1 refreshes.
+        // SAFETY: second block in the section view.
+        unsafe { ((view + BLOCK) as *mut u8).write_bytes(0x33, s1.layout.size as usize) };
+        let p = poll_both();
+        let k0 = p.classify(s0.range().0, s0.range().1);
+        let k1 = p.classify(s1.range().0, s1.range().1);
+        assert!(s0.try_finish_clean_polled(k0));
+        assert!(!s1.try_finish_clean_polled(k1));
+        assert!(s1.refresh_polled(k1, || ()) > 0);
+        assert_eq!((hashes(&s0), hashes(&s1)), (1, 2));
+
+        drop((s0, s1));
+        type Release = extern "system" fn(This) -> u32;
+        assert_eq!(crate::object::slot::<Release>(r0, 0x10)(r0), 0);
+        assert_eq!(crate::object::slot::<Release>(r1, 0x10)(r1), 0);
+        crate::watch::title_memory_remapped(view, 2 * BLOCK);
         let _ = other;
     }
 
@@ -7402,6 +7607,7 @@ pub(crate) mod tests {
                 wanted: Mutex::new(Vec::new()),
                 incomplete: AtomicBool::new(false),
                 evicted: AtomicBool::new(false),
+                all_units_filled: AtomicBool::new(false),
                 asked: AtomicU64::new(0),
                 asked_at: AtomicU64::new(0),
                 looked: AtomicBool::new(false),
