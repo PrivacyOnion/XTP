@@ -262,10 +262,11 @@ fn small_writable_buffer(test: &str, writable_kb: &str) {
     });
 }
 
-/// With `XTP_CARD_LOOSE=1`, a window of loose title memory has its copy on
-/// the card: a pass reads a word the title wrote there, and what a shader
-/// writes into the window comes back to title memory. Without it, the
-/// window's copy is in system memory, with the same results.
+/// With `XTP_CARD_LOOSE=1` (the default outside tests), a window of loose
+/// title memory has its copy on the card: a pass reads a word the title
+/// wrote there, and what a shader writes into the window comes back to
+/// title memory. With `0`, the window's copy is in system memory, with the
+/// same results.
 #[test]
 fn a_window_has_its_copy_on_the_card_when_asked() {
     window_on_the_card(
@@ -275,9 +276,9 @@ fn a_window_has_its_copy_on_the_card_when_asked() {
 }
 
 #[test]
-fn a_window_has_its_copy_in_system_memory_by_default() {
+fn a_window_has_its_copy_in_system_memory_when_asked() {
     window_on_the_card(
-        "shadow::tests::gate::a_window_has_its_copy_in_system_memory_by_default",
+        "shadow::tests::gate::a_window_has_its_copy_in_system_memory_when_asked",
         false,
     );
 }

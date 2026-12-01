@@ -1,6 +1,6 @@
 //! Copies of loose title memory (windows, [`super::loose`]) in the card's
-//! memory, with `XTP_CARD_LOOSE=1`. Kept beside `crate::shadow`, whose size
-//! an asset policy checks.
+//! memory, unless `XTP_CARD_LOOSE=0`. Kept beside `crate::shadow`, whose
+//! size an asset policy checks.
 //!
 //! A window's copy in system memory is a D3D12 buffer of the system pool,
 //! in RAM while resident: in a world session the windows held about 650
@@ -8,7 +8,10 @@
 //! a copy's CPU side is a plain heap (`card_cpu_heap_ok`), which the system
 //! may page out, and it has no buffer for what the GPU writes until a
 //! submission writes it (`shadow_after`). Moving title buffers' copies'
-//! CPU sides to heaps took a world session from 1.1 to 2.0 fps median.
+//! CPU sides to heaps took a world session from 1.1 to 2.0 fps median. Two
+//! pairs of world sessions, windows on the card against in system memory:
+//! 399 against 481 and 442 against 1098 ms a frame median, the system pool
+//! at 768 MiB against 1536, no hang.
 
 use std::sync::OnceLock;
 
@@ -16,9 +19,14 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use super::Card;
 
-/// `XTP_CARD_LOOSE` as `value`: `1` on, anything else off.
+/// `XTP_CARD_LOOSE` as `value`: `0` off, `1` on, else on (off under test,
+/// as the copies of title buffers are off there unless asked).
 fn on_for(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    match value.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !cfg!(test),
+    }
 }
 
 /// Whether windows' copies go to the card ([`on_for`]), read once.
@@ -58,7 +66,7 @@ mod tests {
         assert!(on_for(Some("1")));
         assert!(on_for(Some(" 1 ")));
         assert!(!on_for(Some("0")));
-        assert!(!on_for(Some("yes")));
-        assert!(!on_for(None));
+        assert!(!on_for(Some("yes")), "under test");
+        assert!(!on_for(None), "under test");
     }
 }
