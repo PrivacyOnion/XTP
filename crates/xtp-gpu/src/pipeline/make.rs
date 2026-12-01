@@ -1070,6 +1070,13 @@ impl Pools {
     /// 747 draws a frame waiting for a pipeline "being made".
     fn work(&self, pool: usize) {
         let mut done: Option<(usize, Arc<Build>)> = None;
+        // SAFETY: the calling thread's pseudo handle.
+        let own = unsafe {
+            windows_sys::Win32::System::Threading::GetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+            )
+        };
+        let mut set = None;
         loop {
             let (work_pool, next) = {
                 let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -1096,6 +1103,7 @@ impl Pools {
                         .unwrap_or_else(|e| e.into_inner());
                 }
             };
+            follow_priority(own, &mut set);
             self.finish(&next);
             done = Some((work_pool, next));
         }
@@ -1220,6 +1228,38 @@ fn worker(name: String) -> std::thread::Builder {
         // NVIDIA's compiler (nvgpucomp64) overflowed the default 2 MB
         // on a world compute program and refused it as out of memory.
         .stack_size(PIPELINE_STACK)
+}
+
+/// `XTP_PIPELINE_LOW_PRIORITY`, read once: `1` the workers run below
+/// normal priority, `0` or unset at the title's, `ab…` by A/B phase
+/// (`xtp_core::ab::switch`). On a host of 12 logical processors a world
+/// session kept 6 workers busy with about 110 pipelines being made, while
+/// its GPU worked 18 to 48 ms of frames of 300 to 700: the title's threads
+/// share those processors with them.
+static LOW_PRIORITY: std::sync::LazyLock<xtp_core::ab::Switch<bool>> =
+    std::sync::LazyLock::new(|| xtp_core::ab::switch("XTP_PIPELINE_LOW_PRIORITY", false));
+
+/// The priority a worker runs at: below normal when `low`, else `own` (its
+/// priority when it started).
+fn worker_priority(low: bool, own: i32) -> i32 {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+    if low {
+        THREAD_PRIORITY_BELOW_NORMAL
+    } else {
+        own
+    }
+}
+
+/// Sets the calling worker's priority as [`LOW_PRIORITY`] says now, if it
+/// changed since `set` (what it last set).
+fn follow_priority(own: i32, set: &mut Option<bool>) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    let low = LOW_PRIORITY.get();
+    if *set != Some(low) {
+        // SAFETY: the calling thread's pseudo handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), worker_priority(low, own)) };
+        *set = Some(low);
+    }
 }
 
 /// Pipeline workers at most, both pools.
@@ -1682,6 +1722,25 @@ mod tests {
 
     /// Half the logical processors, 2 to 16, of which 2 (1 of fewer than
     /// 8 workers) for the heavy pipelines.
+    #[test]
+    fn low_priority_workers_run_below_normal_else_at_their_own() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        assert_eq!(
+            worker_priority(true, THREAD_PRIORITY_NORMAL),
+            THREAD_PRIORITY_BELOW_NORMAL
+        );
+        assert_eq!(
+            worker_priority(false, THREAD_PRIORITY_NORMAL),
+            THREAD_PRIORITY_NORMAL
+        );
+        assert_eq!(
+            worker_priority(false, THREAD_PRIORITY_ABOVE_NORMAL),
+            THREAD_PRIORITY_ABOVE_NORMAL
+        );
+    }
+
     #[test]
     fn workers_split_between_the_pools() {
         assert_eq!(wanted(32), [14, 2]);
