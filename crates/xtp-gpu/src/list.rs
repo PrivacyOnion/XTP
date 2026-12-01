@@ -560,12 +560,9 @@ pub(crate) fn copy_uav_barrier(
     list: &crate::host::HostList,
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
 ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER> {
-    let due = list.uav_dirty() && !list.uav_barriered(buffer);
+    let due = list.take_copy_uav_barrier(buffer);
     list.barrier_recorded(due);
-    due.then(|| {
-        list.note_uav_barriered(buffer);
-        crate::host::uav_barrier_for(buffer)
-    })
+    due.then(|| crate::host::uav_barrier_for(buffer))
 }
 
 /// Moves a title texture's host copy to `state` in the list, if needed.

@@ -1950,11 +1950,9 @@ pub(crate) struct HostList {
     /// an earlier list in the submission before any barrier) may have
     /// un-barriered UAV writes pending (`list::barrier`, `barrier_groups`).
     uav_dirty: std::sync::atomic::AtomicBool,
-    /// The host buffers a UAV barrier scoped to them was recorded on since
-    /// the last UAV write to flush ([`Self::note_uav_barriered`]): later
-    /// copies from the same buffer take none of their own. Cleared with
-    /// `uav_dirty`, which writes again.
-    uav_barriered: Mutex<std::collections::HashSet<usize>>,
+    /// Tracks which host buffers may still have un-barriered UAV writes
+    /// pending for the copy paths (`list::copy_uav_barrier`).
+    uav_copy_state: Mutex<UavCopyState>,
     /// The UAV barriers this list's copy paths recorded: emitted (scoped to
     /// the buffer they order) and global ones skipped, since the list was
     /// made or reset ([`Self::barrier_recorded`], `take_barriers`). The
@@ -2420,6 +2418,37 @@ impl WriteRanges {
     }
 }
 
+/// Whether the buffers a bind's shaders write via unordered access are
+/// tracked, so a copy takes a scoped UAV barrier only on one they wrote:
+/// unless `XTP_COPY_UAV_BUFFERS=0`, where every copy of a list with
+/// un-barriered shader writes takes one, as before the tracking.
+fn copy_uav_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| copy_uav_buffers_for(std::env::var("XTP_COPY_UAV_BUFFERS").ok().as_deref()))
+}
+
+/// [`copy_uav_buffers`] for `XTP_COPY_UAV_BUFFERS`'s value: on unless `0`.
+pub(crate) fn copy_uav_buffers_for(setting: Option<&str>) -> bool {
+    setting.is_none_or(|v| v.trim() != "0")
+}
+
+/// Per-buffer UAV write state for copy paths (`list::copy_uav_barrier`).
+enum UavCopyState {
+    /// Any buffer may have pending UAV writes (fresh/reset list, opaque
+    /// `mark_uav_dirty`, or a shader with runtime-indexed writes), except
+    /// those already given a scoped UAV barrier since then.
+    AllExcept(std::collections::HashSet<usize>),
+    /// A global UAV barrier ran since the last unknown write; only these
+    /// specific host buffers have had UAV writes since then.
+    Only(std::collections::HashSet<usize>),
+}
+
+impl Default for UavCopyState {
+    fn default() -> Self {
+        Self::AllExcept(std::collections::HashSet::new())
+    }
+}
+
 /// Per recording. Key zero covers submission-time writes to title memory.
 /// GPU writes name the shadow they actually target.
 #[derive(Default)]
@@ -2430,6 +2459,10 @@ struct BufferWrites {
     binding: bool,
     indexed_output: bool,
     shader_outputs: Vec<(usize, usize, usize)>,
+    /// Host `ID3D12Resource` raw pointers written via UAV during the last
+    /// completed bind, and whether that bind had runtime-indexed UAV writes.
+    last_uav_buffers: Vec<usize>,
+    last_uav_unknown: bool,
 }
 
 impl BufferWrites {
@@ -2787,7 +2820,7 @@ impl Host {
                 ours: std::sync::atomic::AtomicBool::new(false),
                 upscale_id: AtomicU64::new(0),
                 uav_dirty: std::sync::atomic::AtomicBool::new(true),
-                uav_barriered: Default::default(),
+                uav_copy_state: Default::default(),
                 barriers: Default::default(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -3887,22 +3920,60 @@ impl HostList {
 
     /// Notes that a draw, dispatch, or indirect command ran on this list
     /// whose UAV writes have not yet been flushed by a global barrier.
+    /// Marks every host buffer as potentially dirty for copy paths.
     pub(crate) fn mark_uav_dirty(&self) {
         self.uav_dirty.store(true, Ordering::Release);
-        self.uav_barriered
+        *self
+            .uav_copy_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .unwrap_or_else(|e| e.into_inner()) = UavCopyState::default();
+    }
+
+    /// Notes that a draw or dispatch bound through `begin_shader_outputs` /
+    /// `end_shader_outputs` ran on this list. Marks `uav_dirty` for global
+    /// flushes, and marks only the buffers that bind wrote via UAV (or all
+    /// buffers if it had runtime-indexed UAV writes) as needing a scoped
+    /// barrier before a copy reads them: unless `XTP_COPY_UAV_BUFFERS=0`,
+    /// where every buffer may have its writes pending, as
+    /// [`Self::mark_uav_dirty`].
+    pub(crate) fn mark_uav_dirty_for_bind(&self) {
+        self.uav_dirty.store(true, Ordering::Release);
+        let (unknown, buffers) = {
+            let mut deferred = self.deferred();
+            let writes = &mut deferred.buffer_writes;
+            (
+                std::mem::take(&mut writes.last_uav_unknown),
+                std::mem::take(&mut writes.last_uav_buffers),
+            )
+        };
+        let mut state = self
+            .uav_copy_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !copy_uav_buffers() || unknown {
+            *state = UavCopyState::default();
+        } else if !buffers.is_empty() {
+            match &mut *state {
+                UavCopyState::AllExcept(barriered) => {
+                    for buf in buffers {
+                        barriered.remove(&buf);
+                    }
+                }
+                UavCopyState::Only(dirty) => {
+                    dirty.extend(buffers);
+                }
+            }
+        }
     }
 
     /// Clears and returns whether an un-barriered UAV write may be pending
     /// on this list (also true right after creation or reset for cross-list
     /// ordering within multi-list submissions).
     pub(crate) fn take_uav_dirty(&self) -> bool {
-        self.uav_barriered
+        *self
+            .uav_copy_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .unwrap_or_else(|e| e.into_inner()) = UavCopyState::Only(Default::default());
         self.uav_dirty.swap(false, Ordering::AcqRel)
     }
 
@@ -3914,25 +3985,21 @@ impl HostList {
         self.uav_dirty.load(Ordering::Acquire)
     }
 
-    /// Notes a UAV barrier scoped to `buffer` that a copy path of this list
-    /// just recorded: while these are the writes still pending (none of
-    /// [`Self::mark_uav_dirty`], [`Self::take_uav_dirty`], a reset since),
-    /// later copies from the same buffer order them with none of their own.
-    pub(crate) fn note_uav_barriered(&self, buffer: &ID3D12Resource) {
-        self.uav_barriered
+    /// Returns whether a copy reading `buffer` needs a UAV barrier scoped to
+    /// `buffer`, and marks `buffer` ordered if so.
+    pub(crate) fn take_copy_uav_barrier(&self, buffer: &ID3D12Resource) -> bool {
+        if !self.uav_dirty() {
+            return false;
+        }
+        let id = buffer.as_raw() as usize;
+        let mut state = self
+            .uav_copy_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(buffer.as_raw() as usize);
-    }
-
-    /// Whether a UAV barrier scoped to `buffer` was recorded since the last
-    /// UAV write to flush: its writes are ordered for copies from `buffer`
-    /// already, and another one on it would only repeat the first.
-    pub(crate) fn uav_barriered(&self, buffer: &ID3D12Resource) -> bool {
-        self.uav_barriered
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(buffer.as_raw() as usize))
+            .unwrap_or_else(|e| e.into_inner());
+        match &mut *state {
+            UavCopyState::AllExcept(barriered) => barriered.insert(id),
+            UavCopyState::Only(dirty) => dirty.remove(&id),
+        }
     }
 
     /// Counts a UAV barrier a copy path of this list recorded: `emitted`
@@ -4037,10 +4104,10 @@ impl HostList {
         self.writer.store(0, Ordering::Relaxed);
         self.upscale_id.store(0, Ordering::Relaxed);
         self.uav_dirty.store(true, Ordering::Relaxed);
-        self.uav_barriered
+        *self
+            .uav_copy_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .unwrap_or_else(|e| e.into_inner()) = UavCopyState::default();
         for count in &self.barriers {
             count.store(0, Ordering::Relaxed);
         }
@@ -4409,6 +4476,9 @@ impl HostList {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         if writes.binding {
             writes.shader_outputs.push((copy, address, len));
+            writes
+                .last_uav_buffers
+                .push(shadow.buffer.as_raw() as usize);
         } else {
             writes.record(copy, address, len);
         }
@@ -4476,7 +4546,11 @@ impl HostList {
     /// Shader UAVs are declared while binding, but they write after all the
     /// input copies of that command, even when both views alias.
     pub(crate) fn begin_shader_outputs(&self) {
-        self.deferred().buffer_writes.binding = true;
+        let mut deferred = self.deferred();
+        let writes = &mut deferred.buffer_writes;
+        writes.binding = true;
+        writes.last_uav_buffers.clear();
+        writes.last_uav_unknown = false;
     }
 
     pub(crate) fn end_shader_outputs(&self, bound: bool) {
@@ -4488,11 +4562,17 @@ impl HostList {
                 writes.record(copy, address, len);
             }
         }
-        if std::mem::take(&mut writes.indexed_output) && bound {
+        let indexed = std::mem::take(&mut writes.indexed_output);
+        if indexed && bound {
             // A shader indexing writable descriptors at run time can select
             // a descriptor installed after recording.
             writes.serial += 1;
             writes.unknown = writes.serial;
+            writes.last_uav_unknown = true;
+        }
+        if !bound {
+            writes.last_uav_buffers.clear();
+            writes.last_uav_unknown = false;
         }
     }
 
@@ -7224,7 +7304,7 @@ pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
 /// skipped: global ones because the list had no pending un-barriered
 /// shader writes ([`HostList::uav_dirty`]), so nothing was left for them
 /// to order, or scoped ones the buffer had already taken
-/// ([`HostList::uav_barriered`]). A
+/// ([`HostList::take_copy_uav_barrier`]). A
 /// mirror of every list's own counts ([`HostList::barrier_recorded`]): the
 /// tests read a list's own, which other tests' lists do not touch.
 pub(crate) mod barriers {

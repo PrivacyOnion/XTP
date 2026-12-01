@@ -421,6 +421,22 @@ fn learned_cbvs_for(setting: Option<&str>) -> bool {
     setting.is_none_or(|v| v.trim() != "0")
 }
 
+/// Whether an aligned, 256-byte-multiple table CBV of a GPU-sourced host copy
+/// is viewed directly in place in that host copy (like an aligned root CBV)
+/// instead of being copied on the GPU into list-owned memory: unless
+/// `XTP_TABLE_CBV_IN_PLACE=0`.
+fn table_cbv_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        table_cbv_in_place_for(std::env::var("XTP_TABLE_CBV_IN_PLACE").ok().as_deref())
+    })
+}
+
+/// [`table_cbv_in_place`] for `XTP_TABLE_CBV_IN_PLACE`'s value: on unless `0`.
+fn table_cbv_in_place_for(setting: Option<&str>) -> bool {
+    setting.is_none_or(|v| v.trim() != "0")
+}
+
 impl CbvInput {
     fn at(
         list: &HostList,
@@ -444,9 +460,17 @@ impl CbvInput {
     }
 }
 
+struct FreshConstant {
+    address: u64,
+    len: u64,
+    input: CbvInput,
+    title_writes: u64,
+    in_place: bool,
+}
+
 struct FreshTable {
     first: u32,
-    constants: Vec<(u64, u64, CbvInput)>,
+    constants: Vec<FreshConstant>,
 }
 
 struct CbvCopy {
@@ -516,6 +540,9 @@ struct Own {
     batch_copies: bool,
     copy_batch: Option<(ID3D12Resource, usize)>,
     copy_regions: Vec<CopyRegion>,
+    /// Implicit read promotions deferred until the enclosing GPU copy batch
+    /// finishes its pre-draw copies and transitions.
+    pending_reads: Vec<(ID3D12Resource, u32)>,
     /// What the list's indirect rectangle draws are expanded into.
     rects: Option<crate::rectangles::Scratch>,
     indirect_samples: crate::indirect::Samples,
@@ -648,12 +675,21 @@ impl Own {
         if self.copy_batch.is_none() {
             self.copy_batch = Some((from.clone(), i));
         }
-        self.copy_regions.push(CopyRegion {
-            from: offset,
-            to: at,
-            len,
-            pad,
-        });
+        if let Some(prev) = self.copy_regions.last_mut()
+            && prev.pad == 0
+            && prev.from + prev.len == offset
+            && prev.to + prev.len == at
+        {
+            prev.len += len;
+            prev.pad = pad;
+        } else {
+            self.copy_regions.push(CopyRegion {
+                from: offset,
+                to: at,
+                len,
+                pad,
+            });
+        }
         if !self.batch_copies {
             self.finish_gpu_copies(list);
         }
@@ -662,6 +698,18 @@ impl Own {
 
     fn finish_gpu_copies(&mut self, list: &HostList) {
         self.flush_gpu_copies(list, false);
+    }
+
+    /// Notes an implicit read promotion for the upcoming draw/dispatch. While
+    /// a GPU copy batch is open, defers it until after pre-draw copies finish
+    /// so `buffer_to` sees the true pre-draw state instead of a promotion that
+    /// has not happened yet.
+    fn note_buffer_read(&mut self, list: &HostList, buffer: &ID3D12Resource, read_bits: u32) {
+        if self.batch_copies {
+            self.pending_reads.push((buffer.clone(), read_bits));
+        } else {
+            list.note_buffer_read(buffer, read_bits);
+        }
     }
 
     /// Within a bind, consecutive source batches can keep using the same
@@ -1987,13 +2035,30 @@ impl State {
     /// Re-entrant so per-stage and per-table copy batches coalesce across
     /// all stages of a draw. A failed bind can still leave cached snapshots
     /// for later commands.
+    #[cfg(test)]
     fn with_gpu_copy_batch<T>(&mut self, list: &HostList, bind: impl FnOnce(&mut Self) -> T) -> T {
+        self.try_with_gpu_copy_batch(list, |state| Ok::<_, ()>(bind(state)))
+            .unwrap()
+    }
+
+    fn try_with_gpu_copy_batch<T, E>(
+        &mut self,
+        list: &HostList,
+        bind: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
         let nested = self.own.batch_copies;
         self.own.batch_copies = true;
         let result = bind(self);
         if !nested {
             self.own.finish_gpu_copies(list);
             self.own.batch_copies = false;
+            if result.is_ok() {
+                for (buffer, read_bits) in self.own.pending_reads.drain(..) {
+                    list.note_buffer_read(&buffer, read_bits);
+                }
+            } else {
+                self.own.pending_reads.clear();
+            }
         }
         result
     }
@@ -2039,7 +2104,7 @@ impl State {
         // ([`State::heap_textures`]).
         self.bake_textures(list, p, compute);
         self.heap_textures(list);
-        self.with_gpu_copy_batch(list, |state| {
+        self.try_with_gpu_copy_batch(list, |state| {
             for stage in &p.stages {
                 let t = stage.translated();
                 #[cfg(feature = "diagnostics")]
@@ -2941,7 +3006,7 @@ impl State {
             for &(_, param) in &bindings {
                 self.host_root_args[1].retain(|(bound, _)| *bound != param);
             }
-            list.mark_uav_dirty();
+            list.mark_uav_dirty_for_bind();
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             self.dispatch_dropped(NO_HOST_TLAS.into());
@@ -3248,15 +3313,17 @@ impl State {
         // SAFETY: a live buffer.
         if aligned && s.offset(address) + CBV_SPAN <= unsafe { s.buffer.GetDesc() }.Width {
             s.refresh(list, address, len);
-            list.note_buffer_read(
+            self.own.note_buffer_read(
+                list,
                 &s.buffer,
                 D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32,
             );
             return Ok(gpu);
         }
         let mut input = CbvInput::at(list, address, len, Some(&s));
-        if aligned {
-            // A short aligned shadow also needs padding for unbounded reads.
+        if aligned && !learned_cbvs() {
+            // Without learned CBVs, a short aligned shadow whose GPU writer
+            // is not yet in flight falls back to a GPU copy.
             input.gpu_source = Some(std::sync::Arc::as_ptr(&s) as usize);
         }
         self.fill_cbv(list, &s, address, len, input)
@@ -3428,7 +3495,7 @@ impl State {
         if split && let Some((param, _)) = p.group_base() {
             self.forget_group_base(true, param);
         }
-        list.mark_uav_dirty();
+        list.mark_uav_dirty_for_bind();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if ![x, y, z].contains(&0)
             && let Some(bound) = self.ambient.take()
@@ -3928,7 +3995,7 @@ impl State {
                 self.forget_group_base(false, param);
             }
             if p.writes_uav {
-                list.mark_uav_dirty();
+                list.mark_uav_dirty_for_bind();
             }
             DRAWN.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -4083,12 +4150,29 @@ impl State {
                 (table, h.finish())
             };
             if let Some(cached) = self.fresh_tables.get(&key)
-                && cached.constants.iter().all(|&(address, len, was)| {
-                    let shadow = crate::shadow::existing(address, len);
-                    was == CbvInput::at(list, address, len, shadow.as_ref())
+                && cached.constants.iter().all(|c| {
+                    let shadow = crate::shadow::existing(c.address, c.len);
+                    if c.in_place {
+                        let copy = shadow.as_ref().map(|s| std::sync::Arc::as_ptr(s) as usize);
+                        let (title, _) = list.input_writes(copy, c.address, c.len);
+                        copy == c.input.gpu_source && title == c.title_writes
+                    } else {
+                        c.input == CbvInput::at(list, c.address, c.len, shadow.as_ref())
+                    }
                 })
             {
                 let first = cached.first;
+                for c in &cached.constants {
+                    if c.in_place
+                        && let Some(shadow) = crate::shadow::existing(c.address, c.len)
+                    {
+                        self.own.note_buffer_read(
+                            list,
+                            &shadow.buffer,
+                            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32,
+                        );
+                    }
+                }
                 for u in entries.filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
@@ -4119,7 +4203,7 @@ impl State {
                 .range(list, std::ptr::from_ref(heap) as usize, first, n);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
-            self.with_gpu_copy_batch(list, |state| {
+            self.try_with_gpu_copy_batch(list, |state| {
                 for k in 0..n {
                     let index = first + k;
                     let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
@@ -4136,12 +4220,46 @@ impl State {
                             let len = u64::from(size);
                             let shadow = crate::shadow::existing(address, len);
                             let input = CbvInput::at(list, address, len, shadow.as_ref());
+                            let mut in_place = false;
                             let gpu = match shadow.filter(|_| input.gpu_source.is_some()) {
-                                Some(s) => state.fill_cbv(list, &s, address, len, input)?,
+                                Some(s) => {
+                                    let gpu = s.gpu(address);
+                                    // SAFETY: a live buffer.
+                                    let width = unsafe { s.buffer.GetDesc() }.Width;
+                                    if table_cbv_in_place()
+                                        && gpu.is_multiple_of(256)
+                                        && padding(len) == 0
+                                        && s.offset(address) + len <= width
+                                    {
+                                        s.refresh(list, address, len);
+                                        list.cbv_read(&s, address, len);
+                                        state.own.note_buffer_read(
+                                            list,
+                                            &s.buffer,
+                                            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0
+                                                as u32,
+                                        );
+                                        in_place = true;
+                                        gpu
+                                    } else {
+                                        state.fill_cbv(list, &s, address, len, input)?
+                                    }
+                                }
                                 None => scratch_constant(list, address, len)
                                     .ok_or("could not upload a table CBV")?,
                             };
-                            constants.push((address, len, input));
+                            let title_writes = if in_place {
+                                list.input_writes(input.gpu_source, address, len).0
+                            } else {
+                                0
+                            };
+                            constants.push(FreshConstant {
+                                address,
+                                len,
+                                input,
+                                title_writes,
+                                in_place,
+                            });
                             host.constant_at(index, gpu, size);
                         }
                         Some(view) => {
@@ -4340,7 +4458,7 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             if p.writes_uav {
-                list.mark_uav_dirty();
+                list.mark_uav_dirty_for_bind();
             }
             DRAWN.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4482,7 +4600,7 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 };
                 if p.writes_uav {
-                    list.mark_uav_dirty();
+                    list.mark_uav_dirty_for_bind();
                 }
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -4792,7 +4910,7 @@ impl State {
             );
         }
         if p.writes_uav || kind == DISPATCH {
-            list.mark_uav_dirty();
+            list.mark_uav_dirty_for_bind();
         }
         #[cfg(feature = "diagnostics")]
         if indexed_rect {
@@ -8270,11 +8388,18 @@ void main(uint3 id : SV_DispatchThreadID) {{
             (got, in_place)
         };
         assert_eq!(words(0), (bounded(0, WORDS), true), "in place");
-        // Reject a bind that would read past the end of the host copy.
+        // A CPU-written short aligned root CBV uploads from title memory
+        // without consuming the GPU copy budget; once GPU-written, it needs
+        // a GPU copy and is rejected past the budget.
         let list = TitleList::new();
         let mut spent = state(std::ptr::null());
         spent.own.copied = LIST_COPIES;
         let address = src.address() + 4 * (END as u64 - 64);
+        assert!(
+            spent.root_cbv(list.host(), address).is_ok(),
+            "CPU-written short aligned root CBV uploads without a GPU copy"
+        );
+        copy.gpu_writes(list.host(), address, 4);
         assert_eq!(
             spent.root_cbv(list.host(), address),
             Err("could not copy a CBV on the GPU")
@@ -8300,6 +8425,324 @@ void main(uint3 id : SV_DispatchThreadID) {{
         );
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn table_cbv_in_place_follows_its_variable() {
+        assert!(table_cbv_in_place_for(None));
+        assert!(table_cbv_in_place_for(Some("1")));
+        assert!(!table_cbv_in_place_for(Some("0")));
+        assert!(!table_cbv_in_place_for(Some(" 0 ")));
+    }
+
+    #[test]
+    fn copy_uav_buffers_follow_its_variable() {
+        assert!(crate::host::copy_uav_buffers_for(None));
+        assert!(crate::host::copy_uav_buffers_for(Some("1")));
+        assert!(!crate::host::copy_uav_buffers_for(Some("0")));
+        assert!(!crate::host::copy_uav_buffers_for(Some(" 0 ")));
+    }
+
+    /// An aligned, 256-byte-multiple table CBV of a GPU-written host copy is
+    /// viewed in place without a GPU copy, reads both GPU writes and CPU
+    /// updates before submission, and keeps its fresh table across GPU writes.
+    #[test]
+    fn aligned_table_cbvs_view_in_place_without_gpu_copies() {
+        let _serial = crate::host::submissions::serial();
+        let test = "draw::tests::aligned_table_cbvs_view_in_place_without_gpu_copies";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let reader = Reader::new(host, ReaderView::TableCbv);
+        let list = host.new_list().unwrap();
+        let heap = TestHeap::views(16);
+        let title = crate::descriptor::heap(heap.0);
+        let views = title.host().unwrap();
+        let src = TitleBuffer::new(4096);
+        src.set_words(pattern);
+        let shadow = src.shadow();
+        let address = src.address();
+        shadow.refresh(&list, address, 512);
+        shadow.gpu_writes(&list, address, 512);
+        let used = [UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            slot: 0,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+        }];
+        let mut state = state(heap.0);
+        heaps(&mut state, &list);
+        let handle = title.start;
+        let desc = [address as u32, (address >> 32) as u32, 512, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &desc, handle);
+        state.set_table(true, 0, handle);
+        let _ = take_cbv_copies();
+        let first = state.tables(&list, &used, &[], true).unwrap();
+        assert_eq!(state.own.copied, 0, "viewed in place, not copied");
+        assert_eq!(take_cbv_copies()[0], 0, "no GPU CBV copy recorded");
+        let slots_after_first = views.dynamic_use().0;
+        // A later GPU write to the same buffer does not invalidate an in-place
+        // table CBV descriptor: the GPU executes the write before the next read.
+        assert!(crate::shadow::write(&list, address, 0x1234_5678, 4));
+        let second = state.tables(&list, &used, &[], true).unwrap();
+        assert_eq!(second, first, "fresh table reused across GPU write");
+        assert_eq!(views.dynamic_use().0, slots_after_first);
+        assert_eq!(state.own.copied, 0);
+        let slot = (second[0].1 / 32) & !xtp_shader::emit::REMAPPED_SLOT;
+        let (out, data) = host.shared_buffer(WORDS as u64 * 4).unwrap();
+        // SAFETY: the mapped output lives through the dispatch.
+        reader.dispatch(&list, Bind::Table(views.gpu_handle(slot)), unsafe {
+            out.GetGPUVirtualAddress()
+        });
+        list.close();
+        // SAFETY: word 100 belongs to the test buffer.
+        unsafe { (address as *mut u32).add(100).write_volatile(0x9abc_def0) };
+        host.execute(&[&list]);
+        host.drain();
+        // SAFETY: the GPU finished writing the mapped output.
+        let got = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), WORDS) };
+        let mut want = bounded(0, 128);
+        want[0] = 0x1234_5678;
+        want[100] = 0x9abc_def0;
+        assert_eq!(got, want);
+    }
+
+    /// An in-place table CBV and a misaligned copied table CBV from the same
+    /// host buffer in one bind must keep D3D12 buffer state tracking accurate
+    /// through pre-draw copies, the dispatch, and later copies on the same list.
+    #[test]
+    fn in_place_and_copied_table_cbvs_share_a_buffer_cleanly() {
+        let _serial = crate::host::submissions::serial();
+        let test = "draw::tests::in_place_and_copied_table_cbvs_share_a_buffer_cleanly";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let reader = Reader::new(host, ReaderView::TableCbv);
+        let list = host.new_list().unwrap();
+        let heap = TestHeap::views(16);
+        let title = crate::descriptor::heap(heap.0);
+        let views = title.host().unwrap();
+        let src = TitleBuffer::new(4096);
+        src.set_words(pattern);
+        let shadow = src.shadow();
+        let base = src.address();
+        shadow.refresh(&list, base, 1024);
+        shadow.gpu_writes(&list, base, 1024);
+        let used = [
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                slot: 0,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                slot: 0,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+            },
+        ];
+        let mut state = state(heap.0);
+        heaps(&mut state, &list);
+        // Slot 0: aligned in-place CBV at base; slot 1: misaligned copied CBV at base + 16.
+        let d0 = [base as u32, (base >> 32) as u32, 256, 0];
+        let shifted = base + 16;
+        let d1 = [shifted as u32, (shifted >> 32) as u32, 256, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &d0, title.start);
+        crate::descriptor::create_cbv(std::ptr::null(), &d1, title.start + 32);
+        state.set_table(true, 0, title.start);
+        let made = state.tables(&list, &used, &[], true).unwrap();
+        assert_eq!(state.own.copied, 256, "only the misaligned slot is copied");
+        let slot0 = (made[0].1 / 32) & !xtp_shader::emit::REMAPPED_SLOT;
+        let (out, data) = host.shared_buffer(WORDS as u64 * 4).unwrap();
+        // SAFETY: live mapped output; reads slot 0 (in-place) to promote shadow.buffer.
+        reader.dispatch(&list, Bind::Table(views.gpu_handle(slot0)), unsafe {
+            out.GetGPUVirtualAddress()
+        });
+        // A later GPU copy from the same buffer must transition from the true
+        // promoted state without D3D12 debug layer errors.
+        state
+            .own
+            .gpu_copy(&list, &shadow.buffer, 512, 256, 0)
+            .unwrap();
+        list.close();
+        host.execute(&[&list]);
+        host.drain();
+        // SAFETY: GPU finished writing output.
+        let got = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), WORDS) };
+        assert_eq!(got, bounded(0, 64));
+        // SAFETY: live device.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// Per-buffer UAV barrier tracking: a bind that writes buffer A (or only
+    /// textures) does not force a new scoped UAV barrier on buffer B, while
+    /// writing buffer B or an unknown runtime-indexed output does.
+    #[test]
+    fn copy_uav_barriers_track_written_buffers_per_bind() {
+        let _serial = crate::host::submissions::serial();
+        let test = "draw::tests::copy_uav_barriers_track_written_buffers_per_bind";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let list = gpu.new_list().unwrap();
+        let a = TitleBuffer::new(4096);
+        let b = TitleBuffer::new(4096);
+        let (sa, sb) = (a.shadow(), b.shadow());
+        let mut state = state(std::ptr::null());
+        // Fresh list starts dirty: first copy from B takes one barrier.
+        state.own.gpu_copy(&list, &sb.buffer, 0, 256, 0).unwrap();
+        assert_eq!(list.take_barriers(), [1, 0]);
+        // A bind that writes only buffer A does not dirty buffer B.
+        list.begin_shader_outputs();
+        sa.gpu_writes(&list, a.address(), 256);
+        list.end_shader_outputs(true);
+        list.mark_uav_dirty_for_bind();
+        state.own.gpu_copy(&list, &sb.buffer, 256, 256, 0).unwrap();
+        assert_eq!(list.take_barriers(), [0, 1], "B was not written");
+        // After a global flush, a bind writing only A leaves B clean and A dirty.
+        assert!(list.take_uav_dirty());
+        list.begin_shader_outputs();
+        sa.gpu_writes(&list, a.address(), 256);
+        list.end_shader_outputs(true);
+        list.mark_uav_dirty_for_bind();
+        state.own.gpu_copy(&list, &sb.buffer, 512, 256, 0).unwrap();
+        assert_eq!(list.take_barriers(), [0, 1], "B still clean after A write");
+        state.own.gpu_copy(&list, &sa.buffer, 0, 256, 0).unwrap();
+        assert_eq!(list.take_barriers(), [1, 0], "A was written");
+        // A runtime-indexed write conservatively dirties all buffers.
+        list.begin_shader_outputs();
+        list.unknown_buffer_write();
+        list.end_shader_outputs(true);
+        list.mark_uav_dirty_for_bind();
+        state.own.gpu_copy(&list, &sb.buffer, 768, 256, 0).unwrap();
+        assert_eq!(list.take_barriers(), [1, 0], "unknown write dirties B");
+        list.close();
+        gpu.execute(&[&list]);
+        gpu.drain();
+    }
+
+    /// Adjacent unpadded GPU copies from the same source within one batch
+    /// coalesce into a single CopyRegion while reading the same bytes.
+    #[test]
+    fn adjacent_gpu_cbv_copies_coalesce_in_one_batch() {
+        let _serial = crate::host::submissions::serial();
+        let test = "draw::tests::adjacent_gpu_cbv_copies_coalesce_in_one_batch";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let list = gpu.new_list().unwrap();
+        let (from, data) = gpu.shared_buffer(1024).unwrap();
+        // SAFETY: mapped buffer before submission.
+        unsafe {
+            for i in 0..256usize {
+                data.cast::<u32>().add(i).write(pattern(i));
+            }
+        }
+        let mut state = state(std::ptr::null());
+        let (c0, c1, regions) = state.with_gpu_copy_batch(&list, |state| {
+            let c0 = state.own.gpu_copy(&list, &from, 0, 256, 0).unwrap();
+            let c1 = state.own.gpu_copy(&list, &from, 256, 256, 0).unwrap();
+            let regions = state.own.copy_regions.len();
+            (c0, c1, regions)
+        });
+        assert_eq!(regions, 1, "two adjacent 256-byte copies merged into one");
+        assert_eq!(c0.1 + 256, c1.1);
+        heaps(&mut state, &list);
+        let reader = Reader::new(gpu.host(), ReaderView::RootCbv);
+        let (out, out_data) = gpu.shared_buffer(WORDS as u64 * 4).unwrap();
+        // SAFETY: live chunk and mapped output.
+        unsafe {
+            reader.dispatch(
+                &list,
+                Bind::Cbv(c1.0.GetGPUVirtualAddress() + c1.1),
+                out.GetGPUVirtualAddress(),
+            );
+        }
+        list.close();
+        gpu.execute(&[&list]);
+        gpu.drain();
+        // SAFETY: GPU finished writing output.
+        let got = unsafe { std::slice::from_raw_parts(out_data.cast::<u32>(), WORDS) };
+        assert_eq!(&got[..64], (64..128).map(pattern).collect::<Vec<_>>());
+    }
+
+    /// Micro-benchmark comparing CPU recording cost of aligned in-place table
+    /// CBVs versus GPU-copied table CBVs across 1500 binds with intervening
+    /// GPU writes (comparable to a frame's 1476 draws).
+    #[test]
+    fn bench_cbv_table_in_place_vs_copied_cpu_cost() {
+        let _serial = crate::host::submissions::serial();
+        let test = "draw::tests::bench_cbv_table_in_place_vs_copied_cpu_cost";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let heap = TestHeap::views(2048);
+        let title = crate::descriptor::heap(heap.0);
+        let src = TitleBuffer::new(1 << 20);
+        let shadow = src.shadow();
+        let used = [UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Table,
+            slot: 0,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+        }];
+        const DRAWS: usize = 1500;
+        let run = |offset: u64| {
+            let list = gpu.new_list().unwrap();
+            let mut state = state(heap.0);
+            heaps(&mut state, &list);
+            let address = src.address() + offset;
+            shadow.gpu_writes(&list, address, 256);
+            let handle = title.start;
+            let desc = [address as u32, (address >> 32) as u32, 256, 0];
+            crate::descriptor::create_cbv(std::ptr::null(), &desc, handle);
+            state.set_table(true, 0, handle);
+            let _ = take_cbv_copies();
+            let start = std::time::Instant::now();
+            for i in 0..DRAWS {
+                if i % 3 == 0 {
+                    list.begin_shader_outputs();
+                    shadow.gpu_writes(&list, address, 256);
+                    list.end_shader_outputs(true);
+                    list.mark_uav_dirty_for_bind();
+                }
+                let _ = state.tables(&list, &used, &[], true).unwrap();
+            }
+            let elapsed = start.elapsed();
+            let [copies, hits, flushes] = take_cbv_copies();
+            list.close();
+            (elapsed, copies, hits, flushes)
+        };
+        let (in_place_dt, in_place_copies, _, in_place_flushes) = run(0);
+        let (copied_dt, copied_copies, copied_hits, copied_flushes) = run(16);
+        eprintln!(
+            "CBV table bench ({DRAWS} binds, 500 writes): in-place {:?} ({in_place_copies} copies, \
+             {in_place_flushes} flushes) vs copied {:?} ({copied_copies} copies, {copied_hits} \
+             hits, {copied_flushes} flushes)",
+            in_place_dt, copied_dt
+        );
+        assert_eq!(in_place_copies, 0);
+        assert_eq!(in_place_flushes, 0);
+        assert_eq!(copied_copies, 500);
     }
 
     /// A direct rectangle draw runs six vertices a rectangle from 0 in its
