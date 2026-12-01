@@ -2083,11 +2083,13 @@ impl Shadow {
             static RUNS: std::cell::RefCell<Vec<(usize, usize)>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
-        // The vector compares ([`crate::compare`]) choose themselves by the
-        // CPU's AVX2, which needs no `XTP_WIDE`: their answer is the scalar
-        // merge's, only sooner ([`first_change`], [`byte_runs`]).
+        // The vector compares ([`crate::compare`]), by the CPU's AVX2: the
+        // scalar merge's answer, sooner.
         let simd = once();
-        if simd && !crate::compare::differ(title, old) {
+        let alone = simd && !crate::compare::differ(title, old);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::back_piece(alone);
+        if alone {
             RUNS.with_borrow_mut(|runs| {
                 crate::compare::byte_runs(host, old, runs);
                 if let (Some(&(first, _)), Some(&(last, len))) = (runs.first(), runs.last()) {

@@ -49,6 +49,12 @@ pub(crate) enum C {
     BackReads,
     BackRuns,
     BackKept,
+    /// Pieces (64 KiB at most) of GPU changes put back into title memory,
+    /// and of them those the title wrote too since the snapshot: what
+    /// the card would have to leave to the CPU if it wrote title memory
+    /// itself where the title left a piece alone.
+    BackPieces,
+    BackTitled,
     Runs,
     RunUs,
     Queries,
@@ -166,6 +172,13 @@ pub(crate) fn add(c: C, n: u64) {
     COUNT[c as usize].fetch_add(n, Relaxed);
 }
 
+/// A piece of GPU changes put back; `alone`: the title wrote none of it
+/// since the snapshot.
+pub(crate) fn back_piece(alone: bool) {
+    add(C::BackPieces, 1);
+    add(C::BackTitled, u64::from(!alone));
+}
+
 /// How copies run: 0 guarded (as always), 1 plain, 2 not at all, 3 the
 /// host copies' through the kernel.
 pub(crate) fn mode() -> u8 {
@@ -225,7 +238,8 @@ pub(crate) fn log(frames: f64) {
          {:.0} updates over {:.1} MB copied {:.1} MB ({:.1} MB plain in {:.2} ms, {:.1} MB unreadable) \
          and skipped \
          {:.1} MB ({:.0} updates whole); copy-back compared {:.1} MB, read {:.1} MB in {:.0} \
-         reads, wrote {:.0} runs, kept {:.0} title bytes; {:.0} runs {:.1} ms; {:.0} queries \
+         reads, wrote {:.0} runs, kept {:.0} title bytes, put back {:.0} pieces ({:.1} the title \
+         wrote too); {:.0} runs {:.1} ms; {:.0} queries \
          {:.2} ms, moves {:.2} ms, \
          {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
          unchanged; {:.1} fallbacks; {:.0} guard faults; guard {:.2} ms, {:.0} view queries, \
@@ -250,6 +264,8 @@ pub(crate) fn log(frames: f64) {
         c[C::BackReads as usize],
         c[C::BackRuns as usize],
         c[C::BackKept as usize],
+        c[C::BackPieces as usize],
+        c[C::BackTitled as usize],
         c[C::Runs as usize],
         ms(c[C::RunUs as usize]),
         c[C::Queries as usize],
