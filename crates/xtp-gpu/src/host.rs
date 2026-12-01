@@ -7771,42 +7771,48 @@ mod batch {
 
     #[test]
     fn batch_hazard_refines_page_conflict_to_exact_range() {
-        let Some(gpu) = crate::testgpu::device("host::batch::hazard_exact_range") else {
-            return;
-        };
-        let page = crate::watch::PAGE;
-        let addr = 0x2000_0000usize;
-        let write_at = addr + 0x1000;
-        let mut touches = super::Touches::default();
-        touches.shaders.push((1, write_at, write_at + 0x400));
-        gpu.host().timeline.push(
-            1,
-            touches,
-            super::Pending {
-                lists: Vec::new(),
-                recorded: Vec::new(),
-                submission: 1,
-                copied: Vec::new(),
-                back: Vec::new(),
-                texture_backs: Vec::new(),
-                writes: Vec::new(),
-                submitted: std::time::Instant::now(),
-                preparing: std::time::Duration::ZERO,
-                title: None,
-                fence: 0,
-            },
-        );
-        let mut batch = Batch {
-            host: Some(gpu.host()),
-            submission: crate::shadow::submission(),
-            ..Batch::default()
-        };
-        // Same 64 KiB page as `write_at`, but disjoint byte range: no wait.
-        assert_eq!(batch.hazard(addr, 0x100, false), None);
-        assert_eq!(batch.hazard(addr + page - 0x100, 0x100, false), None);
-        // Overlapping byte range still reports the in-flight submission.
-        assert_eq!(batch.hazard(write_at + 0x200, 0x100, false), Some(1));
-        gpu.host().timeline.finish(1, |_| {});
+        // In a process of its own: an earlier test's completion thread would
+        // finish the submission pushed here (the fence is past it) between
+        // the page answer and its exact refinement.
+        let test = "host::batch::batch_hazard_refines_page_conflict_to_exact_range";
+        crate::shadow::tests::alone(test, || {
+            let Some(gpu) = crate::testgpu::device("host::batch::hazard_exact_range") else {
+                return;
+            };
+            let page = crate::watch::PAGE;
+            let addr = 0x2000_0000usize;
+            let write_at = addr + 0x1000;
+            let mut touches = super::Touches::default();
+            touches.shaders.push((1, write_at, write_at + 0x400));
+            gpu.host().timeline.push(
+                1,
+                touches,
+                super::Pending {
+                    lists: Vec::new(),
+                    recorded: Vec::new(),
+                    submission: 1,
+                    copied: Vec::new(),
+                    back: Vec::new(),
+                    texture_backs: Vec::new(),
+                    writes: Vec::new(),
+                    submitted: std::time::Instant::now(),
+                    preparing: std::time::Duration::ZERO,
+                    title: None,
+                    fence: 0,
+                },
+            );
+            let mut batch = Batch {
+                host: Some(gpu.host()),
+                submission: crate::shadow::submission(),
+                ..Batch::default()
+            };
+            // Same 64 KiB page as `write_at`, but disjoint byte range: no wait.
+            assert_eq!(batch.hazard(addr, 0x100, false), None);
+            assert_eq!(batch.hazard(addr + page - 0x100, 0x100, false), None);
+            // Overlapping byte range still reports the in-flight submission.
+            assert_eq!(batch.hazard(write_at + 0x200, 0x100, false), Some(1));
+            gpu.host().timeline.finish(1, |_| {});
+        });
     }
 
     #[test]

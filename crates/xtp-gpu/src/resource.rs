@@ -1650,7 +1650,11 @@ fn hand_out_resource(
     {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         if desc.dimension == BUFFER {
-            crate::shadow::register(at, resource.data() as u64, desc.width);
+            // The title's unordered-access flag: shaders write the buffer,
+            // so its copy may go to the card's memory from a smaller size.
+            const UNORDERED: u32 = 4;
+            let writable = desc.flags & UNORDERED != 0;
+            crate::shadow::register_as(at, resource.data() as u64, desc.width, writable);
         } else {
             if how != PLACED_VIEW
                 && !resource.shared

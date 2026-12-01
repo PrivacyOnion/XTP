@@ -69,6 +69,12 @@ use windows::core::Interface;
 use crate::host::{HostList, host, transition, uav_barrier};
 use crate::watch::PAGE;
 
+#[path = "shadow_writable.rs"]
+mod writable;
+#[cfg(test)]
+pub(crate) use writable::register;
+pub(crate) use writable::register_as;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// What shaders use: system memory, or the card's ([`Card`]).
@@ -5120,8 +5126,7 @@ fn card_limits_for(min_kb: Option<&str>, min_mb: Option<&str>, max_mb: Option<&s
 /// most bytes of such copies at once: `XTP_CARD_BUFFERS_MIN_KB` (takes
 /// precedence, floored at 64 KiB) or `XTP_CARD_BUFFERS_MIN_MB` (1), and
 /// `XTP_CARD_BUFFERS_MB` (1536). A buffer past the budget keeps its copy in
-/// system memory, as before. The Series S world makes seven buffers of 24
-/// MB or more, 383 MB in all (session lazyback-mirrors-ab).
+/// system memory, as before.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
@@ -5206,9 +5211,15 @@ fn card_cpu_heap_for(text: Option<&std::ffi::OsStr>) -> bool {
 /// memory: [`cards`] is on, `size` is within [`card_limits`] and below
 /// 4 GiB (the card's passes count in 32 bits), and the card's passes could
 /// be made ([`work`]). The CPU side is a plain heap when
-/// [`card_cpu_heap_ok`], else a D3D12 system-memory buffer.
-fn card_for(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8, Card)> {
+/// [`card_cpu_heap_ok`], else a D3D12 system-memory buffer. A `writable`
+/// buffer may be smaller ([`writable::least`]).
+fn card_for(
+    host: &crate::host::Host,
+    size: u64,
+    w: bool,
+) -> Option<(ID3D12Resource, *mut u8, Card)> {
     let (least, most) = card_limits();
+    let least = if w { writable::least(least) } else { least };
     if !cards() || size < least || size > 0xFFFF_0000 {
         return None;
     }
@@ -6458,6 +6469,7 @@ impl CardWork {
 struct Entry {
     end: u64,
     generation: u64,
+    writable: bool,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -6499,6 +6511,7 @@ impl BufferTable {
             Entry {
                 end,
                 generation: self.next_generation,
+                writable: false,
                 shadow: None,
             },
         );
@@ -6562,11 +6575,6 @@ fn buffers() -> std::sync::MutexGuard<'static, BufferTable> {
     BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A title buffer exists at `start` (`len` bytes).
-pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert((start, resource), len);
-}
-
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let removed = buffers().remove((start, resource));
@@ -6579,7 +6587,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// len)`, made on first use.
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    let (key, entry_end, generation) = {
+    let (key, entry_end, generation, w) = {
         let map = buffers();
         let found = map
             .locate(address, len)
@@ -6594,7 +6602,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 s.note_lookup(address, end);
                 return Some(s.clone());
             }
-            Some((&key, e)) => (key, e.end, e.generation),
+            Some((&key, e)) => (key, e.end, e.generation, e.writable),
             None => {
                 drop(map);
                 return loose(address, end);
@@ -6610,7 +6618,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
     // The copy's CPU side is a plain heap only when asked
     // ([`card_cpu_heap_ok`]).
-    let (buffer, data, card) = match card_for(host, size) {
+    let (buffer, data, card) = match card_for(host, size, w) {
         Some((buffer, data, card)) => {
             crate::host::name(&buffer, || {
                 format!("title buffer {:#x}+{len:#x} on the card", key.0)
@@ -7157,7 +7165,7 @@ pub(crate) fn near(va: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Title memory as the runtime reserves it, write-watched and touched:
@@ -7292,7 +7300,7 @@ mod tests {
     /// this test alone. Guarded blocks and the order of the vectored
     /// handlers are the process's, and the guard's own tests count the
     /// guarded blocks (they hold a lock of theirs for it).
-    fn alone(test: &str, body: impl FnOnce()) {
+    pub(crate) fn alone(test: &str, body: impl FnOnce()) {
         alone_with(test, &[], body);
     }
 

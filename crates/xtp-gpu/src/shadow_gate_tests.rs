@@ -202,3 +202,46 @@ fn a_refresh_beside_a_write_in_flight_on_the_card_does_not_wait() {
         }
     });
 }
+
+/// A buffer of 64 KiB the title made unordered-access has its copy on the
+/// card, so that GPU writes into it do not make the CPU wait; another of
+/// the same size keeps its copy in system memory (the least size is 1
+/// MiB), and so do both with `XTP_CARD_WRITABLE_MIN_KB=0`.
+#[test]
+fn a_small_writable_buffer_has_its_copy_on_the_card() {
+    small_writable_buffer(
+        "shadow::tests::gate::a_small_writable_buffer_has_its_copy_on_the_card",
+        "64",
+    );
+}
+
+#[test]
+fn a_small_writable_buffer_stays_in_system_memory_when_asked() {
+    small_writable_buffer(
+        "shadow::tests::gate::a_small_writable_buffer_stays_in_system_memory_when_asked",
+        "0",
+    );
+}
+
+fn small_writable_buffer(test: &str, writable_kb: &str) {
+    let vars = [
+        ("XTP_CARD_BUFFERS", "1"),
+        ("XTP_CARD_BUFFERS_MB", "4"),
+        ("XTP_CARD_WRITABLE_MIN_KB", writable_kb),
+    ];
+    alone_with(test, &vars, || {
+        let _serial = crate::host::submissions::serial();
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let len = 1u64 << 16;
+        let a = crate::host::submissions::watched(len as usize) as u64;
+        let b = crate::host::submissions::watched(len as usize) as u64;
+        register_as(0x6a7e_0001, a, len, true);
+        register(0x6a7e_0002, b, len);
+        assert_eq!(find(a, len).unwrap().carded(), writable_kb != "0");
+        assert!(!find(b, len).unwrap().carded());
+        unregister(0x6a7e_0001, a);
+        unregister(0x6a7e_0002, b);
+    });
+}
