@@ -160,9 +160,7 @@ enum CardCpu {
     Gpu(ID3D12Resource),
     /// Plain host heap of the copy's bytes, which `Shadow::data` points
     /// into. Uploads copy its uploaded ranges into one upload buffer on the
-    /// CPU first, so the same in-flight notes (`Card::uploading`) guard the
-    /// copying against a refresh overwriting the heap as guard a
-    /// [`CardCpu::Gpu`] side's staging against `CopyBufferRegion`.
+    /// CPU first, as their plan is recorded: no note in `Card::uploading`.
     Cpu(#[allow(dead_code)] Box<[u8]>),
 }
 
@@ -6108,7 +6106,11 @@ impl CardWork {
         let mut parts = 0;
         let mut uploads = Vec::new();
         for job in &jobs {
-            if pending_fence && !job.uploads.is_empty() {
+            let gpu_reads = |c: &Card| matches!(c.staging, CardCpu::Gpu(_));
+            if pending_fence
+                && !job.uploads.is_empty()
+                && job.shadow.card.as_ref().is_some_and(gpu_reads)
+            {
                 uploads.push((job.shadow.clone(), job.uploads.clone()));
             }
             let Some(card) = &job.shadow.card else {

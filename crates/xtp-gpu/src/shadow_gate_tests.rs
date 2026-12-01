@@ -281,3 +281,57 @@ fn a_copy_on_the_card_gets_its_after_with_its_first_gpu_write() {
         assert_eq!(words, (0..64).map(pattern).collect::<Vec<_>>());
     });
 }
+
+/// With a heap CPU side (`XTP_CARD_CPU_HEAP=1`), an upload copies its
+/// ranges into an upload buffer on the CPU while its plan is recorded: a
+/// later refresh of the same bytes, the title having written them, goes on
+/// while that upload is still in flight, and both submissions' results are
+/// right. With a D3D12 CPU side it waits, as the GPU reads the CPU side
+/// itself (`card_in_flight_disjoint_writes_in_same_piece_and_staging_uploads_do_not_race`).
+#[test]
+fn a_refresh_over_an_upload_in_flight_from_a_heap_does_not_wait() {
+    use crate::testgpu::{Kernel, Pass, TitleBuffer};
+    let test = "shadow::tests::gate::a_refresh_over_an_upload_in_flight_from_a_heap_does_not_wait";
+    let vars = [
+        ("XTP_CARD_BUFFERS", "1"),
+        ("XTP_CARD_BUFFERS_MIN_KB", "64"),
+        ("XTP_CARD_BUFFERS_MB", "4"),
+        ("XTP_CARD_CPU_HEAP", "1"),
+        ("XTP_FRAMES_IN_FLIGHT", "1"),
+    ];
+    alone_with(test, &vars, || {
+        let _serial = crate::host::submissions::serial();
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let kernel = Kernel::new(host);
+        let buf = TitleBuffer::new(256 << 10);
+        let shadow = buf.shadow();
+        assert!(shadow.carded());
+        assert!(matches!(
+            shadow.card.as_ref().map(|c| &c.staging),
+            Some(CardCpu::Cpu(_))
+        ));
+        let at = buf.address();
+        buf.set_words(|i| if i < 1024 { 0x1111_0000 + i as u32 } else { 0 });
+        let (u1, u2) = (host.new_list().unwrap(), host.new_list().unwrap());
+        shadow.refresh(&u1, at, 4096);
+        kernel.dispatch(&u1, Pass::Copy, at, at + (2 << 16));
+        u1.close();
+        shadow.refresh(&u2, at, 4096);
+        kernel.dispatch(&u2, Pass::Copy, at, at + (3 << 16));
+        u2.close();
+        let mut gate = crate::host::submissions::Gate::close(host);
+        host.execute(&[&u1]);
+        buf.set_words(|i| if i < 1024 { 0x2222_0000 + i as u32 } else { 0 });
+        let waited = waits_behind(host, u2, &mut gate);
+        host.drain();
+        assert!(!waited, "the refresh waited for an upload from a heap");
+        let words = buf.words();
+        let first: Vec<u32> = (0..64).map(|i| 0x1111_0000 + i).collect();
+        let second: Vec<u32> = (0..64).map(|i| 0x2222_0000 + i).collect();
+        assert_eq!(&words[(2 << 14)..][..64], &first[..]);
+        assert_eq!(&words[(3 << 14)..][..64], &second[..]);
+    });
+}
