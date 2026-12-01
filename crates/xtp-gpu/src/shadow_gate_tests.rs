@@ -246,6 +246,38 @@ fn small_writable_buffer(test: &str, writable_kb: &str) {
     });
 }
 
+/// A buffer of 4 KiB placed in a writable one of 64 KiB has its copy on
+/// the card, as the writable one would: shaders write it through the outer
+/// buffer's views. Another of 4 KiB, alone, keeps its copy in system
+/// memory.
+#[test]
+fn a_buffer_inside_a_writable_one_has_its_copy_on_the_card() {
+    let test = "shadow::tests::gate::a_buffer_inside_a_writable_one_has_its_copy_on_the_card";
+    let vars = [("XTP_CARD_BUFFERS", "1"), ("XTP_CARD_BUFFERS_MB", "4")];
+    alone_with(test, &vars, || {
+        let _serial = crate::host::submissions::serial();
+        let Some(_gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let outer = crate::host::submissions::watched(1 << 16) as u64;
+        let alone = crate::host::submissions::watched(1 << 16) as u64;
+        register_as(0x6a7e_0011, outer, 1 << 16, true);
+        register(0x6a7e_0012, outer + (8 << 10), 4 << 10);
+        register(0x6a7e_0013, alone, 4 << 10);
+        let inner = find(outer + (8 << 10), 4 << 10).unwrap();
+        assert_eq!(
+            inner.start,
+            outer + (8 << 10),
+            "the innermost buffer's copy"
+        );
+        assert!(inner.carded());
+        assert!(!find(alone, 4 << 10).unwrap().carded());
+        unregister(0x6a7e_0012, outer + (8 << 10));
+        unregister(0x6a7e_0011, outer);
+        unregister(0x6a7e_0013, alone);
+    });
+}
+
 /// A copy on the card has no buffer for what the GPU wrote (`Card::after`)
 /// until a submission writes it: refreshes and uploads alone make none. The
 /// first GPU write makes it, and comes back to title memory.

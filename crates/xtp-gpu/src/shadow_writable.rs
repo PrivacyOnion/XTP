@@ -28,6 +28,18 @@ pub(super) fn least(normal: u64) -> u64 {
     own.map_or(normal, |own| own.min(normal))
 }
 
+/// Whether the copy of the buffer at `key`, ending at `end`, is a writable
+/// buffer's: the title made it unordered-access, or a buffer holding all
+/// of it (another view of the same memory, or a bigger buffer the title
+/// places it in). The copy of the innermost buffer is what shaders write
+/// through the outer one's views. In a world session, refreshes waited 1
+/// to 2 a frame, 15 to 79 ms, for submissions writing copies in system
+/// memory of buffers under 64 KiB the title did not make unordered-access.
+pub(super) fn over(map: &super::BufferTable, key: (u64, usize), end: u64) -> bool {
+    let writable = |k: &(u64, usize)| map.entries.get(k).is_some_and(|e| e.writable);
+    writable(&key) || map.covering(key.0, end).any(|(k, _)| writable(k))
+}
+
 /// A title buffer exists at `start` (`len` bytes), as tests make them.
 #[cfg(test)]
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
