@@ -135,19 +135,27 @@ pub(crate) enum C {
     BackScanNs,
     /// Refreshes' waits for submissions in flight (`Batch::flush_ranges`)
     /// by reason (`host::timeline::RefreshWait`, in its order), and the
-    /// microseconds each waited.
+    /// microseconds each waited; then those for a copy in system memory's
+    /// own writes by the kind of copy (`shadow::writable::kind`).
     RefreshWaits,
-    RefreshWaitsUs = C::RefreshWaits as isize + REASONS as isize,
-    Count = C::RefreshWaitsUs as isize + REASONS as isize,
+    RefreshWaitsUs = C::RefreshWaits as isize + SLOTS as isize,
+    Count = C::RefreshWaitsUs as isize + SLOTS as isize,
 }
 /// The reasons a refresh waits (`host::timeline::RefreshWait`).
 const REASONS: usize = 6;
+/// Those reasons, then the kinds of copy in system memory.
+const SLOTS: usize = REASONS + 4;
 
-/// One wait of a refresh, `us` long, for reason `why`.
-pub(crate) fn refresh_wait(why: crate::host::RefreshWait, us: u64) {
-    let i = why as usize;
-    COUNT[C::RefreshWaits as usize + i].fetch_add(1, Relaxed);
-    COUNT[C::RefreshWaitsUs as usize + i].fetch_add(us, Relaxed);
+/// One wait of a refresh of `shadow`, `us` long, for reason `why`.
+pub(crate) fn refresh_wait(why: crate::host::RefreshWait, us: u64, shadow: &crate::shadow::Shadow) {
+    let add = |i: usize| {
+        COUNT[C::RefreshWaits as usize + i].fetch_add(1, Relaxed);
+        COUNT[C::RefreshWaitsUs as usize + i].fetch_add(us, Relaxed);
+    };
+    add(why as usize);
+    if why == crate::host::RefreshWait::Same {
+        add(REASONS + crate::shadow::writable::kind(shadow));
+    }
 }
 const COUNTERS: usize = C::Count as usize;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -318,11 +326,14 @@ pub(crate) fn log(frames: f64) {
     };
     if (0..REASONS).any(|i| waits(i).0 > 0.0) {
         let [labels, other, same, cbv, upload, same_card] = [0, 1, 2, 3, 4, 5].map(waits);
+        let [loose, small, middle, big] = [6, 7, 8, 9].map(waits);
         tracing::info!(
             "refreshes' waits for submissions per frame, by reason: bottom-of-pipe writes \
              {:.1} ({:.1} ms), another copy's writes {:.1} ({:.1} ms), this copy's writes over \
-             pages the title wrote {:.1} ({:.1} ms; of them on the card {:.1}, {:.1} ms), CBV \
-             copies reading it {:.1} ({:.1} ms), uploads to the card {:.1} ({:.1} ms)",
+             pages the title wrote {:.1} ({:.1} ms; of them on the card {:.1}, {:.1} ms; in \
+             system memory, loose windows {:.1}, {:.1} ms, buffers under 64 KiB {:.1}, {:.1} ms, \
+             under 1 MiB {:.1}, {:.1} ms, larger {:.1}, {:.1} ms), CBV copies reading it {:.1} \
+             ({:.1} ms), uploads to the card {:.1} ({:.1} ms)",
             labels.0,
             labels.1,
             other.0,
@@ -331,6 +342,14 @@ pub(crate) fn log(frames: f64) {
             same.1 + same_card.1,
             same_card.0,
             same_card.1,
+            loose.0,
+            loose.1,
+            small.0,
+            small.1,
+            middle.0,
+            middle.1,
+            big.0,
+            big.1,
             cbv.0,
             cbv.1,
             upload.0,

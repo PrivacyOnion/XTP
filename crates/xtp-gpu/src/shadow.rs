@@ -72,7 +72,7 @@ use crate::watch::PAGE;
 #[path = "shadow_after.rs"]
 mod after;
 #[path = "shadow_writable.rs"]
-mod writable;
+pub(crate) mod writable;
 #[cfg(test)]
 pub(crate) use writable::register;
 pub(crate) use writable::register_as;

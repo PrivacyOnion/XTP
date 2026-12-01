@@ -5839,7 +5839,7 @@ impl Batch<'_> {
                 for (value, reason) in value.map(card).into_iter().chain(upload) {
                     if max_settle.is_none_or(|cur| value > cur) {
                         max_settle = Some(value);
-                        why = Some(reason);
+                        why = Some((reason, shadow));
                     }
                 }
             }
@@ -5850,8 +5850,9 @@ impl Batch<'_> {
                 let started = std::time::Instant::now();
                 self.settle_up_to(Some(value));
                 #[cfg(feature = "diagnostics")]
-                if let Some(why) = why {
-                    crate::copystat::refresh_wait(why, started.elapsed().as_micros() as u64);
+                if let Some((why, shadow)) = why {
+                    let us = started.elapsed().as_micros() as u64;
+                    crate::copystat::refresh_wait(why, us, shadow);
                 }
                 #[cfg(not(feature = "diagnostics"))]
                 let _ = why;

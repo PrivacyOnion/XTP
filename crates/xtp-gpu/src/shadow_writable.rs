@@ -44,6 +44,26 @@ pub(crate) fn register_as(resource: usize, start: u64, len: u64, writable: bool)
     }
 }
 
+/// For the count of refreshes' waits by reason: the kind of a copy in
+/// system memory, a window of loose title memory (0), else a title
+/// buffer's under 64 KiB (1), under 1 MiB (2) or larger (3).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn kind(shadow: &super::Shadow) -> usize {
+    let key = (shadow.start, shadow.len);
+    let windows = super::lock(&super::LOOSE);
+    if windows
+        .get(&key)
+        .is_some_and(|s| std::ptr::eq(&**s, shadow))
+    {
+        return 0;
+    }
+    match shadow.len {
+        ..0x1_0000 => 1,
+        0x1_0000..0x10_0000 => 2,
+        _ => 3,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
