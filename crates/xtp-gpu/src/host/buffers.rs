@@ -4,10 +4,9 @@
 //! copy of title memory, per upload, budget word or scratch chunk paid one
 //! on a title thread: 25 % of the loading screen's time and 33 % of the
 //! world's, with `shadow::find`'s lock held across the wait by the thread
-//! that paid it. Here each buffer is a placed resource in a heap that a
-//! thread of ours made beforehand (one admission per heap): placing one
-//! allocates nothing in VidMm. The card's heaps are of [`HEAP`] bytes, the
-//! system memory ones of [`system_heap`]'s.
+//! that paid it. Here each buffer is a placed resource in a heap of
+//! [`HEAP`] bytes that a thread of ours made beforehand (one admission per
+//! heap): placing one allocates nothing in VidMm.
 //!
 //! Each buffer keeps its own resource (and so its own resource state:
 //! copies, indirect arguments and #334's barriers move whole resources),
@@ -17,7 +16,7 @@
 //! the resource holds a [`Lease`] as private data, which D3D12 releases
 //! with it.
 //!
-//! The reserve thread keeps at least half a heap free in each pool
+//! The reserve thread keeps at least [`RESERVE`] bytes free in each pool
 //! (bounded by the remaining payload budget for VRAM copies),
 //! makes a heap when a thread waits for room, and releases empty heaps
 //! past one heap's worth of spare room; while the host is short of memory
@@ -73,32 +72,8 @@ const ALIGN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
 const HEAP: u64 = 256 << 20;
 #[cfg(test)]
 const HEAP: u64 = 4 << 20;
-/// Free bytes the reserve thread keeps in the card's pool (half a heap in
-/// each pool, [`Pool::reserve_target`]).
-#[cfg(test)]
+/// Free bytes the reserve thread keeps in each pool.
 const RESERVE: u64 = HEAP / 2;
-
-/// The bytes of a system or upload heap: `XTP_BUFFER_HEAP_MB` (64, at
-/// least 4), as `value`. Both are pinned in RAM while resident, and only an
-/// empty heap goes back: with heaps of 256 MiB a world session's upload
-/// pool held 768 MiB for 310 to 460 used, its system pool 1536 for 1160 to
-/// 1250, the free room spread over heaps none of which emptied, with 0.5
-/// to 1 GiB of the host's RAM left.
-fn system_heap_of(value: Option<&str>) -> u64 {
-    let mb = value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(64);
-    mb.max(4) << 20
-}
-
-/// [`system_heap_of`] `XTP_BUFFER_HEAP_MB`, read once ([`HEAP`] in tests).
-fn system_heap() -> u64 {
-    if cfg!(test) {
-        return HEAP;
-    }
-    static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| system_heap_of(std::env::var("XTP_BUFFER_HEAP_MB").ok().as_deref()))
-}
 /// How long an empty heap beyond the reserve stays while the host is short
 /// of memory ([`Weigh::lean`]): past it the heap's slack goes back to the
 /// OS. System and upload heaps are pinned in RAM while resident, and a
@@ -340,8 +315,6 @@ struct Room {
 /// The heaps of one kind of buffer.
 pub(crate) struct Pool {
     kind: Kind,
-    /// The bytes of its heaps: [`HEAP`] on the card, else [`system_heap`].
-    heap: u64,
     device: ID3D12Device,
     state: Mutex<State>,
     /// Signalled when room is given back or wanted, and when a heap is made.
@@ -720,11 +693,6 @@ impl Pool {
     fn new(kind: Kind, device: &ID3D12Device) -> Self {
         Self {
             kind,
-            heap: if kind == Kind::Card {
-                HEAP
-            } else {
-                system_heap()
-            },
             device: device.clone(),
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -818,12 +786,11 @@ impl Pool {
     /// already consume the payload budget; making a speculative heap beyond
     /// it wastes residency. System/upload pools keep their usual reserve.
     fn reserve_target(&self, state: &State) -> u64 {
-        let reserve = self.heap / 2;
         if self.kind == Kind::Card {
             let used = state.reserved() - state.free();
-            reserve.min(crate::shadow::card_budget().saturating_sub(used))
+            RESERVE.min(crate::shadow::card_budget().saturating_sub(used))
         } else {
-            reserve
+            RESERVE
         }
     }
 
@@ -848,11 +815,7 @@ impl Pool {
                     let weigh = Weigh {
                         spare,
                         target,
-                        slack: if self.kind == Kind::Card {
-                            0
-                        } else {
-                            self.heap
-                        },
+                        slack: if self.kind == Kind::Card { 0 } else { HEAP },
                         lean: crate::host::pressure::ram_short()
                             || crate::host::pressure::pressured(),
                         now: std::time::Instant::now(),
@@ -883,12 +846,12 @@ impl Pool {
                 continue;
             }
             self.lock().growing = true;
-            let heap = self.make_heap(self.heap);
+            let heap = self.make_heap(HEAP);
             let mut s = self.lock();
             s.growing = false;
             match heap {
                 Some(heap) => {
-                    s.add(heap, self.heap);
+                    s.add(heap, HEAP);
                 }
                 None => s.failed = true,
             }
@@ -909,7 +872,7 @@ impl Pool {
             }
             return Some(found);
         }
-        if len > self.heap {
+        if len > HEAP {
             drop(s);
             let heap = self.make_heap(len)?;
             let mut s = self.lock();
@@ -1270,14 +1233,6 @@ mod tests {
     /// [`pick`]: the fullest heap with room takes a buffer, not the one
     /// whose largest range fits best.
     #[test]
-    fn system_heaps_are_64_mib_by_default_and_4_at_least() {
-        assert_eq!(system_heap_of(None), 64 << 20);
-        assert_eq!(system_heap_of(Some(" 256 ")), 256 << 20);
-        assert_eq!(system_heap_of(Some("1")), 4 << 20);
-        assert_eq!(system_heap_of(Some("lots")), 64 << 20);
-    }
-
-    #[test]
     fn buffers_go_to_the_fullest_heap_with_room() {
         const M: u64 = 1 << 20;
         // A nearly empty heap whose largest range fits best, a fuller one,
@@ -1409,7 +1364,6 @@ mod tests {
         // for ever), so it is given heaps by hand.
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             kind: Kind::System,
-            heap: HEAP,
             device: host.device.clone(),
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -1484,7 +1438,6 @@ mod tests {
         eprintln!("{test}: GPU upload heaps {supported}, UMA {uma}");
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             kind: Kind::Upload,
-            heap: HEAP,
             device: host.device.clone(),
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -1525,7 +1478,6 @@ mod tests {
         let host = gpu.host();
         let pool: &'static Pool = Box::leak(Box::new(Pool {
             kind: Kind::Upload,
-            heap: HEAP,
             device: host.device.clone(),
             state: Mutex::default(),
             changed: Condvar::new(),
