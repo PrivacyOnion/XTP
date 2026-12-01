@@ -106,9 +106,11 @@ pub(crate) enum C {
     /// Submissions whose card passes waited on the GPU for an earlier
     /// copy-back (`Batch::gpu_write`), and refreshes over a range in
     /// flight that a closer look let go without waiting
-    /// (`Shadow::card_holds`).
+    /// (`Shadow::holds_title`).
     CardGated,
     CardHeld,
+    /// Those refreshes over copies in system memory.
+    SystemHeld,
     /// `XTP_FULL_REFRESH=<n>`: host copies taken whole before a
     /// submission, their bytes and time in microseconds.
     FullRefreshes,
@@ -327,13 +329,15 @@ pub(crate) fn log(frames: f64) {
     if (0..REASONS).any(|i| waits(i).0 > 0.0) {
         let [labels, other, same, cbv, upload, same_card] = [0, 1, 2, 3, 4, 5].map(waits);
         let [loose, small, middle, big] = [6, 7, 8, 9].map(waits);
+        let held = c[C::SystemHeld as usize];
         tracing::info!(
             "refreshes' waits for submissions per frame, by reason: bottom-of-pipe writes \
              {:.1} ({:.1} ms), another copy's writes {:.1} ({:.1} ms), this copy's writes over \
              pages the title wrote {:.1} ({:.1} ms; of them on the card {:.1}, {:.1} ms; in \
              system memory, loose windows {:.1}, {:.1} ms, buffers under 64 KiB {:.1}, {:.1} ms, \
              under 1 MiB {:.1}, {:.1} ms, larger {:.1}, {:.1} ms), CBV copies reading it {:.1} \
-             ({:.1} ms), uploads to the card {:.1} ({:.1} ms)",
+             ({:.1} ms), uploads to the card {:.1} ({:.1} ms); in system memory {:.1} went on \
+             after a closer look",
             labels.0,
             labels.1,
             other.0,
@@ -354,6 +358,7 @@ pub(crate) fn log(frames: f64) {
             cbv.1,
             upload.0,
             upload.1,
+            held,
         );
     }
     if let Some(cards) = crate::shadow::card_summary() {

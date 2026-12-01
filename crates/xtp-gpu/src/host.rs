@@ -5803,16 +5803,17 @@ impl Batch<'_> {
                 let above = max_settle.or(settled_floor);
                 // Pages are written as a whole as far as the journal knows
                 // (64 KiB): over a range a submission in flight writes
-                // through a copy on the card, a page the title wrote
-                // elsewhere is looked at closer (`Shadow::card_holds`),
-                // unless a copy-back ran meanwhile.
-                let quiet = shadow.carded().then(|| host.timeline.quiet()).flatten();
+                // through the same copy, a page the title wrote elsewhere
+                // is looked at closer (`Shadow::holds_title`), unless a
+                // copy-back ran meanwhile. In system memory that spares
+                // the wait while the GPU has not written the range yet.
+                let quiet = host.timeline.quiet();
                 let held = std::cell::Cell::new(false);
                 let value = host
                     .timeline
                     .refresh_conflict_why(copy, *from, *to, above, |a, b| {
                         is_stale(a, b)
-                            && !(quiet.is_some() && shadow.card_holds(a, b) && {
+                            && !(quiet.is_some() && shadow.holds_title(a, b) && {
                                 held.set(true);
                                 true
                             })
@@ -5823,7 +5824,15 @@ impl Batch<'_> {
                 } else {
                     #[cfg(feature = "diagnostics")]
                     if held.get() {
-                        crate::copystat::add(crate::copystat::C::CardHeld, 1);
+                        use crate::copystat::{C, add};
+                        add(
+                            if shadow.carded() {
+                                C::CardHeld
+                            } else {
+                                C::SystemHeld
+                            },
+                            1,
+                        );
                     }
                     value
                 };

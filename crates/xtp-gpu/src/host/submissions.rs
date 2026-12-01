@@ -185,13 +185,15 @@ fn shader_writes_are_written_back_after_the_gpu_work() {
     assert_eq!(words_at(copy), want, "the second read the first's output");
 }
 
-/// Memory the title wrote since the host copy took it is refreshed only
-/// once the submission whose shaders write it has finished: the refresh
-/// then brings the title's write together with the shaders'.
+/// Memory the title wrote since the host copy took it, beside the range a
+/// submission in flight's shaders write in the same page, is refreshed
+/// without waiting for it (`Shadow::holds_title`: the GPU has not written
+/// the range yet): the refresh leaves that range to the shaders, and the
+/// second submission reads their output, the title's write kept.
 #[test]
-fn a_refresh_of_memory_the_title_wrote_waits_for_the_shaders_writing_it() {
+fn a_refresh_of_memory_the_title_wrote_beside_the_shaders_does_not_wait() {
     let test =
-        "host::submissions::a_refresh_of_memory_the_title_wrote_waits_for_the_shaders_writing_it";
+        "host::submissions::a_refresh_of_memory_the_title_wrote_beside_the_shaders_does_not_wait";
     let _serial = serial();
     let Some(gpu) = device(test) else { return };
     let host = gpu.host();
@@ -217,11 +219,10 @@ fn a_refresh_of_memory_the_title_wrote_waits_for_the_shaders_writing_it() {
             host.execute(&[&second.0]);
             let _ = done.send(());
         });
-        // Held by the first, which the GPU has not run.
-        let waited = submitted.recv_timeout(std::time::Duration::from_millis(300));
-        assert!(waited.is_err(), "the second waits for the first");
+        // Not held by the first, which the GPU has not run.
+        let waited = submitted.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(waited.is_ok(), "the second does not wait for the first");
         gate.open();
-        submitted.recv().unwrap();
     });
     host.drain();
     let want: Vec<u32> = (0..64).map(pattern).collect();
@@ -702,7 +703,7 @@ fn frame_in_flight(host: &'static Host, label: &'static u64) -> (HostList, HostL
 }
 
 /// Whether `f`, on a thread of its own, is still running after 300 ms;
-/// then the gate is opened and `f` waited for.
+/// then the gate is opened and `f` waited for if it was.
 fn waits_for_the_gate(gate: &mut Gate, f: impl FnOnce() + Send) -> bool {
     let (done, ended) = std::sync::mpsc::channel();
     std::thread::scope(|s| {
@@ -714,7 +715,9 @@ fn waits_for_the_gate(gate: &mut Gate, f: impl FnOnce() + Send) -> bool {
             .recv_timeout(std::time::Duration::from_millis(300))
             .is_err();
         gate.open();
-        ended.recv().unwrap();
+        if waited {
+            ended.recv().unwrap();
+        }
         waited
     })
 }
@@ -845,10 +848,10 @@ fn the_title_waits_for_its_fence_and_finds_what_the_frame_in_flight_wrote() {
 }
 
 /// The next frame's refresh of memory the frame in flight's shaders write
-/// waits for that frame when the title wrote the page meanwhile (as it
-/// may, beside the GPU's range): the in-flight checks hold across a
-/// present. The next frame reads the first one's output, and the title's
-/// write is kept.
+/// leaves their range when the title wrote the page meanwhile, beside it,
+/// without waiting for that frame (its GPU has not run): the in-flight
+/// checks hold across a present. The next frame reads the first one's
+/// output, and the title's write is kept.
 #[test]
 fn the_next_frame_leaves_what_the_frame_in_flight_writes() {
     let test = "host::submissions::the_next_frame_leaves_what_the_frame_in_flight_writes";
@@ -876,8 +879,8 @@ fn the_next_frame_leaves_what_the_frame_in_flight_writes() {
     let second = Shared(second);
     let waited = waits_for_the_gate(&mut gate, || host.submit(&[second.get()]));
     assert!(
-        waited,
-        "the next frame's refresh waits for the frame in flight"
+        !waited,
+        "the next frame's refresh leaves the frame in flight's range"
     );
     host.flip();
     host.drain();

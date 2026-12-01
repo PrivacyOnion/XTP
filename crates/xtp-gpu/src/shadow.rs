@@ -2437,14 +2437,14 @@ impl Shadow {
         self.stale_polled(from, to)
     }
 
-    /// For a copy on the card, whether its CPU side holds title memory's
-    /// bytes over `[from, to)` (at most 1 MiB), a range a submission in
-    /// flight writes: there it is the card's bytes from before that
-    /// submission, which nothing changes until its copy-back.
-    pub(crate) fn card_holds(&self, from: usize, to: usize) -> bool {
+    /// Whether the copy's bytes over `[from, to)` (at most 1 MiB), which a
+    /// submission in flight writes, are title memory's: a card's CPU side
+    /// is the card's from before it until its copy-back; in system memory
+    /// what the GPU wrote differs, or is the title's.
+    pub(crate) fn holds_title(&self, from: usize, to: usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        if self.card.is_none() || from >= to || to - from > 1 << 20 {
+        if from >= to || to - from > 1 << 20 {
             return false;
         }
         thread_local! {

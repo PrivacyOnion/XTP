@@ -256,7 +256,7 @@ impl<W> Timeline<W> {
 
     /// While no submission is being finished, the number of those whose
     /// finishing began: a check made between two equal answers saw no
-    /// copy-back run (`Shadow::card_holds`). `None` while one runs.
+    /// copy-back run (`Shadow::holds_title`). `None` while one runs.
     pub(crate) fn quiet(&self) -> Option<u64> {
         let taken = self.taken.load(Ordering::Acquire);
         (self.done.load(Ordering::Acquire) == taken).then_some(taken)

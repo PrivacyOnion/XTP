@@ -161,10 +161,26 @@ fn a_refresh_under_a_cbv_copy_in_flight_waits_only_off_the_card() {
 /// it, the refresh waits.
 #[test]
 fn a_refresh_beside_a_write_in_flight_on_the_card_does_not_wait() {
+    refresh_beside_a_write_in_flight(
+        "shadow::tests::gate::a_refresh_beside_a_write_in_flight_on_the_card_does_not_wait",
+        true,
+    );
+}
+
+/// The same with a copy in system memory, the submission held before its
+/// GPU writes the range: the copy's bytes there are still title memory's.
+#[test]
+fn a_refresh_beside_a_write_in_flight_in_system_memory_does_not_wait() {
+    refresh_beside_a_write_in_flight(
+        "shadow::tests::gate::a_refresh_beside_a_write_in_flight_in_system_memory_does_not_wait",
+        false,
+    );
+}
+
+fn refresh_beside_a_write_in_flight(test: &str, card: bool) {
     use crate::testgpu::{Kernel, Pass, pattern};
-    let test = "shadow::tests::gate::a_refresh_beside_a_write_in_flight_on_the_card_does_not_wait";
     let vars = [
-        ("XTP_CARD_BUFFERS", "1"),
+        ("XTP_CARD_BUFFERS", if card { "1" } else { "0" }),
         ("XTP_CARD_BUFFERS_MIN_KB", "64"),
         ("XTP_CARD_BUFFERS_MB", "4"),
     ];
@@ -177,7 +193,7 @@ fn a_refresh_beside_a_write_in_flight_on_the_card_does_not_wait() {
         let kernel = Kernel::new(host);
         for (resource, beside) in [(0x6a81, true), (0x6a82, false)] {
             let (at, shadow) = held_buffer(host, resource, 256 << 10);
-            assert!(shadow.carded());
+            assert_eq!(shadow.carded(), card);
             let (piece, out) = (at + (1 << 16), at + (3 << 16));
             let (s1, s2) = (host.new_list().unwrap(), host.new_list().unwrap());
             kernel.dispatch(&s1, Pass::Fill, at, piece);
