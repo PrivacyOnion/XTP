@@ -50,6 +50,7 @@ pub const SWITCHES: &[&str] = &[
     "XTP_PLANE_NOW",
     "XTP_HEAP_SYNC",
     "XTP_CARD_GATE",
+    "XTP_PIPELINE_LOW_PRIORITY",
 ];
 
 /// Switches read once, when shaders are translated or pipelines made,
