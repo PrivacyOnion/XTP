@@ -5830,7 +5830,13 @@ impl Batch<'_> {
                 let upload = shadow
                     .card_upload_conflict(*from, *to, completed, is_stale)
                     .map(|value| (value, timeline::RefreshWait::Upload));
-                for (value, reason) in value.into_iter().chain(upload) {
+                let card = |(value, why)| match why {
+                    timeline::RefreshWait::Same if shadow.carded() => {
+                        (value, timeline::RefreshWait::SameCard)
+                    }
+                    _ => (value, why),
+                };
+                for (value, reason) in value.map(card).into_iter().chain(upload) {
                     if max_settle.is_none_or(|cur| value > cur) {
                         max_settle = Some(value);
                         why = Some(reason);

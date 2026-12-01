@@ -182,6 +182,8 @@ pub(crate) enum RefreshWait {
     /// An upload to a copy on the card reads the range
     /// (`Shadow::card_upload_conflict`).
     Upload,
+    /// [`RefreshWait::Same`] for a copy on the card (told by the caller).
+    SameCard,
 }
 
 /// The title memory a submission's GPU work touches.
