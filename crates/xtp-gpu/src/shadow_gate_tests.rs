@@ -50,15 +50,33 @@ fn held_buffer(host: &crate::host::Host, resource: usize, len: u64) -> (u64, Arc
 /// first's) for a write of its own.
 #[test]
 fn a_write_in_a_piece_in_flight_waits_on_the_gpu_and_keeps_title_writes() {
+    write_in_a_piece_in_flight(
+        "shadow::tests::gate::a_write_in_a_piece_in_flight_waits_on_the_gpu_and_keeps_title_writes",
+        false,
+    );
+}
+
+/// The same with the read map on, as in game (`crate::readmap`).
+#[test]
+fn a_write_in_a_piece_in_flight_waits_on_the_gpu_with_the_read_map() {
+    write_in_a_piece_in_flight(
+        "shadow::tests::gate::a_write_in_a_piece_in_flight_waits_on_the_gpu_with_the_read_map",
+        true,
+    );
+}
+
+fn write_in_a_piece_in_flight(test: &str, read_map: bool) {
     use crate::testgpu::{Kernel, Pass, pattern};
-    let test =
-        "shadow::tests::gate::a_write_in_a_piece_in_flight_waits_on_the_gpu_and_keeps_title_writes";
     let vars = [
         ("XTP_CARD_BUFFERS", "1"),
         ("XTP_CARD_BUFFERS_MIN_KB", "64"),
         ("XTP_CARD_BUFFERS_MB", "4"),
     ];
     alone_with(test, &vars, || {
+        if read_map {
+            crate::configure_copy_back(None);
+            assert!(crate::readmap::enabled());
+        }
         let _serial = crate::host::submissions::serial();
         let Some(gpu) = crate::testgpu::device(test) else {
             return;

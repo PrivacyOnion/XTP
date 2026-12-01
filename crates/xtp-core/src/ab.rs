@@ -49,6 +49,7 @@ pub const SWITCHES: &[&str] = &[
     "XTP_RT_PATH",
     "XTP_PLANE_NOW",
     "XTP_HEAP_SYNC",
+    "XTP_CARD_GATE",
 ];
 
 /// Switches read once, when shaders are translated or pipelines made,

@@ -181,15 +181,12 @@ pub(crate) static GATED: AtomicU64 = AtomicU64::new(0);
 /// Whether a GPU write through a copy in the card's memory leaves the
 /// earlier submissions writing the same pieces of it in flight, its card
 /// passes waiting for their copy-back on the GPU ([`Batch::gpu_write`]):
-/// unless `XTP_CARD_GATE=0`.
+/// unless `XTP_CARD_GATE=0`. `XTP_CARD_GATE=ab` alternates off and on
+/// within one run ([`xtp_core::ab`]), to compare them on the same scene.
 fn card_gates_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| card_gates_for(std::env::var("XTP_CARD_GATE").ok().as_deref()))
-}
-
-/// [`card_gates_on`] for `XTP_CARD_GATE`'s value: on unless `0`.
-fn card_gates_for(setting: Option<&str>) -> bool {
-    setting.is_none_or(|v| v.trim() != "0")
+    static ON: std::sync::LazyLock<xtp_core::ab::Switch<bool>> =
+        std::sync::LazyLock::new(|| xtp_core::ab::switch("XTP_CARD_GATE", true));
+    ON.get()
 }
 
 /// The parts of [`SUBMISSION_US`].
@@ -1833,14 +1830,6 @@ mod tests {
         assert!(sync_asked(Some(OsStr::new("yes"))));
     }
 
-    #[test]
-    fn card_gates_follow_their_variable() {
-        assert!(card_gates_for(None));
-        assert!(card_gates_for(Some("1")));
-        assert!(!card_gates_for(Some("0")));
-        assert!(!card_gates_for(Some(" 0 ")));
-    }
-
     /// GPU copy destinations go back to title memory merged per host copy:
     /// overlapping and touching ranges as one, gaps left alone.
     #[test]
@@ -3177,11 +3166,20 @@ impl Host {
 
     /// Whether a GPU write through a copy in the card's memory may leave
     /// the earlier submissions writing the same pieces in flight
-    /// ([`Batch::gpu_write`]): [`card_gates_on`], the completion thread runs
-    /// (a wait for the GPU must not need its caller to copy back), and
-    /// copy-backs do not go through the read map.
+    /// ([`Batch::gpu_write`]): [`card_gates_on`] and the completion thread
+    /// runs (a wait for the GPU must not need its caller to copy back).
+    ///
+    /// With the read map (`crate::readmap`, on in game) a copy-back
+    /// publishes the pieces of section views for the title's first touch,
+    /// and its CPU side takes the card's bytes there, as the rule of
+    /// `Shadow::card_put_back` would; it merges the other pieces as without
+    /// it. The copy-backs and their publications still come in submission
+    /// order, with the bytes they had when each submission waited for the
+    /// one before. Until that was seen, the read map turned these waits on
+    /// the GPU off, and a world session's GPU writes waited 70 to 77 ms a
+    /// frame on the CPU.
     fn card_gates(&self) -> bool {
-        card_gates_on() && self.finisher_up.load(Ordering::Acquire) && !crate::readmap::enabled()
+        card_gates_on() && self.finisher_up.load(Ordering::Acquire)
     }
 
     /// Finishes every submission made so far.
