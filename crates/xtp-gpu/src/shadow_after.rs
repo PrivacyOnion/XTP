@@ -17,12 +17,17 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use super::Card;
 
-/// The buffer, and where it is mapped.
+/// The buffer, where it is mapped, and the second ([`super::now_secs`])
+/// a submission last wrote the copy.
 pub(super) struct After {
     buffer: ID3D12Resource,
     data: *mut u8,
     bytes: u64,
+    written: AtomicU64,
 }
+
+/// An after unwritten this many seconds counts as idle in the summary.
+const IDLE_SECS: u64 = 10;
 
 impl Drop for After {
     fn drop(&mut self) {
@@ -48,6 +53,7 @@ pub(super) fn made(
         buffer,
         data,
         bytes,
+        written: AtomicU64::new(super::now_secs()),
     })
 }
 
@@ -57,7 +63,11 @@ pub(super) fn made(
 /// changes nothing, and the copy-back finds nothing written: the GPU's
 /// writes are lost, which is said.
 pub(super) fn make(card: &Card) {
-    if card.after.get().is_some() {
+    if let Some(after) = card.after.get() {
+        let now = super::now_secs();
+        if after.written.load(Ordering::Relaxed) != now {
+            after.written.store(now, Ordering::Relaxed);
+        }
         return;
     }
     let made = super::host().and_then(|host| host.shared_buffer(card.bytes));
@@ -78,6 +88,7 @@ pub(super) fn make(card: &Card) {
         buffer,
         data,
         bytes: card.bytes,
+        written: AtomicU64::new(super::now_secs()),
     });
 }
 
@@ -93,11 +104,28 @@ pub(super) fn data(card: &Card, own: *mut u8) -> *mut u8 {
     card.after.get().map_or(own, |a| a.data)
 }
 
-/// For the summary of the copies on the card: how many have an after.
+/// For the summary of the copies on the card: how many have an after, and
+/// of them those no submission wrote for [`IDLE_SECS`] (which a release of
+/// idle afters would give back).
 pub(super) fn summary() -> String {
+    let now = super::now_secs();
+    let (mut idle, mut idle_bytes) = (0, 0);
+    for shadow in super::lock(&super::CARDED)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+    {
+        if let Some(after) = shadow.card.as_ref().and_then(|c| c.after.get())
+            && now.saturating_sub(after.written.load(Ordering::Relaxed)) >= IDLE_SECS
+        {
+            idle += 1;
+            idle_bytes += after.bytes;
+        }
+    }
     format!(
-        "{} written by the GPU so far ({} MiB in system memory)",
+        "{} written by the GPU so far ({} MiB in system memory; {idle} of them, {} MiB, \
+         unwritten for {IDLE_SECS} s)",
         MADE.load(Ordering::Relaxed),
-        BYTES.load(Ordering::Relaxed) >> 20
+        BYTES.load(Ordering::Relaxed) >> 20,
+        idle_bytes >> 20
     )
 }
