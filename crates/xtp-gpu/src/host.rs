@@ -37,6 +37,8 @@ mod twins;
 /// For tests elsewhere that hold submissions in flight.
 #[cfg(test)]
 pub(crate) use submissions::Gate;
+#[cfg(feature = "diagnostics")]
+pub(crate) use timeline::RefreshWait;
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -5785,6 +5787,8 @@ impl Batch<'_> {
         if let Some(host) = self.host {
             let completed = host.completed();
             let mut max_settle: Option<u64> = None;
+            // Why the newest submission waited for was asked (diagnostics).
+            let mut why = None;
             let settled_floor = (self.settled > 0).then_some(self.settled);
             for (shadow, from, to) in ranges {
                 let copy = std::sync::Arc::as_ptr(shadow) as usize;
@@ -5804,18 +5808,18 @@ impl Batch<'_> {
                 // unless a copy-back ran meanwhile.
                 let quiet = shadow.carded().then(|| host.timeline.quiet()).flatten();
                 let held = std::cell::Cell::new(false);
-                let value =
-                    host.timeline
-                        .refresh_conflict_above(copy, *from, *to, above, |a, b| {
-                            is_stale(a, b)
-                                && !(quiet.is_some() && shadow.card_holds(a, b) && {
-                                    held.set(true);
-                                    true
-                                })
-                        });
+                let value = host
+                    .timeline
+                    .refresh_conflict_why(copy, *from, *to, above, |a, b| {
+                        is_stale(a, b)
+                            && !(quiet.is_some() && shadow.card_holds(a, b) && {
+                                held.set(true);
+                                true
+                            })
+                    });
                 let value = if held.get() && host.timeline.quiet() != quiet {
                     host.timeline
-                        .refresh_conflict_above(copy, *from, *to, above, is_stale)
+                        .refresh_conflict_why(copy, *from, *to, above, is_stale)
                 } else {
                     #[cfg(feature = "diagnostics")]
                     if held.get() {
@@ -5823,17 +5827,28 @@ impl Batch<'_> {
                     }
                     value
                 };
-                if let Some(value) = value {
-                    max_settle = Some(max_settle.map_or(value, |cur| cur.max(value)));
-                }
-                if let Some(value) = shadow.card_upload_conflict(*from, *to, completed, is_stale) {
-                    max_settle = Some(max_settle.map_or(value, |cur| cur.max(value)));
+                let upload = shadow
+                    .card_upload_conflict(*from, *to, completed, is_stale)
+                    .map(|value| (value, timeline::RefreshWait::Upload));
+                for (value, reason) in value.into_iter().chain(upload) {
+                    if max_settle.is_none_or(|cur| value > cur) {
+                        max_settle = Some(value);
+                        why = Some(reason);
+                    }
                 }
             }
             if let Some(value) = max_settle
                 && value > self.settled
             {
+                #[cfg(feature = "diagnostics")]
+                let started = std::time::Instant::now();
                 self.settle_up_to(Some(value));
+                #[cfg(feature = "diagnostics")]
+                if let Some(why) = why {
+                    crate::copystat::refresh_wait(why, started.elapsed().as_micros() as u64);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = why;
                 (polled_now, unwatched) = poll_ranges(ranges);
             }
         }

@@ -166,6 +166,24 @@ struct Summary {
 
 type Signal = Box<dyn FnOnce() + Send>;
 
+/// Why a refresh waits for a submission in flight
+/// ([`Timeline::refresh_conflict_why`]), for the diagnostics' count of
+/// refresh waits by reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefreshWait {
+    /// Its bottom-of-pipe writes (labels) overlap the range.
+    Labels,
+    /// Its shaders or copies write the range through another host copy.
+    Other,
+    /// They write it through this copy, over pages the title wrote since.
+    Same,
+    /// A queued CBV copy of it reads this copy's bytes the title wrote.
+    Cbv,
+    /// An upload to a copy on the card reads the range
+    /// (`Shadow::card_upload_conflict`).
+    Upload,
+}
+
 /// The title memory a submission's GPU work touches.
 #[derive(Default)]
 pub(crate) struct Touches {
@@ -557,6 +575,7 @@ impl<W> Timeline<W> {
     }
 
     /// Like [`Timeline::refresh_conflict`], ignoring entries at or below `above`.
+    #[cfg(test)]
     pub(crate) fn refresh_conflict_above(
         &self,
         copy: usize,
@@ -565,6 +584,19 @@ impl<W> Timeline<W> {
         above: Option<u64>,
         stale: impl Fn(usize, usize) -> bool,
     ) -> Option<u64> {
+        self.refresh_conflict_why(copy, from, to, above, stale)
+            .map(|(value, _)| value)
+    }
+
+    /// [`Timeline::refresh_conflict_above`], with why the refresh waits.
+    pub(crate) fn refresh_conflict_why(
+        &self,
+        copy: usize,
+        from: usize,
+        to: usize,
+        above: Option<u64>,
+        stale: impl Fn(usize, usize) -> bool,
+    ) -> Option<(u64, RefreshWait)> {
         if from >= to {
             return None;
         }
@@ -588,35 +620,35 @@ impl<W> Timeline<W> {
                     reads.0[first..]
                         .iter()
                         .take_while(|&&(a, _)| a < to)
-                        .map(|&(a, b)| (e.value, a.max(from), b.min(to))),
+                        .map(|&(a, b)| (e.value, a.max(from), b.min(to), RefreshWait::Cbv)),
                 );
             }
             if !e.writes.overlaps(from, to) {
                 continue;
             }
             if e.labels.overlaps(from, to) {
-                must = Some(e.value);
+                must = Some((e.value, RefreshWait::Labels));
                 break;
             }
             let writes = e.shaders.iter().chain(&e.copies);
             let mut hit_other = false;
             for &(c, a, b) in writes.filter(|&&(_, a, b)| a < to && b > from) {
                 if c == copy {
-                    parts.push((e.value, a.max(from), b.min(to)));
+                    parts.push((e.value, a.max(from), b.min(to), RefreshWait::Same));
                 } else {
                     hit_other = true;
                 }
             }
             if hit_other {
-                must = Some(e.value);
+                must = Some((e.value, RefreshWait::Other));
                 break;
             }
         }
         // Asked outside the lock, newest first.
         parts
             .into_iter()
-            .find(|&(_, a, b)| stale(a, b))
-            .map(|(v, ..)| v)
+            .find(|&(_, a, b, _)| stale(a, b))
+            .map(|(v, _, _, why)| (v, why))
             .or(must)
     }
 
@@ -1138,6 +1170,44 @@ mod tests {
         assert!(t.try_finish(2, |w| finished.push(w)));
         assert_eq!(finished, vec![2]);
         assert_eq!(t.len(), 0);
+    }
+
+    #[test]
+    fn refresh_conflict_why_tells_each_reason() {
+        let copy = 0x100usize;
+        let other = 0x200usize;
+        let from = 0x10_0000usize;
+        let to = from + 0x1000;
+        let why = |touches: Touches, stale: bool| {
+            let t: Timeline<()> = Timeline::new();
+            t.push(1, touches, ());
+            t.refresh_conflict_why(copy, from, to, None, |_, _| stale)
+        };
+        let labels = Touches {
+            labels: vec![(from, to)],
+            ..Touches::default()
+        };
+        assert_eq!(why(labels, false), Some((1, RefreshWait::Labels)));
+        let others = Touches {
+            shaders: vec![(other, from, to)],
+            ..Touches::default()
+        };
+        assert_eq!(why(others, false), Some((1, RefreshWait::Other)));
+        let same = || Touches {
+            copies: vec![(copy, from, to)],
+            ..Touches::default()
+        };
+        assert_eq!(why(same(), true), Some((1, RefreshWait::Same)));
+        assert_eq!(
+            why(same(), false),
+            None,
+            "the copy holds what it would bring"
+        );
+        let cbv = Touches {
+            cbv_reads: HashMap::from([(copy, vec![(from, to)])]),
+            ..Touches::default()
+        };
+        assert_eq!(why(cbv, true), Some((1, RefreshWait::Cbv)));
     }
 
     #[test]

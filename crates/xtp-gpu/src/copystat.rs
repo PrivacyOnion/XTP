@@ -133,7 +133,21 @@ pub(crate) enum C {
     DeferredBytes,
     CapacityCopies,
     BackScanNs,
-    Count,
+    /// Refreshes' waits for submissions in flight (`Batch::flush_ranges`)
+    /// by reason (`host::timeline::RefreshWait`, in its order), and the
+    /// microseconds each waited.
+    RefreshWaits,
+    RefreshWaitsUs = C::RefreshWaits as isize + REASONS as isize,
+    Count = C::RefreshWaitsUs as isize + REASONS as isize,
+}
+/// The reasons a refresh waits (`host::timeline::RefreshWait`).
+const REASONS: usize = 5;
+
+/// One wait of a refresh, `us` long, for reason `why`.
+pub(crate) fn refresh_wait(why: crate::host::RefreshWait, us: u64) {
+    let i = why as usize;
+    COUNT[C::RefreshWaits as usize + i].fetch_add(1, Relaxed);
+    COUNT[C::RefreshWaitsUs as usize + i].fetch_add(us, Relaxed);
 }
 const COUNTERS: usize = C::Count as usize;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -294,6 +308,31 @@ pub(crate) fn log(frames: f64) {
             mb(c[C::BackComparedSmall as usize]),
             mb(c[C::BackComparedMid as usize]),
             mb(c[C::BackComparedBig as usize]),
+        );
+    }
+    let waits = |i: usize| {
+        (
+            c[C::RefreshWaits as usize + i],
+            ms(c[C::RefreshWaitsUs as usize + i]),
+        )
+    };
+    if (0..REASONS).any(|i| waits(i).0 > 0.0) {
+        let [labels, other, same, cbv, upload] = [0, 1, 2, 3, 4].map(waits);
+        tracing::info!(
+            "refreshes' waits for submissions per frame, by reason: bottom-of-pipe writes \
+             {:.1} ({:.1} ms), another copy's writes {:.1} ({:.1} ms), this copy's writes over \
+             pages the title wrote {:.1} ({:.1} ms), CBV copies reading it {:.1} ({:.1} ms), \
+             uploads to the card {:.1} ({:.1} ms)",
+            labels.0,
+            labels.1,
+            other.0,
+            other.1,
+            same.0,
+            same.1,
+            cbv.0,
+            cbv.1,
+            upload.0,
+            upload.1,
         );
     }
     if let Some(cards) = crate::shadow::card_summary() {
