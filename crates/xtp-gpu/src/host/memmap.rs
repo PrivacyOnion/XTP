@@ -31,12 +31,21 @@ pub(super) struct Map {
     pub(super) private: u64,
     pub(super) mapped: u64,
     pub(super) image: u64,
-    /// Committed with write-combining (upload memory, among others).
+    /// Committed with write-combining (upload memory, among others), and
+    /// the private bytes among them. A world session had 9.4 GiB of such
+    /// private bytes, growing with its textures' heaps in the card's memory
+    /// (`D3D12_HEAP_TYPE_DEFAULT`), while the adapter counted 4.3 GiB of
+    /// system memory for the GPU: what the driver maps of the card's memory
+    /// seems to count in the private bytes, not in RAM.
     pub(super) combined: u64,
+    pub(super) private_combined: u64,
+    /// The host's RAM available and in all, and its committed bytes and
+    /// their limit: whether the private bytes press on RAM.
+    pub(super) host: [u64; 4],
     /// Private bytes below 4 GiB, from there below 1 TiB, and above.
     pub(super) bands: [u64; 3],
-    /// The biggest private allocations: committed bytes and base, biggest
-    /// first.
+    /// The biggest private allocations not write-combined: committed bytes
+    /// and base, biggest first.
     pub(super) largest: Vec<(u64, usize)>,
 }
 
@@ -64,7 +73,11 @@ fn add(
         MEM_PRIVATE => {
             map.private += size;
             map.bands[band(base)] += size;
-            *by_allocation.entry(allocation).or_default() += size;
+            if protect & PAGE_WRITECOMBINE != 0 {
+                map.private_combined += size;
+            } else {
+                *by_allocation.entry(allocation).or_default() += size;
+            }
         }
         MEM_MAPPED => map.mapped += size,
         MEM_IMAGE => map.image += size,
@@ -119,7 +132,30 @@ pub(super) fn walk() -> Map {
         }
     }
     map.largest = biggest(by_allocation, 6);
+    map.host = host_memory();
     map
+}
+
+/// [`Map::host`], from `GetPerformanceInfo` (zeros if it fails).
+fn host_memory() -> [u64; 4] {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
+    };
+    // SAFETY: zeroes are a valid PERFORMANCE_INFORMATION.
+    let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    info.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: a plain query into our own variable, its size given.
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 {
+        return [0; 4];
+    }
+    let page = info.PageSize as u64;
+    [
+        info.PhysicalAvailable,
+        info.PhysicalTotal,
+        info.CommitTotal,
+        info.CommitLimit,
+    ]
+    .map(|pages| pages as u64 * page)
 }
 
 /// The line of `map`.
@@ -131,10 +167,12 @@ fn line(map: &Map, took: Duration) -> String {
         .map(|&(bytes, at)| format!("{} MiB at {at:#x}", mib(bytes)))
         .collect();
     format!(
-        "memory map: committed private {} MiB (below 4 GiB {}, below 1 TiB {}, above {}), mapped \
-         {} MiB, images {} MiB, write-combined {} MiB, in {} regions; biggest private: {}; walked \
-         in {} ms",
+        "memory map: committed private {} MiB (write-combined {}; below 4 GiB {}, below 1 TiB {}, \
+         above {}), mapped {} MiB, images {} MiB, write-combined {} MiB, in {} regions; host RAM \
+         available {} of {} MiB, committed {} of {} MiB; biggest private not write-combined: {}; \
+         walked in {} ms",
         mib(map.private),
+        mib(map.private_combined),
         mib(map.bands[0]),
         mib(map.bands[1]),
         mib(map.bands[2]),
@@ -142,6 +180,10 @@ fn line(map: &Map, took: Duration) -> String {
         mib(map.image),
         mib(map.combined),
         map.regions,
+        mib(map.host[0]),
+        mib(map.host[1]),
+        mib(map.host[2]),
+        mib(map.host[3]),
         largest.join(", "),
         took.as_millis()
     )
@@ -206,8 +248,8 @@ mod tests {
             (12288 + (1 << 20), 1 << 21, 4096)
         );
         assert_eq!(map.bands, [12288, 1 << 20, 0]);
-        assert_eq!(map.combined, 1 << 20);
-        assert_eq!(biggest(by, 1), vec![(1 << 20, 1 << 33)]);
+        assert_eq!((map.combined, map.private_combined), (1 << 20, 1 << 20));
+        assert_eq!(biggest(by, 1), vec![(8192 + 4096, 0x1000)]);
     }
 
     #[test]
@@ -215,6 +257,7 @@ mod tests {
         let map = walk();
         assert!(map.private > 0 && map.image > 0, "{map:?}");
         assert!(!map.largest.is_empty());
+        assert!(map.host[1] > 0 && map.host[0] <= map.host[1], "{map:?}");
         assert!(line(&map, Duration::ZERO).starts_with("memory map: committed private"));
     }
 }
