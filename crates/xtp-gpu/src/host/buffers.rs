@@ -244,14 +244,14 @@ impl State {
         self.heaps.iter().map(|h| h.size).sum()
     }
 
-    /// Takes `len` bytes from the heap whose best fit is smallest: the
-    /// heap, its id, the offset, and the units that may hold old bytes.
+    /// Takes `len` bytes from the heap [`pick`] picks: the heap, its id,
+    /// the offset, and the units that may hold old bytes.
     fn take(&mut self, len: u64) -> Option<Room> {
-        let heap = self
-            .heaps
-            .iter_mut()
-            .filter(|h| h.free.largest() >= len)
-            .min_by_key(|h| h.free.largest())?;
+        let i = pick(
+            self.heaps.iter().map(|h| (h.free.free, h.free.largest())),
+            len,
+        )?;
+        let heap = &mut self.heaps[i];
         let offset = heap.free.take(len)?;
         heap.empty_since = None;
         let mut dirty: Vec<(u64, u64)> = Vec::new();
@@ -286,6 +286,21 @@ impl State {
         });
         id
     }
+}
+
+/// Which of the heaps, given as their free bytes and their largest free
+/// range, takes `len` bytes: of those with room, the fullest, then the one
+/// whose largest range fits best. Buffers gather in the fullest heaps and
+/// the emptiest ones drain, so that the reserve thread can give them back:
+/// it gives back only empty heaps. Picking by best fit alone, a world
+/// session's upload pool held 7 heaps (1,792 MiB of system memory, pinned
+/// while resident) for 364 MiB of buffers, on a host short of RAM.
+fn pick(heaps: impl Iterator<Item = (u64, u64)>, len: u64) -> Option<usize> {
+    heaps
+        .enumerate()
+        .filter(|&(_, (_, largest))| largest >= len)
+        .min_by_key(|&(i, (free, largest))| (free, largest, i))
+        .map(|(i, _)| i)
 }
 
 /// Room taken for a buffer: its heap, the heap's id, the offset, and the
@@ -1213,6 +1228,26 @@ mod tests {
         assert!(by_caller(Kind::Card, 6).contains(&format!("{line}24 MiB in 1")));
         held(Kind::Card, site, 24 << 20, false);
         assert!(!by_caller(Kind::Card, 6).contains(&line));
+    }
+
+    /// [`pick`]: the fullest heap with room takes a buffer, not the one
+    /// whose largest range fits best.
+    #[test]
+    fn buffers_go_to_the_fullest_heap_with_room() {
+        const M: u64 = 1 << 20;
+        // A nearly empty heap whose largest range fits best, a fuller one,
+        // an empty one.
+        let heaps = [(250 * M, 60 * M), (100 * M, 100 * M), (256 * M, 256 * M)];
+        assert_eq!(pick(heaps.into_iter(), 50 * M), Some(1), "the fullest");
+        assert_eq!(
+            pick(heaps.into_iter(), 120 * M),
+            Some(2),
+            "the only one with room"
+        );
+        assert_eq!(pick(heaps.into_iter(), 300 * M), None);
+        // Equally full: the best fit, then the first.
+        let even = [(100 * M, 90 * M), (100 * M, 70 * M), (100 * M, 70 * M)];
+        assert_eq!(pick(even.into_iter(), 60 * M), Some(1));
     }
 
     /// An empty heap goes past the reserve and a heap's slack; short of
