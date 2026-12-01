@@ -6606,7 +6606,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 s.note_lookup(address, end);
                 return Some(s.clone());
             }
-            Some((&key, e)) => (key, e.end, e.generation, writable::over(&map, key, e.end)),
+            Some((&key, e)) => (key, e.end, e.generation, e.writable),
             None => {
                 drop(map);
                 return loose(address, end);
