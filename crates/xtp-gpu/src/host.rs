@@ -26,6 +26,7 @@ mod awake;
 pub(crate) mod buffers;
 pub(crate) mod commit;
 mod frames;
+mod hold;
 #[cfg(feature = "diagnostics")]
 mod memmap;
 pub(crate) mod preparation;
@@ -6482,6 +6483,7 @@ impl Meter {
         // moves on for the next ones (`xtp_core::ab`).
         let ahead = if frames::ahead() { "on" } else { "off" };
         let ab = xtp_core::ab::present(self.since);
+        hold::frame();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "xtp_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
