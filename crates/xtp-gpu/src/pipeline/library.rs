@@ -1310,6 +1310,12 @@ fn library() -> Option<&'static RwLock<Library>> {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
             // This translator's generation alone.
             let place = current().map(|s| &s.place);
+            if let Some(place) = place {
+                tracing::info!(
+                    bytes = file_bytes_at(place).unwrap_or(0),
+                    "host pipeline library opening"
+                );
+            }
             let blob = place.map_or(Blob::None, Blob::open);
             let names = place.and_then(|p| std::fs::read_to_string(&p.names).ok());
             let library = if REBUILD.load(Ordering::SeqCst) {
@@ -1366,15 +1372,23 @@ fn make(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12Pip
 /// adapter or driver change, damage), with the names `names` (the names
 /// file's text) says it holds if they are that blob's.
 fn open(device: &ID3D12Device1, blob: Blob, names: Option<&str>) -> Option<Library> {
+    let began = std::time::Instant::now();
     if !blob.is_empty() {
+        let make_began = std::time::Instant::now();
         match make(device, blob.bytes()) {
             Ok(library) => {
+                let make_ms = make_began.elapsed().as_millis() as u64;
+                let names_began = std::time::Instant::now();
                 let read = names.and_then(|text| Names::read(text, blob.bytes()));
                 SIZE.store(blob.len() as u64, Ordering::Relaxed);
+                let names_ms = names_began.elapsed().as_millis() as u64;
                 tracing::info!(
                     bytes = blob.len(),
                     mapped = matches!(blob, Blob::Mapped(_)),
                     names = read.as_ref().map(|(n, _)| n.held.len()),
+                    make_ms,
+                    names_ms,
+                    ms = began.elapsed().as_millis() as u64,
                     "host pipeline library loaded"
                 );
                 let (names, file) = match read {

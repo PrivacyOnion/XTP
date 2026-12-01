@@ -145,11 +145,15 @@ fn factory() -> Option<&'static ID3D12DeviceFactory> {
                 }
             };
             let dir = sdk_dir_beside(&exe)?;
-            match load_in(&dir) {
+            let began = std::time::Instant::now();
+            let outcome = load_in(&dir);
+            let ms = began.elapsed().as_millis() as u64;
+            match outcome {
                 Outcome::Loaded(factory) => {
                     tracing::info!(
                         version = SDK_VERSION,
                         path = %dir.display(),
+                        ms,
                         "loaded D3D12 Agility SDK (exactly 1.614.0)"
                     );
                     Some(factory)
@@ -157,6 +161,7 @@ fn factory() -> Option<&'static ID3D12DeviceFactory> {
                 Outcome::Missing(dir) => {
                     tracing::debug!(
                         path = %dir.display(),
+                        ms,
                         "no D3D12\\D3D12Core.dll beside executable; using inbox D3D12 runtime"
                     );
                     None
@@ -164,6 +169,7 @@ fn factory() -> Option<&'static ID3D12DeviceFactory> {
                 Outcome::Failed { dir, reason } => {
                     tracing::warn!(
                         path = %dir.display(),
+                        ms,
                         "{reason}; falling back to inbox D3D12 runtime"
                     );
                     None

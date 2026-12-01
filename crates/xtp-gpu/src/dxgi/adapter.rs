@@ -78,8 +78,9 @@ pub(crate) fn pick(adapters: &[Adapter], wanted: Option<&Wanted>) -> Option<(usi
 
 /// The adapters in high-performance order (DXGI's enumeration order where
 /// the system has no preference API), each with the interface to make a
-/// device on.
-fn adapters() -> windows::core::Result<Vec<(Adapter, IDXGIAdapter1)>> {
+/// device on, and the milliseconds its D3D12 support probe took.
+fn adapters() -> windows::core::Result<Vec<(Adapter, IDXGIAdapter1, u64)>> {
+    let began = std::time::Instant::now();
     // SAFETY: plain DXGI queries; every description is written by the call.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -93,11 +94,13 @@ fn adapters() -> windows::core::Result<Vec<(Adapter, IDXGIAdapter1)>> {
             let Ok(adapter) = adapter else { break };
             let desc = adapter.GetDesc1()?;
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(128);
+            let probe_began = std::time::Instant::now();
             let usable = crate::agility::create_device(
                 &adapter,
                 std::ptr::null_mut::<Option<ID3D12Device>>(),
             )
             .is_ok();
+            let probe_ms = probe_began.elapsed().as_millis() as u64;
             found.push((
                 Adapter {
                     name: String::from_utf16_lossy(&desc.Description[..len]),
@@ -108,8 +111,14 @@ fn adapters() -> windows::core::Result<Vec<(Adapter, IDXGIAdapter1)>> {
                     usable,
                 },
                 adapter,
+                probe_ms,
             ));
         }
+        tracing::info!(
+            ms = began.elapsed().as_millis() as u64,
+            adapters = found.len(),
+            "host adapters enumerated, each probed for D3D12"
+        );
         Ok(found)
     }
 }
@@ -124,7 +133,7 @@ pub(crate) fn host_adapter() -> Option<IUnknown> {
             return None;
         }
     };
-    for (i, (a, _)) in found.iter().enumerate() {
+    for (i, (a, _, probe_ms)) in found.iter().enumerate() {
         tracing::info!(
             index = i,
             name = a.name,
@@ -133,18 +142,19 @@ pub(crate) fn host_adapter() -> Option<IUnknown> {
             dedicated_mib = a.dedicated_mib,
             software = a.software,
             d3d12 = a.usable,
+            probe_ms,
             "host adapter"
         );
     }
     let wanted = std::env::var("XTP_ADAPTER")
         .ok()
         .and_then(|t| Wanted::parse(&t));
-    let list: Vec<Adapter> = found.iter().map(|(a, _)| a.clone()).collect();
+    let list: Vec<Adapter> = found.iter().map(|(a, _, _)| a.clone()).collect();
     let Some((i, why)) = pick(&list, wanted.as_ref()) else {
         tracing::warn!("no hardware adapter with D3D12 feature level 12_0; DXGI's default adapter");
         return None;
     };
-    let (a, adapter) = &found[i];
+    let (a, adapter, _) = &found[i];
     tracing::info!(index = i, name = a.name, "host adapter chosen: {why}");
     adapter.cast().ok()
 }
@@ -329,10 +339,10 @@ mod tests {
             eprintln!("SKIPPED adapters_list_on_this_machine: no DXGI factory");
             return;
         };
-        for (a, _) in &found {
-            eprintln!("{a:?}");
+        for (a, _, probe_ms) in &found {
+            eprintln!("{a:?} probe_ms={probe_ms}");
         }
-        let list: Vec<Adapter> = found.into_iter().map(|(a, _)| a).collect();
+        let list: Vec<Adapter> = found.into_iter().map(|(a, _, _)| a).collect();
         if let Some((i, _)) = pick(&list, None) {
             assert!(list[i].usable && !list[i].software);
         }

@@ -481,6 +481,7 @@ pub(crate) fn host() -> Option<&'static Host> {
 /// The host GPU, created on first use, or why there is none (tests print
 /// it when they skip: `crate::testgpu`).
 pub(crate) fn created() -> &'static Result<Host, String> {
+    let began = std::time::Instant::now();
     let made = HOST.get_or_init(|| {
         let made = software().and_then(|software| create(software).map_err(|e| e.to_string()));
         if let Err(e) = &made {
@@ -488,6 +489,13 @@ pub(crate) fn created() -> &'static Result<Host, String> {
         }
         made
     });
+    let waited = began.elapsed().as_millis() as u64;
+    if waited >= 1000 {
+        tracing::info!(
+            ms = waited,
+            "a call waited for the host D3D12 device's creation"
+        );
+    }
     // In tests, the debug layer reports to `testgpu` from the device's first
     // use on, whichever way a test reached it.
     #[cfg(test)]
@@ -518,8 +526,11 @@ fn diagnostics_warp() -> bool {
 }
 
 fn create(software: bool) -> windows::core::Result<Host> {
+    let began = std::time::Instant::now();
+    tracing::info!("host D3D12 device creation begins");
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
+        let setup_began = std::time::Instant::now();
         // The debug layer only in builds with diagnostics.
         let debug = cfg!(feature = "diagnostics") && std::env::var_os("XTP_D3D12_DEBUG").is_some();
         if debug {
@@ -573,20 +584,35 @@ fn create(software: bool) -> windows::core::Result<Host> {
         }
         // DRED 1.2: the markers' texts kept with their breadcrumbs.
         crate::dred::enable();
+        tracing::info!(
+            ms = setup_began.elapsed().as_millis() as u64,
+            "host device setup (the debug layer, DRED)"
+        );
         let mut device: Option<ID3D12Device> = None;
         if software {
             let adapter = warp_adapter()?;
             crate::agility::create_device(&adapter, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
+            let adapter_began = std::time::Instant::now();
             let adapter = crate::dxgi::host_adapter();
+            tracing::info!(
+                ms = adapter_began.elapsed().as_millis() as u64,
+                "host adapters enumerated, D3D12 support probed, one chosen"
+            );
+            let device_began = std::time::Instant::now();
             crate::agility::create_device(adapter.as_ref(), &mut device)?;
+            tracing::info!(
+                ms = device_began.elapsed().as_millis() as u64,
+                "host D3D12 device created on the chosen adapter"
+            );
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Prime previously recorded static samplers before any root signature
         // with static samplers is created on this device.
         crate::pipeline::samplers::prime(&device);
+        let objects_began = std::time::Instant::now();
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
         let depth_bounds = device
             .CheckFeatureSupport(
@@ -628,9 +654,19 @@ fn create(software: bool) -> windows::core::Result<Host> {
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
         // Heaps for buffers, made from now on by threads of their own.
+        tracing::info!(
+            ms = objects_began.elapsed().as_millis() as u64,
+            "host device objects made (feature check, queue, fences, descriptor heaps)"
+        );
+        let buffers_began = std::time::Instant::now();
         buffers::start(&device);
         let awake = awake::Awake::start_if_enabled(&device);
         tracing::info!(
+            ms = buffers_began.elapsed().as_millis() as u64,
+            "host buffer heaps' threads and the awake watcher started"
+        );
+        tracing::info!(
+            ms = began.elapsed().as_millis() as u64,
             synchronous = sync_submit(),
             depth_bounds,
             "host D3D12 device ready"
