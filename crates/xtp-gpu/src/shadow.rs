@@ -1888,20 +1888,17 @@ impl Shadow {
             return 0;
         }
         let start = self.start as usize;
-        if let Some(card) = &self.card {
+        if let Some(card) = &self.card
+            && let src = after::data(card, self.data)
+            && src != self.data
+        {
             // What the GPU copies wrote is on the card, which copied it
             // into `after` once the submission's lists had run
             // ([`cards_around`]): the CPU side takes it, the card side
             // holds it already.
             // SAFETY: inside both mappings; the submission has run, and no
             // later GPU work writes this range before it is written back.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    after::data(card, self.data).add(from),
-                    self.data.add(from),
-                    to - from,
-                );
-            }
+            unsafe { std::ptr::copy_nonoverlapping(src.add(from), self.data.add(from), to - from) };
         }
         // The submission, for the census only.
         #[cfg(not(any(test, feature = "diagnostics")))]
