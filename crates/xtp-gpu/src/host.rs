@@ -5287,8 +5287,9 @@ impl Batch<'_> {
     /// copy-back of the earlier one leaves the CPU side as the card has it
     /// where this one declares writes (`Shadow::card_put_back`). In a world
     /// session these waits took 3 to 98 ms a frame, the second longest of
-    /// the submissions' waits.
-    #[track_caller]
+    /// the submissions' waits. Its waits are counted at its own lines, by
+    /// branch: a copy in system memory, another writer of the range, or a
+    /// piece without [`Host::card_gates`].
     fn gpu_write(
         &mut self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
