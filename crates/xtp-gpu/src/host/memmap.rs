@@ -1,0 +1,220 @@
+//! What the process's committed memory is, for the memory line (with the
+//! `diagnostics` feature): a walk of its address space with `VirtualQuery`,
+//! on a thread of its own, at most every [`EVERY`].
+//!
+//! The memory line gives the private bytes and the working set, not what
+//! holds them. A world session reached 19 GiB of private bytes on a host
+//! of 16 GiB, paging, with 4 GiB of it in system memory for the GPU; the
+//! rest was unaccounted for. The walk splits committed memory by kind
+//! (private, mapped sections, images), the private bytes by address band
+//! (the title's memory lies below 1 TiB, our views of its physical pages
+//! at 1 TiB and above: `xtp_hle` xmem) and names the biggest private
+//! allocations, so that a session tells what to trim.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
+    VirtualQuery,
+};
+
+/// The least time between two walks.
+const EVERY: Duration = Duration::from_secs(20);
+
+/// Committed bytes of the process, by kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Map {
+    /// Committed regions walked.
+    pub(super) regions: u64,
+    pub(super) private: u64,
+    pub(super) mapped: u64,
+    pub(super) image: u64,
+    /// Committed with write-combining (upload memory, among others).
+    pub(super) combined: u64,
+    /// Private bytes below 4 GiB, from there below 1 TiB, and above.
+    pub(super) bands: [u64; 3],
+    /// The biggest private allocations: committed bytes and base, biggest
+    /// first.
+    pub(super) largest: Vec<(u64, usize)>,
+}
+
+/// Which of [`Map::bands`] an address falls in.
+fn band(at: usize) -> usize {
+    match at as u64 {
+        a if a < 1 << 32 => 0,
+        a if a < 1 << 40 => 1,
+        _ => 2,
+    }
+}
+
+/// Adds one committed region (`base` of allocation `allocation`, `size`
+/// bytes, of host type `kind` and protection `protect`) to `map`, its
+/// private bytes to `by_allocation`.
+fn add(
+    map: &mut Map,
+    by_allocation: &mut HashMap<usize, u64>,
+    (base, allocation, size): (usize, usize, u64),
+    kind: u32,
+    protect: u32,
+) {
+    map.regions += 1;
+    match kind {
+        MEM_PRIVATE => {
+            map.private += size;
+            map.bands[band(base)] += size;
+            *by_allocation.entry(allocation).or_default() += size;
+        }
+        MEM_MAPPED => map.mapped += size,
+        MEM_IMAGE => map.image += size,
+        _ => {}
+    }
+    if protect & PAGE_WRITECOMBINE != 0 {
+        map.combined += size;
+    }
+}
+
+/// The `n` biggest of `by_allocation`, biggest first.
+fn biggest(by_allocation: HashMap<usize, u64>, n: usize) -> Vec<(u64, usize)> {
+    let mut all: Vec<(u64, usize)> = by_allocation.into_iter().map(|(a, b)| (b, a)).collect();
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    all.truncate(n);
+    all
+}
+
+/// Walks the address space once.
+pub(super) fn walk() -> Map {
+    let mut map = Map::default();
+    let mut by_allocation = HashMap::new();
+    let mut at = 0usize;
+    loop {
+        // SAFETY: a plain query; zeroes are a valid MEMORY_BASIC_INFORMATION.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: as above, into our own variable.
+        let n = unsafe {
+            VirtualQuery(
+                at as *const _,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if n == 0 {
+            break;
+        }
+        let base = info.BaseAddress as usize;
+        if info.State == MEM_COMMIT {
+            let region = (base, info.AllocationBase as usize, info.RegionSize as u64);
+            add(
+                &mut map,
+                &mut by_allocation,
+                region,
+                info.Type,
+                info.Protect,
+            );
+        }
+        match base.checked_add(info.RegionSize) {
+            Some(next) if next > at => at = next,
+            _ => break,
+        }
+    }
+    map.largest = biggest(by_allocation, 6);
+    map
+}
+
+/// The line of `map`.
+fn line(map: &Map, took: Duration) -> String {
+    let mib = |b: u64| b >> 20;
+    let largest: Vec<String> = map
+        .largest
+        .iter()
+        .map(|&(bytes, at)| format!("{} MiB at {at:#x}", mib(bytes)))
+        .collect();
+    format!(
+        "memory map: committed private {} MiB (below 4 GiB {}, below 1 TiB {}, above {}), mapped \
+         {} MiB, images {} MiB, write-combined {} MiB, in {} regions; biggest private: {}; walked \
+         in {} ms",
+        mib(map.private),
+        mib(map.bands[0]),
+        mib(map.bands[1]),
+        mib(map.bands[2]),
+        mib(map.mapped),
+        mib(map.image),
+        mib(map.combined),
+        map.regions,
+        largest.join(", "),
+        took.as_millis()
+    )
+}
+
+/// Walks and logs on a thread of its own, unless one does or the last walk
+/// began less than [`EVERY`] ago.
+pub(super) fn log_soon() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(Instant::now).elapsed().as_secs() + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    if last != 0 && now < last + EVERY.as_secs() {
+        return;
+    }
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name("xtp-memory-map".into())
+        .spawn(|| {
+            let began = Instant::now();
+            let map = walk();
+            tracing::info!("{}", line(&map, began.elapsed()));
+            BUSY.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regions_add_up_by_kind_band_and_allocation() {
+        let mut map = Map::default();
+        let mut by = HashMap::new();
+        add(&mut map, &mut by, (0x1000, 0x1000, 4096), MEM_PRIVATE, 4);
+        add(&mut map, &mut by, (0x2000, 0x1000, 8192), MEM_PRIVATE, 4);
+        add(
+            &mut map,
+            &mut by,
+            (1 << 33, 1 << 33, 1 << 20),
+            MEM_PRIVATE,
+            4 | PAGE_WRITECOMBINE,
+        );
+        add(
+            &mut map,
+            &mut by,
+            (1 << 41, 1 << 41, 1 << 21),
+            MEM_MAPPED,
+            4,
+        );
+        add(&mut map, &mut by, (1 << 42, 1 << 42, 4096), MEM_IMAGE, 2);
+        assert_eq!(map.regions, 5);
+        assert_eq!(
+            (map.private, map.mapped, map.image),
+            (12288 + (1 << 20), 1 << 21, 4096)
+        );
+        assert_eq!(map.bands, [12288, 1 << 20, 0]);
+        assert_eq!(map.combined, 1 << 20);
+        assert_eq!(biggest(by, 1), vec![(1 << 20, 1 << 33)]);
+    }
+
+    #[test]
+    fn a_walk_finds_this_process_committed() {
+        let map = walk();
+        assert!(map.private > 0 && map.image > 0, "{map:?}");
+        assert!(!map.largest.is_empty());
+        assert!(line(&map, Duration::ZERO).starts_with("memory map: committed private"));
+    }
+}

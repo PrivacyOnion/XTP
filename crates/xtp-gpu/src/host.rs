@@ -26,6 +26,8 @@ mod awake;
 pub(crate) mod buffers;
 pub(crate) mod commit;
 mod frames;
+#[cfg(feature = "diagnostics")]
+mod memmap;
 pub(crate) mod preparation;
 pub(crate) mod pressure;
 #[cfg(test)]
@@ -6122,6 +6124,8 @@ fn log_memory(device: &ID3D12Device) {
     );
     tracing::info!("list scratch: {}", scratch_use());
     tracing::info!("title memory windows: {}", crate::shadow::loose_use());
+    #[cfg(feature = "diagnostics")]
+    memmap::log_soon();
 }
 
 /// This process's working set, private bytes and page faults so far.
