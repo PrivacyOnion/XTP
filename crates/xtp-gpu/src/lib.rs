@@ -112,6 +112,8 @@ mod texback;
 pub use texback::configure_texture_readback;
 #[cfg(windows)]
 mod texture;
+#[cfg(windows)]
+mod texture_async;
 #[cfg(all(windows, test))]
 mod texture_commit_probe;
 #[cfg(windows)]

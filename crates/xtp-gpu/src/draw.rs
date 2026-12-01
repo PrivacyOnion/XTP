@@ -2491,7 +2491,14 @@ impl State {
             for &r in &flushed {
                 crate::list::ensure_state(bake_list, r, SHADER_RESOURCE);
             }
-            let mut pending_flush = !flushed.is_empty();
+            let mut deferred_flushed = false;
+            for (resource, staging) in crate::texture_async::take_all_deferred_for_bake() {
+                if crate::texture::upload_ready(bake_list, resource as This, &staging) {
+                    crate::list::ensure_state(bake_list, resource as This, SHADER_RESOURCE);
+                    deferred_flushed = true;
+                }
+            }
+            let mut pending_flush = !flushed.is_empty() || deferred_flushed;
             while left > 0 {
                 let counts = self
                     .heap_textures_with(bake_list, Some(std::time::Duration::from_millis(left)));
@@ -2645,10 +2652,41 @@ impl State {
         };
         let mut spent = 0;
         let mut barriers = BarrierBatch::new();
+        // Drain deferred bindless textures that background workers finished
+        // pre-detiling first: their staging buffers are already populated, so
+        // submission records their GPU copies with near-zero CPU work.
+        if bake.is_none() {
+            const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+            for (resource, staging) in crate::texture_async::take_ready() {
+                if crate::texture::upload_ready(list, resource as This, &staging) {
+                    barriers.push(
+                        list,
+                        crate::list::texture_transition(list, resource as This, SHADER_RESOURCE),
+                    );
+                }
+            }
+        }
+        // Backpressure: if background workers already hold a large backlog or
+        // the frame cap just fired, throttle new first-upload staging so we do
+        // not pile up upload memory on a RAM-short host.
+        let due_budget = if bake.is_none() {
+            let pending = crate::texture_async::pending_bytes();
+            if pending >= 2 * crate::texture_async::BACKPRESSURE_BYTES {
+                0
+            } else if pending >= crate::texture_async::BACKPRESSURE_BYTES
+                || crate::texture_async::recently_capped()
+            {
+                budget.min(8 << 20)
+            } else {
+                budget
+            }
+        } else {
+            budget
+        };
         for &(index, write) in &pass.due {
             // With the host's commit too low for new staging buffers, no
             // host texture is made for them either (`host::commit`).
-            if spent >= budget
+            if spent >= due_budget
                 || pass_time_spent(started, making)
                 || !crate::host::commit::admits_staging()
             {
@@ -2713,7 +2751,7 @@ impl State {
             match stage_for_pass(
                 resource,
                 texture,
-                budget,
+                due_budget,
                 staging_limit,
                 &mut spent,
                 &mut counts,
@@ -2736,7 +2774,7 @@ impl State {
                     continue;
                 }
             }
-            readable(list, &sampled, &view, &mut barriers);
+            readable_with(list, &sampled, &view, &mut barriers, bake.is_none());
             crate::descriptor::host::note_heap_texture(index, at, texture, "uploaded first");
             #[cfg(feature = "diagnostics")]
             uploads.0.push(index);
@@ -5187,6 +5225,16 @@ impl BarrierBatch {
 /// Gets what a shader reads or writes through a view ready: buffer data
 /// copied, textures moved to the state they need.
 fn readable(list: &HostList, u: &UsedResource, view: &View, barriers: &mut BarrierBatch) {
+    readable_with(list, u, view, barriers, false);
+}
+
+fn readable_with(
+    list: &HostList,
+    u: &UsedResource,
+    view: &View,
+    barriers: &mut BarrierBatch,
+    deferrable: bool,
+) {
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
@@ -5217,7 +5265,7 @@ fn readable(list: &HostList, u: &UsedResource, view: &View, barriers: &mut Barri
             if let Some(t) = crate::resource::host_resource(*resource as This)
                 && crate::texture::title_written(t)
             {
-                crate::texture::upload(list, *resource as This, t);
+                crate::texture::upload_deferrable(list, *resource as This, t, deferrable);
             }
             #[cfg(feature = "diagnostics")]
             crate::frameprobe::texture(list, *resource as This, false);

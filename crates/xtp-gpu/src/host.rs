@@ -2338,9 +2338,12 @@ enum Step {
     /// Brings a texture's staging buffer up to date (and, optionally, decides
     /// its copy or records a late copy once refreshed): once per submission,
     /// whichever lists sample it, until a `Copy` or `Run` intervenes.
+    /// `(staging, decide, resource_key, deferrable)`.
     Texture(
         std::sync::Arc<crate::texture::Staging>,
         Option<Box<dyn Fn() + Send>>,
+        usize,
+        bool,
     ),
     /// Reads a CPU-written linear movie plane into a per-list upload buffer.
     Plane((usize, usize), Box<dyn Fn() + Send>),
@@ -2612,7 +2615,7 @@ impl Pending {
                     Step::Refresh(_, address, len) => {
                         touches.reads.push((*address, address + len));
                     }
-                    Step::Texture(staging, _) => {
+                    Step::Texture(staging, _, _, _) => {
                         touches.reads.push(staging.range());
                         touches
                             .staging
@@ -3053,6 +3056,7 @@ impl Host {
         // Preparing, without the waits for earlier submissions (counted as
         // waiting).
         batch.scratch.textures.clear();
+        batch.scratch.deferred_textures.clear();
         batch.scratch.title_write_ranges.clear();
         batch.scratch.groups.clear();
         batch.scratch.fill_destinations.clear();
@@ -4883,7 +4887,9 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset (tests).
     #[cfg(test)]
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().copies.push(Step::Texture(staging, None));
+        self.deferred()
+            .copies
+            .push(Step::Texture(staging, None, 0, false));
     }
 
     /// Like [`HostList::defer_texture`], running `after` in recorded order once
@@ -4893,9 +4899,24 @@ impl HostList {
         staging: std::sync::Arc<crate::texture::Staging>,
         after: impl Fn() + Send + 'static,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::Texture(staging, Some(Box::new(after))));
+        self.defer_texture_deferrable(staging, 0, false, after);
+    }
+
+    /// Like [`HostList::defer_texture_with`], marking a predicated speculative
+    /// bindless upload as `deferrable` past `XTP_TEXTURE_FRAME_MS`.
+    pub(crate) fn defer_texture_deferrable(
+        &self,
+        staging: std::sync::Arc<crate::texture::Staging>,
+        resource: usize,
+        deferrable: bool,
+        after: impl Fn() + Send + 'static,
+    ) {
+        self.deferred().copies.push(Step::Texture(
+            staging,
+            Some(Box::new(after)),
+            resource,
+            deferrable,
+        ));
     }
 
     /// Refreshes a list-owned movie plane after settling its title memory range.
@@ -5073,8 +5094,29 @@ impl HostList {
                     moved(Moved::ListWrite, *bytes);
                     Kind::GpuWord
                 }
-                Step::Texture(staging, decide) => {
-                    if batch.texture_due(staging) {
+                Step::Texture(staging, decide, resource, deferrable) => {
+                    let key = std::sync::Arc::as_ptr(staging) as usize;
+                    let due = if batch.texture_due(staging) {
+                        true
+                    } else if !deferrable {
+                        // A required draw needs a texture that was earlier
+                        // queued or skipped as deferrable: promote it so the
+                        // draw always sees correct texels on this frame.
+                        if let Some(entry) = batch
+                            .scratch
+                            .texture_runs
+                            .iter_mut()
+                            .find(|(s, _, _)| std::sync::Arc::as_ptr(s) as usize == key)
+                        {
+                            entry.2 = false;
+                            false
+                        } else {
+                            batch.scratch.deferred_textures.remove(&key)
+                        }
+                    } else {
+                        false
+                    };
+                    if due {
                         let (from, to) = staging.range();
                         if wide
                             && batch
@@ -5082,7 +5124,11 @@ impl HostList {
                                 .is_none_or(|v| v <= batch.settled)
                             && !batch.has_staging_conflict(staging)
                         {
-                            batch.scratch.texture_runs.push(staging.clone());
+                            batch.scratch.texture_runs.push((
+                                staging.clone(),
+                                *resource,
+                                *deferrable,
+                            ));
                             if let Some(decide) = decide {
                                 texture_decisions.push(decide.as_ref());
                             }
@@ -5286,10 +5332,15 @@ struct BatchScratch {
     fills: Vec<(usize, usize, usize)>,
     fill_destinations: Vec<(usize, usize)>,
     fill_pieces: Vec<(usize, usize, usize)>,
-    /// Consecutive distinct staging buffers with no earlier in-flight users.
-    texture_runs: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Consecutive distinct staging buffers with no earlier in-flight users:
+    /// `(staging, resource_key, deferrable)`.
+    texture_runs: Vec<(std::sync::Arc<crate::texture::Staging>, usize, bool)>,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
+    /// Deferrable staging buffers (by address) skipped past `XTP_TEXTURE_FRAME_MS`
+    /// in an earlier flush of this submission: promoted if a required draw later
+    /// samples the same texture.
+    deferred_textures: std::collections::HashSet<usize>,
     title_write_ranges: Vec<(usize, usize)>,
     drained: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     groups: Vec<std::ops::Range<usize>>,
@@ -5631,6 +5682,14 @@ impl Batch<'_> {
     }
 
     fn refresh_textures_with(&mut self, decisions: &mut Vec<&dyn Fn()>) {
+        self.refresh_textures_with_room(decisions, None);
+    }
+
+    fn refresh_textures_with_room(
+        &mut self,
+        decisions: &mut Vec<&dyn Fn()>,
+        room_override: Option<Option<u64>>,
+    ) {
         if self.scratch.texture_runs.is_empty() {
             for decide in decisions.drain(..) {
                 decide();
@@ -5650,8 +5709,8 @@ impl Batch<'_> {
                 self.scratch
                     .texture_runs
                     .iter()
-                    .filter(|s| !s.is_host_owned())
-                    .map(|s| {
+                    .filter(|(s, _, _)| !s.is_host_owned())
+                    .map(|(s, _, _)| {
                         let (from, to) = s.range();
                         (from / crate::watch::PAGE, to.div_ceil(crate::watch::PAGE))
                     }),
@@ -5671,26 +5730,106 @@ impl Batch<'_> {
             }
             None => crate::watch::PollKind::Fallback,
         };
-        let dirty = &mut self.scratch.texture_runs;
-        dirty.retain(|staging| !staging.try_finish_clean_polled(classify(staging)));
-        if dirty.len() == 1 {
-            let kind = classify(&dirty[0]);
-            self.work.texture_bytes += dirty[0].refresh_polled(kind, || ()) as u64;
-            dirty.clear();
-        } else if !dirty.is_empty() {
-            if dirty.len() > 2 {
-                dirty.sort_unstable_by_key(|a| std::cmp::Reverse(a.layout_size()));
+        let mut runs = std::mem::take(&mut self.scratch.texture_runs);
+        runs.retain(|(staging, _, _)| !staging.try_finish_clean_polled(classify(staging)));
+        if !runs.is_empty() {
+            let mut required = Vec::new();
+            let mut deferrable = Vec::new();
+            for item in runs.drain(..) {
+                if item.2 {
+                    deferrable.push(item);
+                } else {
+                    required.push(item.0);
+                }
             }
-            let bytes = std::sync::atomic::AtomicUsize::new(0);
-            crate::workers::each_wide(dirty.len(), &|i| {
-                // Submission is serialized. The earlier staging users and
-                // writers were ruled out before this run was queued.
-                let kind = classify(&dirty[i]);
-                bytes.fetch_add(dirty[i].refresh_polled(kind, || ()), Ordering::Relaxed);
-            });
-            self.work.texture_bytes += bytes.into_inner() as u64;
-            dirty.clear();
+            // Always refresh required (table-sampled and bake) textures on
+            // this frame so draws never lose correctness.
+            if required.len() == 1 {
+                let kind = classify(&required[0]);
+                self.work.texture_bytes += required[0].refresh_polled(kind, || ()) as u64;
+            } else if !required.is_empty() {
+                if required.len() > 2 {
+                    required.sort_unstable_by_key(|a| std::cmp::Reverse(a.layout_size()));
+                }
+                let bytes = std::sync::atomic::AtomicUsize::new(0);
+                crate::workers::each_wide(required.len(), &|i| {
+                    let kind = classify(&required[i]);
+                    bytes.fetch_add(required[i].refresh_polled(kind, || ()), Ordering::Relaxed);
+                });
+                self.work.texture_bytes += bytes.into_inner() as u64;
+            }
+
+            // Refresh deferrable bindless first uploads within the per-frame
+            // time cap (`XTP_TEXTURE_FRAME_MS`). Any texture left past the cap
+            // stays blank (predicate off: today's fallback) and is queued on
+            // the background pre-detile worker for the next frame.
+            if !deferrable.is_empty() {
+                let room_us = room_override.unwrap_or_else(crate::texture_async::frame_room_us);
+                if room_us == Some(0) {
+                    for (staging, resource, _) in deferrable {
+                        let key = std::sync::Arc::as_ptr(&staging) as usize;
+                        self.scratch.deferred_textures.insert(key);
+                        if staging.is_blank() && resource != 0 {
+                            crate::texture_async::enqueue_deferred(resource, staging);
+                        }
+                    }
+                } else {
+                    if deferrable.len() > 2 {
+                        // Smallest first when capped so more textures land
+                        // within the frame budget while large ones spill to
+                        // background workers; largest first when uncapped.
+                        if room_us.is_some() {
+                            deferrable.sort_unstable_by_key(|(a, _, _)| a.layout_size());
+                        } else {
+                            deferrable.sort_unstable_by_key(|(a, _, _)| {
+                                std::cmp::Reverse(a.layout_size())
+                            });
+                        }
+                    }
+                    let started = std::time::Instant::now();
+                    let bytes = std::sync::atomic::AtomicUsize::new(0);
+                    let capped = std::sync::atomic::AtomicBool::new(false);
+                    let ran: Vec<std::sync::atomic::AtomicBool> = (0..deferrable.len())
+                        .map(|_| std::sync::atomic::AtomicBool::new(false))
+                        .collect();
+                    let run_one = |i: usize| {
+                        if let Some(room) = room_us
+                            && i > 0
+                            && (capped.load(Ordering::Relaxed)
+                                || started.elapsed().as_micros() as u64 >= room)
+                        {
+                            capped.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        let kind = classify(&deferrable[i].0);
+                        bytes.fetch_add(
+                            deferrable[i].0.refresh_polled(kind, || ()),
+                            Ordering::Relaxed,
+                        );
+                        ran[i].store(true, Ordering::Relaxed);
+                    };
+                    if deferrable.len() == 1 {
+                        run_one(0);
+                    } else {
+                        crate::workers::each_wide(deferrable.len(), &run_one);
+                    }
+                    self.work.texture_bytes += bytes.into_inner() as u64;
+                    if room_override.is_none() {
+                        crate::texture_async::record_frame_us(started.elapsed().as_micros() as u64);
+                    }
+                    for ((staging, resource, _), done) in deferrable.into_iter().zip(ran) {
+                        if !done.into_inner() {
+                            let key = std::sync::Arc::as_ptr(&staging) as usize;
+                            self.scratch.deferred_textures.insert(key);
+                            if staging.is_blank() && resource != 0 {
+                                crate::texture_async::enqueue_deferred(resource, staging);
+                            }
+                        }
+                    }
+                }
+            }
         }
+        self.scratch.texture_runs = runs;
         drop(_texture);
         for decide in decisions.drain(..) {
             decide();
@@ -5811,6 +5950,7 @@ impl Batch<'_> {
     fn title_written(&mut self) {
         self.flush();
         self.scratch.textures.clear();
+        self.scratch.deferred_textures.clear();
     }
 
     /// Like [`Batch::title_written`], recording `[address, address + len)`
@@ -8021,5 +8161,69 @@ mod batch {
         assert!(batch.scratch.fills.is_empty());
         assert!(batch.scratch.refreshes.is_empty());
         assert!(batch.scratch.gpu_writes.is_empty());
+    }
+
+    /// With zero frame budget left (`room_override = Some(Some(0))`), deferrable
+    /// textures are skipped (staying blank, recorded in `deferred_textures`)
+    /// while required textures in the same batch still refresh; a later required
+    /// step for a previously deferred texture promotes and refreshes it.
+    #[test]
+    fn deferrable_textures_respect_frame_cap_and_required_draws_promote() {
+        let Some(gpu) = crate::testgpu::device("host::batch::deferrable_frame_cap") else {
+            return;
+        };
+        let (r_req, s_req) = crate::texture::tests::test_staging_4x4(0x11);
+        let (r_def, s_def) = crate::texture::tests::test_staging_4x4(0x22);
+        let (r_promo, s_promo) = crate::texture::tests::test_staging_4x4(0x33);
+
+        // 1. Direct batch flush with zero deferrable room: `s_req` refreshes,
+        // `s_def` is deferred (stays blank, tracked in `deferred_textures`).
+        let mut batch = Batch {
+            submission: crate::shadow::submission(),
+            ..Batch::default()
+        };
+        batch.texture_due(&s_req);
+        batch.texture_due(&s_def);
+        batch
+            .scratch
+            .texture_runs
+            .push((s_req.clone(), r_req as usize, false));
+        batch.scratch.texture_runs.push((s_def.clone(), 0, true));
+        let mut decisions: Vec<&dyn Fn()> = Vec::new();
+        batch.refresh_textures_with_room(&mut decisions, Some(Some(0)));
+        assert!(!s_req.is_blank(), "required texture must refresh");
+        assert_eq!(crate::texture::tests::staging_first_row(&s_req), [0x11; 16]);
+        assert!(s_def.is_blank(), "deferrable texture skipped at zero room");
+        assert!(
+            batch
+                .scratch
+                .deferred_textures
+                .contains(&(Arc::as_ptr(&s_def) as usize))
+        );
+
+        // 2. A later required step in the same submission promotes `s_def` out
+        // of `deferred_textures` and refreshes it synchronously.
+        let list = gpu.host().new_list().unwrap();
+        list.defer_texture_deferrable(s_promo.clone(), 0, true, || {});
+        list.defer_texture_deferrable(s_promo.clone(), r_promo as usize, false, || {});
+        list.defer_texture_deferrable(s_def.clone(), r_def as usize, false, || {});
+        list.run_deferred_with(&mut batch, true);
+        assert!(
+            !s_promo.is_blank(),
+            "promoted in-batch texture must refresh"
+        );
+        assert_eq!(
+            crate::texture::tests::staging_first_row(&s_promo),
+            [0x33; 16]
+        );
+        assert!(
+            !s_def.is_blank(),
+            "previously deferred texture must refresh when required later"
+        );
+        assert_eq!(crate::texture::tests::staging_first_row(&s_def), [0x22; 16]);
+
+        for r in [r_req, r_def, r_promo] {
+            crate::texture::tests::test_release(r);
+        }
     }
 }

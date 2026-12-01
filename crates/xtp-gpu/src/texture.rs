@@ -202,6 +202,13 @@ pub(crate) struct Staging {
     /// Every unit of `tiles` was committed and mapped at the last `map_units`:
     /// a clean guarded check skips `committed_parts` (`VirtualQuery`).
     all_units_filled: AtomicBool,
+    /// A background pre-detile filled the staging buffer without touching the
+    /// D3D12 command queue: the submission thread must call `map_units` before
+    /// the GPU copies from it.
+    needs_map: AtomicBool,
+    /// The title released this resource (`forget`): background workers skip it
+    /// immediately and `upload_ready` ignores it.
+    forgotten: AtomicBool,
     /// [`SWEEPS`] and [`ASKS`] when a pass last asked about it
     /// ([`memory_change`]): a texture a shader may pick by index is asked
     /// about once a lap of the pass's checks.
@@ -732,6 +739,18 @@ fn host_owned(resource: usize) {
     }
 }
 
+/// Outcome of a background worker's [`Staging::pre_detile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreDetile {
+    /// Background worker detiled a blank staging buffer.
+    Detiled,
+    /// Another worker already detiled it and no host copy has taken it yet.
+    AlreadyReady,
+    /// Skipped (already detiled & copied, host-owned, forgotten, unmapped, or
+    /// unguarded on a prewarm).
+    Skipped,
+}
+
 /// The title released a resource (its staging buffer goes once the lists
 /// holding it are reset).
 pub(crate) fn forget(resource: usize) {
@@ -740,7 +759,10 @@ pub(crate) fn forget(resource: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .and_then(|map| map.remove(&resource));
-    drop(gone);
+    if let Some(gone) = gone {
+        gone.forgotten.store(true, Ordering::Release);
+        drop(gone);
+    }
     let mut set = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
@@ -764,6 +786,19 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// that holds a detiling. Leaves the texture in the copy destination state
 /// if a copy was recorded. Whether one was.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) -> bool {
+    upload_deferrable(list, resource, texture, false)
+}
+
+/// [`upload`] with `deferrable`: when true (a speculative bindless pass's
+/// first upload under a predicate), submission may defer a blank texture past
+/// `XTP_TEXTURE_FRAME_MS` to the background pre-detile worker while keeping
+/// today's predicate-off fallback.
+pub(crate) fn upload_deferrable(
+    list: &HostList,
+    resource: This,
+    texture: &ID3D12Resource,
+    deferrable: bool,
+) -> bool {
     #[cfg(feature = "diagnostics")]
     summary_due();
     // shortcut: a texture the host GPU wrote keeps the host's contents even
@@ -845,6 +880,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         .filter(|_| may_predicate())
         .and_then(|_| Predicate::take());
     // A buffer made again after a release (or new) holds nothing.
+    let mut is_deferrable = false;
     if staging.blank.load(Ordering::Acquire) {
         match &predicate {
             // Its copy is decided at submission, not from a blank buffer:
@@ -853,6 +889,8 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
             Some(_) => {
                 if !staging.holds(target.as_ref()) {
                     staging.force.store(true, Ordering::Release);
+                    is_deferrable = deferrable;
+                    crate::texture_async::enqueue_prewarm(staging.clone());
                 }
             }
             // Its copy runs at submission whatever the buffer holds then:
@@ -884,7 +922,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // before it put there).
     let (bytes, key) = (staging.size, resource as usize);
     let for_decide = staging.clone();
-    list.defer_texture_with(staging, move || {
+    list.defer_texture_deferrable(staging, key, is_deferrable, move || {
         // Not from a buffer that holds nothing detiled (its memory was not
         // mapped at the check).
         let due = !gpu_written(key)
@@ -903,6 +941,26 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
             .push((for_decide.id, runs));
     });
     true
+}
+
+/// Records the GPU copy of a deferred texture whose staging buffer was
+/// pre-detiled by a background worker (or drained for a synchronous bake),
+/// verifying `resource` still names the same live [`Staging`] (preventing
+/// ABA pointer reuse after `forget`).
+pub(crate) fn upload_ready(list: &HostList, resource: This, staging: &Arc<Staging>) -> bool {
+    if staging.forgotten.load(Ordering::Acquire) || gpu_written(resource as usize) {
+        return false;
+    }
+    if !state_of(resource).is_some_and(|cur| Arc::ptr_eq(&cur, staging)) {
+        return false;
+    }
+    let Some(texture) = crate::resource::host_resource(resource) else {
+        return false;
+    };
+    if !title_written(texture) {
+        return false;
+    }
+    upload_deferrable(list, resource, texture, false)
 }
 
 /// Copies all subresources of `staging` from `buffer` into `texture` on
@@ -2913,6 +2971,119 @@ impl Staging {
         self.layout.size
     }
 
+    /// Upload staging buffer size in bytes.
+    pub(crate) fn staging_bytes(&self) -> u64 {
+        self.size
+    }
+
+    /// Whether the staging buffer holds nothing detiled yet.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.blank.load(Ordering::Acquire)
+    }
+
+    /// Maps reserved host-copy tile units on the submission thread if a
+    /// background [`Staging::pre_detile`] filled the staging buffer without
+    /// touching the D3D12 command queue.
+    pub(crate) fn ensure_mapped(&self) {
+        if self.needs_map.swap(false, Ordering::AcqRel) {
+            self.map_units(None);
+        }
+    }
+
+    /// Background-worker pre-detiling for a `blank` staging buffer.
+    ///
+    /// Safety/ordering invariants:
+    /// - Only writes to a `blank == true` staging buffer (no GPU copy ever
+    ///   reads a blank buffer, so this cannot race in-flight GPU work).
+    /// - Never calls `UpdateTileMappings` on the worker thread: for reserved
+    ///   textures it stores `wanted` and sets `needs_map = true` so the
+    ///   submission thread maps tiles right before `ExecuteCommandLists`.
+    /// - Arms write-watch/guards (`watch::writes`) before taking the snapshot
+    ///   so any subsequent title write invalidates the pre-detiled buffer.
+    pub(crate) fn pre_detile(&self, require_watched_or_guarded: bool) -> PreDetile {
+        if self.host_owned.load(Ordering::Relaxed) || self.forgotten.load(Ordering::Acquire) {
+            return PreDetile::Skipped;
+        }
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if self.host_owned.load(Ordering::Relaxed) || self.forgotten.load(Ordering::Acquire) {
+            return PreDetile::Skipped;
+        }
+        if !self.blank.load(Ordering::Acquire) {
+            let uncopied = self.written.load(Ordering::Acquire) > 0
+                && self
+                    .copied
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none();
+            return if uncopied {
+                PreDetile::AlreadyReady
+            } else {
+                PreDetile::Skipped
+            };
+        }
+        let Some(data) = self.mapped() else {
+            return PreDetile::Skipped;
+        };
+        let size = self.layout.size as usize;
+        let start = self.memory as usize;
+        let watched_now = crate::watch::writes(start, start + size, false);
+        let guarded_now = if watched_now.is_none() && guards() {
+            crate::watch::writes(start, start + size, true)
+        } else {
+            None
+        };
+        if require_watched_or_guarded && watched_now.is_none() && guarded_now.is_none() {
+            return PreDetile::Skipped;
+        }
+        let mut cached_parts = None;
+        if watched_now.is_none() {
+            let (whole, any) = if self.tiles.is_some() {
+                let parts = cached_parts.get_or_insert_with(|| committed_parts(self.memory, size));
+                (parts.as_slice() == [(0, size)], !parts.is_empty())
+            } else {
+                let w = committed(self.memory, size);
+                (w, w)
+            };
+            if !whole && !(self.tiles.is_some() && any) {
+                return PreDetile::Skipped;
+            }
+        }
+        let Some((snapshot, parts)) = self.snapshot_with_parts(size, cached_parts) else {
+            return PreDetile::Skipped;
+        };
+        if watched_now.is_none() {
+            let hash = self.hash(&snapshot);
+            last.hash = Some(hash);
+            #[cfg(feature = "diagnostics")]
+            census::detiled(&mut last.detiled, hash);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            census::detiled(&mut last.detiled, blake3::hash(&snapshot));
+        }
+        if let Some(now) = watched_now.or(guarded_now) {
+            last.asked = now;
+        }
+        if let Some(tiles) = self.tiles() {
+            let filled = match parts.as_deref() {
+                Some(p) => self.units_in(&tiles, p),
+                None => self.filled_units(&tiles),
+            };
+            *self.wanted.lock().unwrap_or_else(|e| e.into_inner()) = filled;
+            self.needs_map.store(true, Ordering::Release);
+        }
+        // Detile single-threaded on the background worker so it never contends
+        // with the submission thread's `each_wide` worker pool.
+        match self.convert {
+            Some(convert) => self.detile_converted_with(&snapshot, convert, data, false),
+            None => self.detile_plain_with(&snapshot, data, false),
+        }
+        self.blank.store(false, Ordering::Release);
+        self.force.store(false, Ordering::Release);
+        self.written.fetch_add(1, Ordering::Release);
+        give_room(snapshot);
+        PreDetile::Detiled
+    }
+
     /// Finishes `self` early if it is host-owned or already clean under the
     /// write watch or guards (without taking a snapshot or hashing), using a
     /// batched [`crate::watch::PollKind`] from `watch::poll_merged_classified`
@@ -2934,6 +3105,7 @@ impl Staging {
         match poll {
             crate::watch::PollKind::Watched(_) => {
                 if !self.written_since_with(last.asked, false, &mut parts) {
+                    self.ensure_mapped();
                     self.note_check(&mut last);
                     return true;
                 }
@@ -2946,6 +3118,7 @@ impl Staging {
                     && !self.written_since_with(last.asked, true, &mut parts)
                 {
                     last.asked = now;
+                    self.ensure_mapped();
                     sampled_set(&self.sampled, &SAMPLED);
                     self.note_check(&mut last);
                     #[cfg(feature = "diagnostics")]
@@ -2958,6 +3131,7 @@ impl Staging {
         }
         if crate::watch::writes(start, start + size, false).is_some() {
             if !self.written_since_with(last.asked, false, &mut parts) {
+                self.ensure_mapped();
                 self.note_check(&mut last);
                 return true;
             }
@@ -2970,6 +3144,7 @@ impl Staging {
             && !self.written_since_with(last.asked, true, &mut parts)
         {
             last.asked = now;
+            self.ensure_mapped();
             sampled_set(&self.sampled, &SAMPLED);
             self.note_check(&mut last);
             #[cfg(feature = "diagnostics")]
@@ -3051,6 +3226,7 @@ impl Staging {
                 && last.asked != 0
                 && !self.written_since_with(last.asked, false, &mut cached_parts)
             {
+                self.ensure_mapped();
                 return 0;
             }
             let Some((read, parts)) = self.snapshot_with_parts(size, cached_parts) else {
@@ -3108,6 +3284,7 @@ impl Staging {
                 self.seen.clean.fetch_add(1, Ordering::Relaxed);
                 if !suspect && !verify_guards() {
                     // Answered by the guards: the safety net's to hash.
+                    self.ensure_mapped();
                     sampled_set(&self.sampled, &SAMPLED);
                     return 0;
                 }
@@ -3315,6 +3492,7 @@ impl Staging {
     /// It is then taken to hold them (the copy runs in submission order,
     /// before any later list's).
     fn copy_due(&self, target: &Weak<crate::resource::HostTexture>) -> bool {
+        self.ensure_mapped();
         let written = self.written.load(Ordering::Acquire);
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let due = !copied
@@ -3337,6 +3515,7 @@ impl Staging {
         let Some(data) = self.mapped() else {
             return;
         };
+        self.needs_map.store(false, Ordering::Release);
         self.map_units(pre_parts);
         match self.convert {
             Some(convert) => self.detile_converted(tiled, convert, data),
@@ -3828,6 +4007,8 @@ fn staging_within(
         incomplete: AtomicBool::new(false),
         evicted: AtomicBool::new(false),
         all_units_filled: AtomicBool::new(false),
+        needs_map: AtomicBool::new(false),
+        forgotten: AtomicBool::new(false),
         asked: AtomicU64::new(SWEEPS.load(Ordering::Relaxed)),
         asked_at: AtomicU64::new(ASKS.load(Ordering::Relaxed)),
         looked: AtomicBool::new(false),
@@ -4829,6 +5010,58 @@ pub(crate) mod tests {
         assert_eq!(crate::object::slot::<Release>(r0, 0x10)(r0), 0);
         assert_eq!(crate::object::slot::<Release>(r1, 0x10)(r1), 0);
         crate::watch::title_memory_remapped(view, 2 * BLOCK);
+        let _ = other;
+    }
+
+    /// `Staging::pre_detile` populates a blank guarded staging buffer off-thread,
+    /// skips already-detiled or forgotten buffers, and leaves submission-time
+    /// `try_finish_clean_polled` clean with zero extra hashing.
+    #[test]
+    fn pre_detile_populates_blank_staging_and_leaves_submission_clean() {
+        let test = "texture::tests::pre_detile_populates_blank_staging_and_leaves_submission_clean";
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let _host = gpu.host();
+        if !guards() || verify_guards() {
+            return;
+        }
+        let _serial = crate::watch::tests::serial();
+        const BLOCK: usize = crate::watch::PAGE;
+        let (view, other) = section_views(BLOCK);
+        let (resource, texture) = square_texture_in(view, 16);
+        let state = staging(resource, texture).unwrap();
+        // SAFETY: section view owned by this test.
+        unsafe { (view as *mut u8).write_bytes(0x5A, state.layout.size as usize) };
+
+        assert!(state.is_blank());
+        assert_eq!(state.pre_detile(true), PreDetile::Detiled);
+        assert!(!state.is_blank());
+        assert_eq!(hashes(&state), 1);
+        assert_eq!(staging_first_row(&state)[..4], [0x5A; 4]);
+
+        // Second pre_detile reports AlreadyReady while uncopied (no extra hash).
+        assert_eq!(state.pre_detile(false), PreDetile::AlreadyReady);
+        assert_eq!(hashes(&state), 1);
+
+        // Submission check sees it clean without hashing again.
+        let (from, to) = state.range();
+        let polled = crate::watch::poll_merged_classified(&[(from / BLOCK, to.div_ceil(BLOCK))]);
+        assert!(state.try_finish_clean_polled(polled.classify(from, to)));
+        assert_eq!(hashes(&state), 1);
+
+        // Released/forgotten texture is skipped by pre_detile.
+        let (r2, t2) = square_texture_in(view, 16);
+        let s2 = staging(r2, t2).unwrap();
+        forget(r2 as usize);
+        assert_eq!(s2.pre_detile(false), PreDetile::Skipped);
+        assert!(s2.is_blank());
+
+        drop((state, s2));
+        type Release = extern "system" fn(This) -> u32;
+        assert_eq!(crate::object::slot::<Release>(resource, 0x10)(resource), 0);
+        assert_eq!(crate::object::slot::<Release>(r2, 0x10)(r2), 0);
+        crate::watch::title_memory_remapped(view, BLOCK);
         let _ = other;
     }
 
@@ -7608,6 +7841,8 @@ pub(crate) mod tests {
                 incomplete: AtomicBool::new(false),
                 evicted: AtomicBool::new(false),
                 all_units_filled: AtomicBool::new(false),
+                needs_map: AtomicBool::new(false),
+                forgotten: AtomicBool::new(false),
                 asked: AtomicU64::new(0),
                 asked_at: AtomicU64::new(0),
                 looked: AtomicBool::new(false),

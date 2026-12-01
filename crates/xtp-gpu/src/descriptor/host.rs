@@ -4187,12 +4187,21 @@ pub(crate) fn stage_for_pass(
 /// The bytes a frame's pass stages for first uploads of textures shaders
 /// pick by index: the base budget ([`heap_textures_base`]), or
 /// [`PASS_LOADING`] times it while the passes leave due slots (a backlog),
-/// lowered under host memory pressure (`host::commit`, from cool_fox).
+/// lowered under host memory pressure (`host::commit`, from cool_fox) and
+/// capped at 16 MiB while host RAM is short (`host::pressure::ram_short`) so
+/// a paging host does not stage 64-256 MiB of cold textures in one frame.
 /// `None`: no pass.
 pub(crate) fn heap_textures_budget() -> Option<u64> {
     let pressure = crate::host::commit::pressure();
-    heap_textures_base()
-        .map(|base| pressure.pass_budget(pass_budget(base, LOADING.load(Ordering::Relaxed))))
+    let ram_short = crate::host::pressure::ram_short();
+    heap_textures_base().map(|base| {
+        let raw = if ram_short {
+            base.min(16 << 20)
+        } else {
+            pass_budget(base, LOADING.load(Ordering::Relaxed))
+        };
+        pressure.pass_budget(raw)
+    })
 }
 
 /// The base budget of a frame's pass (`XTP_HEAP_TEXTURES`, MiB, 64 by
