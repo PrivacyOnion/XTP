@@ -1689,6 +1689,9 @@ pub(crate) fn save(now: bool) -> Saved {
             lock_wait_ms = LOCK_US.load(Ordering::Relaxed) / 1000,
             load_ms = LOAD_US.load(Ordering::Relaxed) / 1000,
             save_ms = began.elapsed().as_millis() as u64,
+            save_lock_ms = SAVE_STEPS[0].load(Ordering::Relaxed) / 1000,
+            serialize_ms = SAVE_STEPS[1].load(Ordering::Relaxed) / 1000,
+            flush_ms = SAVE_STEPS[2].load(Ordering::Relaxed) / 1000,
             "host pipeline library saved"
         );
         Ok(true)
@@ -1715,6 +1718,11 @@ pub(crate) fn save(now: bool) -> Saved {
     }
     saved
 }
+
+/// The last save's steps, in microseconds: waiting for the library's lock
+/// (loads under way hold it shared), serialising under it, and flushing
+/// the file after.
+static SAVE_STEPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// The library's size as last loaded or saved, in bytes: what the next
 /// save would write ([`save_every`]).
@@ -1782,7 +1790,9 @@ fn write_library(
         let (mapped, added, names) = {
             // Alone: no store between the size and the bytes, nor between
             // the bytes and the names they hold.
+            let asked = std::time::Instant::now();
             let l = library.write().unwrap_or_else(|e| e.into_inner());
+            SAVE_STEPS[0].store(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
             let added = l.added.load(Ordering::Relaxed);
             if added == 0 {
                 // The file holds what the library holds: the names learned
@@ -1799,12 +1809,16 @@ fn write_library(
             }
             l.names_changed.store(false, Ordering::Relaxed);
             let names = l.names().clone();
+            let began = std::time::Instant::now();
             let file = LibraryFile::serialize(&tmp, &l.library);
+            SAVE_STEPS[1].store(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             note_blob_touched(&l._blob);
             (file?, added, names)
         };
         let size = mapped.size;
+        let began = std::time::Instant::now();
         mapped.flush()?;
+        SAVE_STEPS[2].store(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         // SAFETY: the view holds `size` bytes the library wrote, and lives
         // until `mapped` is dropped below.
         let file =
