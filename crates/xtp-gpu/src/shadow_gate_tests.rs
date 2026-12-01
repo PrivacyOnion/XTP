@@ -262,6 +262,72 @@ fn small_writable_buffer(test: &str, writable_kb: &str) {
     });
 }
 
+/// With `XTP_CARD_LOOSE=1`, a window of loose title memory has its copy on
+/// the card: a pass reads a word the title wrote there, and what a shader
+/// writes into the window comes back to title memory. Without it, the
+/// window's copy is in system memory, with the same results.
+#[test]
+fn a_window_has_its_copy_on_the_card_when_asked() {
+    window_on_the_card(
+        "shadow::tests::gate::a_window_has_its_copy_on_the_card_when_asked",
+        true,
+    );
+}
+
+#[test]
+fn a_window_has_its_copy_in_system_memory_by_default() {
+    window_on_the_card(
+        "shadow::tests::gate::a_window_has_its_copy_in_system_memory_by_default",
+        false,
+    );
+}
+
+fn window_on_the_card(test: &str, asked: bool) {
+    use crate::testgpu::{Kernel, Pass, pattern};
+    let vars = [
+        ("XTP_CARD_BUFFERS", "1"),
+        ("XTP_CARD_BUFFERS_MB", "4"),
+        ("XTP_SHADOW_WINDOW_KIB", "256"),
+        ("XTP_CARD_LOOSE", if asked { "1" } else { "0" }),
+    ];
+    alone_with(test, &vars, || {
+        let _serial = crate::host::submissions::serial();
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let kernel = Kernel::new(host);
+        // Title memory in no buffer: the copies are windows.
+        let at = crate::host::submissions::watched(1 << 20) as u64;
+        let window = find(at, 256).expect("a window's copy");
+        assert!(
+            super::LOOSE
+                .lock()
+                .unwrap()
+                .values()
+                .any(|s| Arc::ptr_eq(s, &window))
+        );
+        assert_eq!(window.carded(), asked);
+        // SAFETY: the test's own memory.
+        unsafe { ((at + 4096) as *mut u32).write_volatile(0x5a5a_5a5a) };
+        let list = host.new_list().unwrap();
+        kernel.dispatch(&list, Pass::Fill, at, at + 8192);
+        kernel.dispatch(&list, Pass::Copy, at + 4096, at + 16384);
+        list.close();
+        host.execute(&[&list]);
+        host.drain();
+        // SAFETY: the test's own memory, the GPU done with it.
+        let word = |a: u64| unsafe { std::ptr::read_volatile(a as *const u32) };
+        let filled: Vec<u32> = (0..64).map(|i| word(at + 8192 + 4 * i)).collect();
+        assert_eq!(filled, (0..64).map(pattern).collect::<Vec<_>>());
+        assert_eq!(
+            word(at + 16384),
+            0x5a5a_5a5a,
+            "the title's word, read on the GPU"
+        );
+    });
+}
+
 /// A copy on the card has no buffer for what the GPU wrote (`Card::after`)
 /// until a submission writes it: refreshes and uploads alone make none. The
 /// first GPU write makes it, and comes back to title memory.

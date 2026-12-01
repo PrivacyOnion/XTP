@@ -71,6 +71,8 @@ use crate::watch::PAGE;
 
 #[path = "shadow_after.rs"]
 mod after;
+#[path = "shadow_window.rs"]
+mod window;
 #[path = "shadow_writable.rs"]
 pub(crate) mod writable;
 #[cfg(test)]
@@ -5210,15 +5212,20 @@ fn card_cpu_heap_for(text: Option<&std::ffi::OsStr>) -> bool {
 /// memory: [`cards`] is on, `size` is within [`card_limits`] and below
 /// 4 GiB (the card's passes count in 32 bits), and the card's passes could
 /// be made ([`work`]). The CPU side is a plain heap when
-/// [`card_cpu_heap_ok`], else a D3D12 system-memory buffer. A `writable`
-/// buffer may be smaller ([`writable::least`]).
+/// [`card_cpu_heap_ok`], else a D3D12 system-memory buffer. A writable
+/// buffer (`w`) may be smaller ([`writable::least`]), a window (`None`,
+/// [`window`]) any size.
 fn card_for(
     host: &crate::host::Host,
     size: u64,
-    w: bool,
+    w: Option<bool>,
 ) -> Option<(ID3D12Resource, *mut u8, Card)> {
     let (least, most) = card_limits();
-    let least = if w { writable::least(least) } else { least };
+    let least = match w {
+        Some(false) => least,
+        Some(true) => writable::least(least),
+        None => 0,
+    };
     if !cards() || size < least || size > 0xFFFF_0000 {
         return None;
     }
@@ -5238,12 +5245,14 @@ fn card_for(
         reserved = reserve();
     }
     if !reserved {
-        tracing::info!(
-            size,
-            most,
-            "a big title buffer's copy stays in system memory: the card's budget for them is \
-             taken (XTP_CARD_BUFFERS_MB)"
-        );
+        if w.is_some() {
+            tracing::info!(
+                size,
+                most,
+                "a big title buffer's copy stays in system memory: the card's budget for them \
+                 is taken (XTP_CARD_BUFFERS_MB)"
+            );
+        }
         return None;
     }
     let Some(buffer) = crate::host::buffers::card_buffer(&host.device, size) else {
@@ -6622,7 +6631,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
     // The copy's CPU side is a plain heap only when asked
     // ([`card_cpu_heap_ok`]).
-    let (buffer, data, card) = match card_for(host, size, w) {
+    let (buffer, data, card) = match card_for(host, size, Some(w)) {
         Some((buffer, data, card)) => {
             crate::host::name(&buffer, || {
                 format!("title buffer {:#x}+{len:#x} on the card", key.0)
@@ -6989,19 +6998,17 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     // Made without the lock held, as in `find`.
-    let (buffer, data) = host()?.shared_buffer(len)?;
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+    let (buffer, data, card) = window::buffer(host()?, start, len)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let made = Arc::new(Shadow::new(buffer, data, gpu, start, len, None));
+    let made = Arc::new(Shadow::new(buffer, data, gpu, start, len, card));
+    carded(&made);
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     // The first one made stays (the clone held here keeps it lone no
     // longer, so the trim below leaves it be).
     let shadow = map.entry((start, len)).or_insert(made).clone();
-    // A window made past the budget trims the lone ones at once: between
-    // two sweeps (64 submissions) a world that streams its lookups makes
-    // windows faster than the sweeps come, and the overshoot is the
-    // commit that pages a 16 GiB host ([`evict_cold`]).
+    // Past the budget, trimmed at once: sweeps come too seldom
+    // ([`evict_cold`]).
     let trimmed = trim_loose_locked(&mut map, SUBMISSIONS.load(Ordering::Relaxed), now_secs());
     drop(map);
     // Dropped with the lock released: a `Shadow` frees a GPU resource.
@@ -7738,10 +7745,8 @@ pub(crate) mod tests {
     }
 
     /// A window made past the budget trims the lone ones at once, without
-    /// waiting for a sweep ([`loose`]): between two sweeps a world that
-    /// streams its lookups makes windows faster than the sweeps come. In a
-    /// process of its own: the budget, the window size and the cold tests
-    /// are read once, and [`LOOSE`] is shared.
+    /// waiting for a sweep ([`loose`]). In a process of its own: the
+    /// budget, the window size and the cold tests are read once.
     #[test]
     fn a_window_made_past_the_budget_trims_the_lone_ones() {
         let test = "shadow::tests::a_window_made_past_the_budget_trims_the_lone_ones";
