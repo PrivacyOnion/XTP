@@ -1370,6 +1370,7 @@ fn open(device: &ID3D12Device1, blob: Blob, names: Option<&str>) -> Option<Libra
         match make(device, blob.bytes()) {
             Ok(library) => {
                 let read = names.and_then(|text| Names::read(text, blob.bytes()));
+                SIZE.store(blob.len() as u64, Ordering::Relaxed);
                 tracing::info!(
                     bytes = blob.len(),
                     mapped = matches!(blob, Blob::Mapped(_)),
@@ -1631,7 +1632,6 @@ pub(crate) enum Saved {
 /// for it.
 pub(crate) fn save(now: bool) -> Saved {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(Settled { place, lineage, .. })) = (DIR.get(), current()) else {
         return Saved::Nothing;
     };
@@ -1644,11 +1644,13 @@ pub(crate) fn save(now: bool) -> Saved {
     };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        let every = save_every(SIZE.load(Ordering::Relaxed));
+        if !now && last.is_some_and(|t| t.elapsed() < every) {
             return Saved::Nothing;
         }
         *last = Some(std::time::Instant::now());
     }
+    let began = std::time::Instant::now();
     let mut library_bytes = None;
     let saved = write_library(library, place, now, |bytes| {
         library_bytes = bytes;
@@ -1686,12 +1688,16 @@ pub(crate) fn save(now: bool) -> Saved {
             recorded = super::record::kept(),
             lock_wait_ms = LOCK_US.load(Ordering::Relaxed) / 1000,
             load_ms = LOAD_US.load(Ordering::Relaxed) / 1000,
+            save_ms = began.elapsed().as_millis() as u64,
             "host pipeline library saved"
         );
         Ok(true)
     });
     if let Saved::Failed(e) = &saved {
         tracing::warn!(error = %e, "host pipeline library not saved");
+    }
+    if let Some(bytes) = library_bytes {
+        SIZE.store(bytes as u64, Ordering::Relaxed);
     }
     // A new generation written: the list says it holds its translator's
     // pipelines alone now, and its size (the last save's, a precook's
@@ -1708,6 +1714,38 @@ pub(crate) fn save(now: bool) -> Saved {
         tracing::warn!(error = %e, "host pipeline library generations not listed");
     }
     saved
+}
+
+/// The library's size as last loaded or saved, in bytes: what the next
+/// save would write ([`save_every`]).
+static SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// How long a save waits after the last one while a session goes on, for a
+/// library of `bytes`: 20 s up to 256 MiB, and as much longer as it is
+/// larger (about 2 min at 1.5 GB, 6 min at 4.8 GB), so that saves write
+/// about 13 MB a second at most on average. A save writes the whole
+/// library again however few pipelines were added, under the lock every
+/// load waits for: at 1.5 GB every 20 s on a host of 16 GiB, the file
+/// cache it dirtied went to the same pages the title's streaming and the
+/// paging needed. The save at a session's end is not held back.
+/// `XTP_LIBRARY_SAVE_S=<seconds>`: that long whatever the size (20: as
+/// before).
+fn save_every(bytes: u64) -> std::time::Duration {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("XTP_LIBRARY_SAVE_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    });
+    save_every_for(bytes, asked)
+}
+
+fn save_every_for(bytes: u64, asked: Option<u64>) -> std::time::Duration {
+    const BASE_S: u64 = 20;
+    const BASE_BYTES: u64 = 256 << 20;
+    std::time::Duration::from_secs(
+        asked.unwrap_or_else(|| (BASE_S * bytes / BASE_BYTES).max(BASE_S)),
+    )
 }
 
 /// Writes `library` into `place` if pipelines were added to it, then runs
@@ -1996,6 +2034,18 @@ mod tests {
     /// Generation [`ID`]'s files in `dir`.
     fn place(dir: &Path) -> Place {
         Place::of(dir, ID)
+    }
+
+    /// Saves wait 20 s up to 256 MiB of library, longer the larger it is;
+    /// a time asked for holds whatever the size.
+    #[test]
+    fn saves_wait_longer_for_larger_libraries() {
+        let s = |bytes: u64, asked| save_every_for(bytes, asked).as_secs();
+        assert_eq!(s(0, None), 20);
+        assert_eq!(s(256 << 20, None), 20);
+        assert_eq!(s(1_630_843_712, None), 121);
+        assert_eq!(s(4_780_000_000, None), 356);
+        assert_eq!(s(4_780_000_000, Some(20)), 20);
     }
 
     /// Half-written library files of ended processes go; this process's,
