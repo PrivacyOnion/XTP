@@ -245,3 +245,39 @@ fn small_writable_buffer(test: &str, writable_kb: &str) {
         unregister(0x6a7e_0002, b);
     });
 }
+
+/// A copy on the card has no buffer for what the GPU wrote (`Card::after`)
+/// until a submission writes it: refreshes and uploads alone make none. The
+/// first GPU write makes it, and comes back to title memory.
+#[test]
+fn a_copy_on_the_card_gets_its_after_with_its_first_gpu_write() {
+    use crate::testgpu::{Kernel, Pass, pattern};
+    let test = "shadow::tests::gate::a_copy_on_the_card_gets_its_after_with_its_first_gpu_write";
+    let vars = [
+        ("XTP_CARD_BUFFERS", "1"),
+        ("XTP_CARD_BUFFERS_MIN_KB", "64"),
+        ("XTP_CARD_BUFFERS_MB", "4"),
+    ];
+    alone_with(test, &vars, || {
+        let _serial = crate::host::submissions::serial();
+        let Some(gpu) = crate::testgpu::device(test) else {
+            return;
+        };
+        let host = gpu.host();
+        let kernel = Kernel::new(host);
+        let (at, shadow) = held_buffer(host, 0x6a7e_0101, 128 << 10);
+        let card = shadow.card.as_ref().expect("a copy on the card");
+        assert!(card.after.get().is_none(), "a refresh alone makes none");
+        let list = host.new_list().unwrap();
+        kernel.dispatch(&list, Pass::Fill, at, at + (1 << 16));
+        list.close();
+        host.execute(&[&list]);
+        host.drain();
+        assert!(card.after.get().is_some(), "the GPU write made it");
+        // SAFETY: 256 bytes of the test's memory, the GPU done with it.
+        let words: Vec<u32> = (0..64)
+            .map(|i| unsafe { std::ptr::read_volatile((at as *const u32).add(16384 + i)) })
+            .collect();
+        assert_eq!(words, (0..64).map(pattern).collect::<Vec<_>>());
+    });
+}

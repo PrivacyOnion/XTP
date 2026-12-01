@@ -69,6 +69,8 @@ use windows::core::Interface;
 use crate::host::{HostList, host, transition, uav_barrier};
 use crate::watch::PAGE;
 
+#[path = "shadow_after.rs"]
+mod after;
 #[path = "shadow_writable.rs"]
 mod writable;
 #[cfg(test)]
@@ -179,11 +181,8 @@ struct Card {
     /// The CPU's side: a D3D12 buffer in system memory, or a plain host
     /// heap ([`CardCpu`]).
     staging: CardCpu,
-    /// System memory, mapped at `after_data`, where the card copies what a
-    /// submission's GPU work wrote, at its offsets in the copy: the pieces
-    /// whose hash changed, and the destinations of its GPU copies.
-    after: ID3D12Resource,
-    after_data: *mut u8,
+    /// Where the card copies what GPU work wrote, once some did ([`after`]).
+    after: std::sync::OnceLock<after::After>,
     /// What the card side lacks of the CPU side, as offsets `[from, to)`:
     /// it goes up before the next submission's lists. Ranges refreshes
     /// copied, and the title's bytes a copy-back's merge kept.
@@ -1898,7 +1897,7 @@ impl Shadow {
             // later GPU work writes this range before it is written back.
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    card.after_data.add(from),
+                    after::data(card, self.data).add(from),
                     self.data.add(from),
                     to - from,
                 );
@@ -5182,8 +5181,9 @@ pub(crate) fn card_summary() -> Option<String> {
         .filter(|w| w.strong_count() > 0)
         .count();
     Some(format!(
-        "{copies} title buffer copies on the card, {} MiB",
-        CARD_BYTES.load(Ordering::Relaxed) >> 20
+        "{copies} title buffer copies on the card, {} MiB, {}",
+        CARD_BYTES.load(Ordering::Relaxed) >> 20,
+        after::summary()
     ))
 }
 
@@ -5247,9 +5247,7 @@ fn card_for(
         );
         return None;
     }
-    let made = crate::host::buffers::card_buffer(&host.device, size)
-        .and_then(|buffer| Some((buffer, host.shared_buffer(size)?)));
-    let Some((buffer, (after, after_data))) = made else {
+    let Some(buffer) = crate::host::buffers::card_buffer(&host.device, size) else {
         CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     };
@@ -5270,8 +5268,7 @@ fn card_for(
     };
     let card = Card {
         staging,
-        after,
-        after_data,
+        after: Default::default(),
         // The card side's bytes are undefined until the CPU side's have
         // gone up: all of them first.
         dirty: Mutex::new(vec![(0, size as usize)]),
@@ -5420,7 +5417,8 @@ impl Shadow {
             // its pieces over this range's edges meanwhile: the same bytes,
             // as no GPU work writes the range before it is copied back.
             unsafe {
-                std::ptr::copy_nonoverlapping(card.after_data.add(from), gpu.as_mut_ptr(), n)
+                let after = after::data(card, self.data);
+                std::ptr::copy_nonoverlapping(after.add(from), gpu.as_mut_ptr(), n)
             };
             merged.copy_from_slice(gpu);
             // SAFETY: inside the CPU side's mapping, which nothing else
@@ -5643,6 +5641,9 @@ pub(crate) fn cards_around(submission: u64) -> CardLists {
         let fetches = shadow.pieces(&joined(copied));
         if uploads.is_empty() && spans.is_empty() && fetches.is_empty() {
             continue;
+        }
+        if !spans.is_empty() || !fetches.is_empty() {
+            after::make(card);
         }
         jobs.push(Job {
             shadow,
@@ -6427,7 +6428,7 @@ impl CardWork {
         let after = if way == HASH {
             &job.shadow.buffer
         } else {
-            &card.after
+            after::buffer(card, &job.shadow.buffer)
         };
         // SAFETY: as the caller vouches.
         unsafe {
@@ -8667,8 +8668,7 @@ pub(crate) mod tests {
         let gpu_addr = unsafe { buffer.GetGPUVirtualAddress() };
         let card = Card {
             staging: CardCpu::Gpu(staging),
-            after,
-            after_data,
+            after: after::made(after, after_data, SIZE),
             dirty: Mutex::default(),
             uploading: Mutex::default(),
             parts: Mutex::default(),
@@ -8749,8 +8749,7 @@ pub(crate) mod tests {
         let data = heap.as_mut_ptr();
         let card = Card {
             staging: CardCpu::Cpu(heap),
-            after,
-            after_data,
+            after: after::made(after, after_data, SIZE),
             dirty: Mutex::default(),
             uploading: Mutex::default(),
             parts: Mutex::default(),
