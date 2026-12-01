@@ -6913,9 +6913,8 @@ pub(crate) fn write(list: &HostList, address: u64, value: u64, bytes: usize) -> 
 /// memory, whose CPU writes and copy-backs are all a copy ever reflects.
 ///
 /// The window size, once per process ([`window`]): `XTP_SHADOW_WINDOW_KIB`,
-/// or 1 MiB. One MiB windows hold what the world's lookups touch at about
-/// half the 4 MiB cost (`loose_use` counts both); a smaller one holds more
-/// windows in [`LOOSE`] and copies in smaller pieces.
+/// or 256 KiB. A world session's windows held 434 MiB of system memory at
+/// 256 KiB, 852 MiB at 1 MiB, for as many bytes copied a frame.
 /// The loose window size in bytes, at most 4 MiB (`XTP_SHADOW_WINDOW_KIB`'s
 /// cap).
 fn window() -> u64 {
@@ -6925,13 +6924,13 @@ fn window() -> u64 {
 
 /// The window size in bytes for a `XTP_SHADOW_WINDOW_KIB` value in KiB:
 /// rounded down to a power of two within 256 KiB to 4 MiB; unset, empty or
-/// unreadable: 1 MiB, or the 4 MiB the copies always held under test, as
+/// unreadable: 256 KiB, or the 4 MiB the copies always held under test, as
 /// the tests count on it (a child process of [`alone_with`] still gets the
 /// variable's size).
 fn window_for(asked: Option<&str>) -> u64 {
     const MIN_KIB: u64 = 256;
     const MAX_KIB: u64 = 4 << 10;
-    let default = if cfg!(test) { MAX_KIB } else { 1 << 10 };
+    let default = if cfg!(test) { MAX_KIB } else { MIN_KIB };
     let kib = asked
         .and_then(|asked| asked.parse::<u64>().ok())
         .filter(|kib| *kib > 0)
